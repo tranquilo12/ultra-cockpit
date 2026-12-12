@@ -1,0 +1,29 @@
+[package]
+name = "ultra-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ultra-daemon"
+path = "src/bin/ultra_daemon.rs"
+
+[dependencies]
+ultra-domain.workspace = true
+ultra-contract.workspace = true
+ultra-store.workspace = true
+ultra-engine.workspace = true
+ultra-gates.workspace = true
+axum.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

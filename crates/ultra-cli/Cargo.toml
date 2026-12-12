@@ -1,0 +1,28 @@
+[package]
+name = "ultra-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ultra"
+path = "src/main.rs"
+
+[dependencies]
+ultra-domain.workspace = true
+ultra-contract.workspace = true
+ultra-store.workspace = true
+ultra-engine.workspace = true
+ultra-gates.workspace = true
+ultra-tui.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "ultra-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ultra-domain.workspace = true
+ultra-contract.workspace = true
+ultra-store.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

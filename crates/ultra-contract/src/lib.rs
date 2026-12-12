@@ -1,0 +1,316 @@
+//! Versioned IPC contracts, read-only snapshots, and operator command envelopes.
+//!
+//! No database connections, no network stacks, and no business mutations live here.
+
+use serde::{Deserialize, Serialize};
+use ultra_domain::{
+    Accelerator, AdmissionDecision, BenchVerdict, DataTier, FlowCredits, LaneKind, LeaseState,
+    MicroUsd, MilliCu, Provenance, Seconds,
+};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionBannerState {
+    Allow,
+    Hold,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketEvidenceState {
+    Pass,
+    Stale,
+    Violation,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateStatus {
+    Pass,
+    Fail,
+    Stale,
+    Pending,
+}
+
+impl GateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Stale => "STALE",
+            Self::Pending => "PENDING",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PASS" => Some(Self::Pass),
+            "FAIL" => Some(Self::Fail),
+            "STALE" => Some(Self::Stale),
+            "PENDING" => Some(Self::Pending),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseView {
+    pub lease_id: String,
+    pub owner_id: String,
+    pub lane: LaneKind,
+    pub accelerator: Accelerator,
+    pub state: LeaseState,
+    pub rate_max_mcu_h: MilliCu,
+    pub reserved_mcu: MilliCu,
+    pub ttl_s: Seconds,
+    pub tail_s: Seconds,
+    pub created_wall_s: i64,
+    pub release_confirmed_wall_s: Option<i64>,
+    pub job_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerBudgetView {
+    pub owner_id: String,
+    pub colab_used_mcu: MilliCu,
+    pub colab_limit_mcu: MilliCu,
+    pub gcp_used_uusd: MicroUsd,
+    pub gcp_limit_uusd: MicroUsd,
+    pub flow_video_used: FlowCredits,
+    pub flow_video_limit: FlowCredits,
+    pub flow_music_used: FlowCredits,
+    pub flow_music_limit: FlowCredits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRecordView {
+    pub gate_id: String,
+    pub gate_seq: i64,
+    pub status: GateStatus,
+    pub evidence_summary: String,
+    pub detail: String,
+    pub verified_wall_s: Option<i64>,
+    pub age_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchReceiptView {
+    pub receipt_id: String,
+    pub model_rev: String,
+    pub experiment: String,
+    pub kl_divergence: f64,
+    pub ppl_delta_pct: f64,
+    pub delta_nll: f64,
+    pub tier4_passed: u32,
+    pub tier4_total: u32,
+    pub verdict: BenchVerdict,
+    pub created_wall_s: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheckView {
+    pub check_id: String,
+    pub category: String,
+    pub ok: bool,
+    pub summary: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub checked_wall_s: i64,
+    pub all_passed: bool,
+    pub mac_loopback_ok: bool,
+    pub checks: Vec<DoctorCheckView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItemView {
+    pub outbox_id: i64,
+    pub lease_id: String,
+    pub effect_kind: String,
+    pub status: String,
+    pub attempts: i64,
+    pub created_wall_s: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEventView {
+    pub event_id: i64,
+    pub wall_s: i64,
+    pub summary: String,
+    pub severity: String,
+}
+
+/// Versioned read-only search hit returned by `t3code-voice` / `rag.db` (Rev 2.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHitView {
+    pub hit_id: String,
+    pub source_repo: String,
+    pub title: String,
+    pub snippet: String,
+    pub rrf_score: f64,
+    pub tier: DataTier,
+    pub provenance: Provenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementStatusView {
+    pub label: String,
+    pub cooldown_remaining_s: Option<u64>,
+    pub awaiting_balance_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowanceSummaryView {
+    pub colab_available_mcu: MilliCu,
+    pub colab_active_cap_mcu: MilliCu,
+    pub colab_floor_mcu: MilliCu,
+    pub colab_day83_unlocked: bool,
+    pub oldest_tranche_age_days: u16,
+    pub gcp_spent_uusd: MicroUsd,
+    pub gcp_active_cap_uusd: MicroUsd,
+    pub gcp_hourly_uusd: MicroUsd,
+    pub gcp_hourly_stop_uusd: MicroUsd,
+    pub flow_video_used: FlowCredits,
+    pub flow_video_cap: FlowCredits,
+    pub flow_music_used: FlowCredits,
+    pub flow_music_cap: FlowCredits,
+    pub coding_window_label: String,
+    pub jules_deadline_note: Option<String>,
+}
+
+/// Immutable UI snapshot published over `tokio::sync::watch` (TUI never queries SQL directly).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CockpitSnapshot {
+    pub protocol_version: u32,
+    pub snapshot_seq: u64,
+    pub captured_wall_s: i64,
+    pub ledger_age_s: u64,
+    pub daemon_connected: bool,
+    pub reconciliation_pending: bool,
+    pub admission_state: AdmissionBannerState,
+    pub admission_reason: String,
+    pub mac_binding_status: String,
+    pub colab_socket_evidence: SocketEvidenceState,
+    pub colab_socket_detail: String,
+    pub active_leases: Vec<LeaseView>,
+    pub combined_rate_mcu_h: MilliCu,
+    pub max_combined_rate_mcu_h: MilliCu,
+    pub outbox_pending: Vec<OutboxItemView>,
+    pub settlement: SettlementStatusView,
+    pub allowances: AllowanceSummaryView,
+    pub owners: Vec<OwnerBudgetView>,
+    pub gates: Vec<GateRecordView>,
+    pub bench_receipts: Vec<BenchReceiptView>,
+    pub doctor: DoctorReport,
+    pub recent_events: Vec<AuditEventView>,
+    pub search_results: Vec<SearchHitView>,
+    pub search_query: String,
+    pub diagnostics_latency_ms_tenths: u32,
+}
+
+/// Explicit kill-switch lifecycle outcomes (Astral TUI ergonomics spec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KillOutcome {
+    RequestNotDelivered,
+    StopRequested,
+    RuntimeStatusUnknown,
+    ReleaseConfirmed,
+    SettlementPending,
+    Settled,
+}
+
+impl KillOutcome {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RequestNotDelivered => "Request not delivered",
+            Self::StopRequested => "Stop requested",
+            Self::RuntimeStatusUnknown => "Runtime status unknown",
+            Self::ReleaseConfirmed => "Release confirmed",
+            Self::SettlementPending => "Settlement pending",
+            Self::Settled => "Settled",
+        }
+    }
+}
+
+/// Operator / client requests sent over private Unix-domain socket IPC to the single-writer daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcEnvelope {
+    pub protocol_version: u32,
+    pub idempotency_key: String,
+    pub caller: String,
+    pub request: IpcRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IpcRequest {
+    Ping,
+    GetSnapshot,
+    RequestLease {
+        owner_id: String,
+        accelerator: Accelerator,
+        ttl_s: Seconds,
+        tail_s: Option<Seconds>,
+        job_label: String,
+        replacing_lease_id: Option<String>,
+    },
+    RequestStop {
+        lease_id: Option<String>, // None = stop all active leases (X-Ultra-Kill)
+        reason: String,
+    },
+    ConfirmRelease {
+        lease_id: String,
+        confirmed_wall_s: i64,
+    },
+    RecordBalanceRefresh {
+        balance_mcu: MilliCu,
+        observed_wall_s: i64,
+        oldest_tranche_age_days: u16,
+    },
+    RecordGate {
+        gate_id: String,
+        status: GateStatus,
+        evidence_summary: String,
+        detail: String,
+    },
+    TriggerReconcile,
+    RunDoctor,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub protocol_version: u32,
+    pub ok: bool,
+    pub idempotency_key: String,
+    pub payload: IpcPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IpcPayload {
+    Pong {
+        daemon_pid: u32,
+        ledger_version: i64,
+    },
+    Snapshot(Box<CockpitSnapshot>),
+    LeaseAdmitted {
+        lease_id: String,
+        decision: AdmissionDecision,
+    },
+    LeaseRejected {
+        decision: AdmissionDecision,
+    },
+    StopAccepted {
+        outcome: KillOutcome,
+        affected_lease_ids: Vec<String>,
+        outbox_ids: Vec<i64>,
+    },
+    Ack {
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

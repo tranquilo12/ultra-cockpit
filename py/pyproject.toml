@@ -1,0 +1,9 @@
+[project]
+name = "ultra-cockpit-py"
+version = "0.1.0"
+description = "Thin Python parity harness, Colab Zero-Port batch payloads, and Delta Wheelhouse tooling"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["parity"]

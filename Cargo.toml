@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ultra-domain",
+    "crates/ultra-contract",
+    "crates/ultra-store",
+    "crates/ultra-engine",
+    "crates/ultra-gates",
+    "crates/ultra-control",
+    "crates/ultra-tui",
+    "crates/ultra-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+ultra-domain = { path = "crates/ultra-domain" }
+ultra-contract = { path = "crates/ultra-contract" }
+ultra-store = { path = "crates/ultra-store" }
+ultra-engine = { path = "crates/ultra-engine" }
+ultra-gates = { path = "crates/ultra-gates" }
+ultra-tui = { path = "crates/ultra-tui" }
+
+axum = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+hex = "0.4"
+libc = "0.2"
+ratatui = "0.29"
+rusqlite = { version = "0.34", features = ["modern_sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+uuid = { version = "1.12", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

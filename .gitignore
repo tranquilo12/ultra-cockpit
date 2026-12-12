@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.sock
+.env
+.env.*
+py/.venv
+py/__pycache__
+**/__pycache__/
+.pytest_cache/
+*.pyc
+fixtures/tui/*.actual.txt

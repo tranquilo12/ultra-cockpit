@@ -1,0 +1,153 @@
+//! Operator key handling with strict kill-switch guardrails:
+//! - Ignores `KeyEventKind::Repeat` on destructive actions (`K`, `Enter`).
+//! - Search input (`/` mode) can never trigger or confirm shutdown.
+//! - `Esc` cancels unsubmitted kill confirmation or search input cleanly.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::state::{AppState, InspectorTab, KillFlowState};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    None,
+    Quit,
+    RefreshSnapshot,
+    RunDoctor,
+    SubmitSearch(String),
+    DispatchEmergencyStop {
+        lease_ids: Vec<String>,
+        reason: String,
+    },
+}
+
+pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
+    // Only process Press events for safety (reject Repeat/Release on destructive or modal keys).
+    if key.kind == KeyEventKind::Release {
+        return UiAction::None;
+    }
+
+    // Ctrl+C always exits cleanly.
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return UiAction::Quit;
+    }
+
+    // 1. Active kill confirmation modal owns input exclusively until Enter or Esc.
+    if let KillFlowState::ConfirmTarget(frozen) = &state.kill_flow {
+        if key.kind == KeyEventKind::Repeat {
+            return UiAction::None;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                state.kill_flow = KillFlowState::Normal;
+                state.status_notice = Some("Stop cancelled.".to_string());
+                return UiAction::None;
+            }
+            KeyCode::Enter => {
+                let lease_ids = frozen.lease_ids.clone();
+                let count = lease_ids.len();
+                state.kill_flow = KillFlowState::RequestSent { target_count: count };
+                return UiAction::DispatchEmergencyStop {
+                    lease_ids,
+                    reason: "Operator confirmed K stop in ultra TUI".to_string(),
+                };
+            }
+            // Repeated `K` or any other stray/pasted key MUST NOT confirm shutdown!
+            _ => return UiAction::None,
+        }
+    }
+
+    // Dismiss invalidated/outcome kill banner with Esc.
+    if matches!(
+        state.kill_flow,
+        KillFlowState::Invalidated { .. } | KillFlowState::Outcome { .. }
+    ) && key.code == KeyCode::Esc
+    {
+        state.kill_flow = KillFlowState::Normal;
+        return UiAction::None;
+    }
+
+    // 2. Active search input mode captures characters and NEVER fires `K` kill-switch.
+    if state.search_input_active {
+        match key.code {
+            KeyCode::Esc => {
+                state.search_input_active = false;
+                return UiAction::None;
+            }
+            KeyCode::Enter => {
+                state.search_input_active = false;
+                state.select_tab(InspectorTab::Search);
+                return UiAction::SubmitSearch(state.search_buffer.clone());
+            }
+            KeyCode::Backspace => {
+                state.search_buffer.pop();
+                return UiAction::None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if state.search_buffer.len() < 120 {
+                    state.search_buffer.push(c);
+                }
+                return UiAction::None;
+            }
+            _ => return UiAction::None,
+        }
+    }
+
+    // 3. Normal cockpit navigation & actions.
+    match key.code {
+        KeyCode::Char('q') => UiAction::Quit,
+        KeyCode::Char('1') => {
+            state.select_tab(InspectorTab::Budget);
+            UiAction::None
+        }
+        KeyCode::Char('2') => {
+            state.select_tab(InspectorTab::Gates);
+            UiAction::None
+        }
+        KeyCode::Char('3') => {
+            state.select_tab(InspectorTab::Bench);
+            UiAction::None
+        }
+        KeyCode::Char('4') => {
+            state.select_tab(InspectorTab::Doctor);
+            UiAction::None
+        }
+        KeyCode::Char('5') => {
+            state.select_tab(InspectorTab::Search);
+            UiAction::None
+        }
+        KeyCode::Char('/') => {
+            state.search_input_active = true;
+            state.select_tab(InspectorTab::Search);
+            UiAction::None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.move_selection(-1);
+            UiAction::None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.move_selection(1);
+            UiAction::None
+        }
+        KeyCode::Char('r') => {
+            state.status_notice = Some("Refreshing snapshot…".to_string());
+            UiAction::RefreshSnapshot
+        }
+        KeyCode::Char('d') => {
+            state.select_tab(InspectorTab::Doctor);
+            UiAction::RunDoctor
+        }
+        KeyCode::Char('i') => {
+            state.show_diagnostics = !state.show_diagnostics;
+            UiAction::None
+        }
+        KeyCode::Char('K') => {
+            if key.kind == KeyEventKind::Repeat {
+                return UiAction::None;
+            }
+            let frozen = state.build_frozen_kill_target();
+            state.kill_flow = KillFlowState::ConfirmTarget(frozen);
+            UiAction::None
+        }
+        _ => UiAction::None,
+    }
+}

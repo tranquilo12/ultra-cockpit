@@ -1,0 +1,8 @@
+{
+  "include": ["parity", "capsules", "wheelhouse"],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.12",
+  "reportMissingImports": true,
+  "reportUnusedImport": true,
+  "reportUnnecessaryTypeIgnoreComment": true
+}
