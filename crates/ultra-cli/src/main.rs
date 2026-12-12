@@ -29,9 +29,7 @@ use ultra_domain::{Accelerator, AdmissionPolicy, BenchReceipt, LeaseState, Milli
 use ultra_engine::{ClockSample, CockpitEngine, SleepDetection};
 use ultra_gates::{run_host_doctor, synthetic_doctor_report};
 use ultra_store::{LedgerReader, LedgerWriter, OpenMode};
-use ultra_tui::fixtures::{
-    all_eleven_fixtures, fixture_both_lanes_active, fixture_shutdown_awaiting_provider,
-};
+use ultra_tui::fixtures::{all_eleven_fixtures, fixture_both_lanes_active};
 use ultra_tui::{
     AppState, KillFlowState, Theme, ThemeProfile, UiAction, buffer_to_html_preview, draw,
     handle_key_event,
@@ -493,31 +491,30 @@ fn run_acceptance_demo() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Export real `TestBackend` Ratatui buffers into a self-contained Tufte HTML preview page.
 fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let f_hold = fixture_shutdown_awaiting_provider();
-    let f_active = fixture_both_lanes_active();
-    let f_narrow = fixture_shutdown_awaiting_provider();
-
-    let render = |st: &AppState, w: u16, h: u16, prof: ThemeProfile| -> Result<String, Box<dyn std::error::Error>> {
-        let backend = TestBackend::new(w, h);
-        let mut term = Terminal::new(backend)?;
-        let theme = Theme::new(prof, ascii);
-        term.draw(|f| draw(f, st, &theme))?;
-        Ok(buffer_to_html_preview("Ratatui TestBackend", term.backend().buffer(), prof))
-    };
-
-    let b1_dark = render(&f_hold, 120, 30, ThemeProfile::Dark)?;
-    let b1_light = render(&f_hold, 120, 30, ThemeProfile::Light)?;
-    let b2_dark = render(&f_active, 120, 30, ThemeProfile::Dark)?;
-    let b3_narrow = render(&f_narrow, 80, 24, ThemeProfile::Dark)?;
-
-    let html = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>ultra-cockpit Ratatui TUI Visual Verification</title></head>\n\
-         <body style=\"margin:0;padding:0;font-family:var(--font-sans);color:var(--foreground);\">\n\
-         <div style=\"margin-bottom:10px;\"><strong style=\"font-size:15px;\">ultra-cockpit — Real Ratatui TestBackend Output</strong>\
-         <div style=\"font-size:12px;opacity:0.75;\">Cell-exact frames rendered directly by <code>crates/ultra-tui</code> across Dark, Light, and 80×24 Narrow layouts (99/99 visual matrix verified).</div></div>\n\
-         {b1_dark}\n{b1_light}\n{b2_dark}\n{b3_narrow}\n</body></html>\n"
-    );
-    std::fs::write(path, html)?;
+    let mut frames = String::new();
+    let mut states = all_eleven_fixtures();
+    let mut preview = fixture_both_lanes_active();
+    preview.select_tab(ultra_tui::InspectorTab::Preview);
+    states.push(("12_gpu_preview", preview));
+    for (name, mut state) in states {
+        state.demo = true;
+        for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
+            for profile in ThemeProfile::ALL {
+                let mut term = Terminal::new(TestBackend::new(w, h))?;
+                term.draw(|f| draw(f, &state, &Theme::new(profile, ascii)))?;
+                let frame = buffer_to_html_preview(name, term.backend().buffer(), profile);
+                frames.push_str(&format!(
+                    r#"<template id="{}-{w}-{}">{frame}</template>"#,
+                    &name[..2],
+                    profile.as_str()
+                ));
+            }
+        }
+    }
+    std::fs::write(
+        path,
+        include_str!("gallery.html").replace("<!-- frames -->", &frames),
+    )?;
     Ok(())
 }
 

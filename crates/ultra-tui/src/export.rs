@@ -52,57 +52,90 @@ fn color_to_css(color: Color, profile: ThemeProfile, is_bg: bool) -> &'static st
 }
 
 /// Convert a rendered `ratatui::Buffer` into an HTML `<pre>` block preserving exact cell styles.
-pub fn buffer_to_html_preview(
-    title: &str,
-    buf: &Buffer,
-    profile: ThemeProfile,
-) -> String {
+pub fn buffer_to_html_preview(title: &str, buf: &Buffer, profile: ThemeProfile) -> String {
     let area = buf.area;
     let base_bg = color_to_css(Color::Reset, profile, true);
     let base_fg = color_to_css(Color::Reset, profile, false);
 
-    let mut rows_html = String::new();
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
+    let mut html = String::new();
+    for y in area.top()..area.bottom() {
+        let mut skip = 0;
+        let mut last = String::new();
+        for x in area.left()..area.right() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             let cell = &buf[(x, y)];
             let sym = cell.symbol();
-            let reversed = cell.modifier.contains(Modifier::REVERSED);
-            let fg_c = if reversed { cell.bg } else { cell.fg };
-            let bg_c = if reversed { cell.fg } else { cell.bg };
-            let fg = color_to_css(fg_c, profile, reversed);
-            let bg = color_to_css(bg_c, profile, !reversed);
-            let bold = cell.modifier.contains(Modifier::BOLD);
-            let underline = cell.modifier.contains(Modifier::UNDERLINED);
-            let needs_span = fg != base_fg || bg != base_bg || bold || underline;
-            let escaped = escape_html(sym);
-            if needs_span {
-                let mut css = format!("color:{fg};");
-                if bg != base_bg {
-                    css.push_str(&format!("background:{bg};"));
-                }
-                if bold {
-                    css.push_str("font-weight:700;");
-                }
-                if underline {
-                    css.push_str("text-decoration:underline;");
-                }
-                rows_html.push_str(&format!("<span style=\"{css}\">{escaped}</span>"));
+            skip = unicode_width::UnicodeWidthStr::width(sym).saturating_sub(1);
+            let reverse = cell.modifier.contains(Modifier::REVERSED);
+            let (fg, bg) = if reverse {
+                (
+                    color_to_css(cell.bg, profile, true),
+                    color_to_css(cell.fg, profile, false),
+                )
             } else {
-                rows_html.push_str(&escaped);
+                (
+                    color_to_css(cell.fg, profile, false),
+                    color_to_css(cell.bg, profile, true),
+                )
+            };
+            let mut style = String::new();
+            if fg != base_fg {
+                style.push_str(&format!("color:{fg};"))
             }
+            if bg != base_bg {
+                style.push_str(&format!("background:{bg};"))
+            }
+            // The line weight is part of the glyph. A bold fallback can double its width.
+            if cell.modifier.contains(Modifier::BOLD) && !matches!(sym, "━" | "│" | "─") {
+                style.push_str("font-weight:700;")
+            }
+            if cell.modifier.contains(Modifier::UNDERLINED) {
+                style.push_str("text-decoration:underline;")
+            }
+            if style != last {
+                if !last.is_empty() {
+                    html.push_str("</span>");
+                }
+                if !style.is_empty() {
+                    html.push_str(&format!(r#"<span style="{style}">"#));
+                }
+                last = style;
+            }
+            html.push_str(&escape_html(sym));
         }
-        rows_html.push('\n');
+        if !last.is_empty() {
+            html.push_str("</span>");
+        }
+        html.push('\n');
+    }
+    format!(
+        r#"<pre aria-label="{}" data-theme="{}" data-width="{}" style="background:{base_bg};color:{base_fg}">{html}</pre>"#,
+        escape_html(title),
+        profile.as_str(),
+        area.width
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{layout::Rect, style::Style};
+    #[test]
+    fn meter_strokes_do_not_use_wide_bold_fallback_fonts() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "━━│─", Style::default().add_modifier(Modifier::BOLD));
+        let html = buffer_to_html_preview("chart", &buf, ThemeProfile::Dark);
+        assert!(!html.contains("font-weight:700;"));
     }
 
-    let font_px = if area.width >= 120 { "8.8px" } else { "10px" };
-    format!(
-        "<div class=\"term-frame\" data-theme=\"{theme}\" style=\"background:{base_bg};color:{base_fg};padding:10px 12px;border-radius:6px;border:1px solid var(--border);margin-bottom:12px;\">\
-         <div style=\"font-family:var(--font-sans);font-size:11px;letter-spacing:0.04em;text-transform:uppercase;opacity:0.75;margin-bottom:6px;\">{title} ({w}x{h} · {theme})</div>\
-         <pre style=\"margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace;font-size:{font_px};line-height:1.25;white-space:pre;overflow-x:auto;\">{rows_html}</pre>\
-         </div>",
-        title = escape_html(title),
-        w = area.width,
-        h = area.height,
-        theme = profile.as_str(),
-    )
+    #[test]
+    fn wide_characters_and_markup_keep_their_cell_positions() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
+        buf.set_string(0, 0, "文<&AB", Style::default());
+        let html = buffer_to_html_preview("x", &buf, ThemeProfile::Mono);
+        assert!(html.contains("文&lt;&amp;AB"));
+    }
 }

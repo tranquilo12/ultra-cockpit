@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ultra cockpit · Terminal review</title>
+<style>
+:root { color-scheme:light dark; font:14px/1.5 var(--font-sans,system-ui); color:var(--foreground,CanvasText); font-variant-numeric:tabular-nums }
+body { margin:0 auto; max-width:1440px }
+header,footer { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px 16px; padding:10px 0 }
+header { border-bottom:1px solid var(--border,GrayText) }
+strong { font-size:18px; margin-right:auto }
+select,button { font:inherit;color:inherit;background:none;border:0;border-bottom:1px solid var(--border,GrayText);padding:3px 0;cursor:pointer }
+main { container-type:inline-size; overflow:auto }
+pre { margin:12px 0; font:14px/1.32 var(--font-mono,ui-monospace),monospace; width:max-content; min-width:100%; direction:ltr; unicode-bidi:isolate; font-variant-ligatures:none }
+pre[data-width="160"] { font-size:clamp(11px,1cqw,14px) }
+pre[data-width="120"] { font-size:clamp(11px,1.32cqw,14px) }
+pre[data-width="80"] { font-size:clamp(11px,1.98cqw,14px) }
+pre[data-width="64"] { font-size:clamp(9px,2.50cqw,14px) }
+[hidden] { display:none }
+small { color:var(--muted-foreground,GrayText);font-size:12px }
+</style>
+</head>
+<body>
+<header>
+<strong>Ultra cockpit</strong>
+<select id="scene" aria-label="Screen">
+<option value="01">01 · Empty ledger</option><option value="02">02 · Ready</option>
+<option value="03">03 · Gate check</option><option value="04">04 · Two lanes</option>
+<option value="05">05 · Rate limit</option><option value="06">06 · Reserve change</option>
+<option value="07" selected>07 · Stop request</option><option value="08">08 · Settlement</option>
+<option value="09">09 · Disconnection</option><option value="10">10 · Confirmation</option>
+<option value="11">11 · Search</option><option value="12">12 · GPU preview</option>
+</select>
+<select id="size" aria-label="Terminal dimensions">
+<option value="64">64×16</option><option value="80">80×24</option>
+<option value="120" selected>120×36</option><option value="160">160×48</option>
+</select>
+<select id="theme" aria-label="Terminal theme"><option>dark</option><option>light</option><option>mono</option></select>
+</header>
+<main id="terminal"></main>
+<footer>
+<button id="trial">Start the three-second test</button>
+<button id="end" hidden>Exit test</button>
+<span id="instruction" aria-live="polite"></span>
+<small id="caption">Ratatui test data. No connection to the daemon.</small>
+</footer>
+<!-- frames -->
+<script>
+const get = id => document.getElementById(id);
+const screenArea = get("terminal");
+const scene = get("scene"), width = get("size"), theme = get("theme");
+const trial = get("trial"), end = get("end"), note = get("instruction");
+const trials = ["02","03","07","08","09"];
+let index = 0, timeout;
+function render(id) {
+  const frame = get([id, width.value, theme.value].join("-")).content.cloneNode(true);
+  screenArea.replaceChildren(frame);
+}
+function reset() {
+  clearTimeout(timeout);
+  scene.hidden = get("caption").hidden = trial.disabled = width.disabled = theme.disabled = false;
+  end.hidden = true;
+  trial.textContent = "Start the three-second test";
+  note.textContent = "";
+  render(scene.value);
+}
+for (const control of [scene,width,theme]) control.addEventListener("change",reset);
+trial.addEventListener("click",()=>{
+  if (end.hidden) {
+    index = 0;
+    scene.hidden = get("caption").hidden = width.disabled = theme.disabled = true;
+    end.hidden = false;
+    screenArea.replaceChildren();
+    note.textContent = "Identify the status and the next step.";
+    trial.textContent = "Show screen 1";
+    return;
+  }
+  if(index === trials.length) return reset();
+  note.textContent = "";
+  trial.disabled = true;
+  render(trials[index++]);
+  timeout = setTimeout(()=>{
+    screenArea.replaceChildren();
+    note.textContent = "Record the status and the next step.";
+    trial.textContent = index === trials.length ? "Finish" : "Show screen " + (index + 1);
+    trial.disabled = false;
+  },3000);
+});
+end.addEventListener("click",reset);
+width.value = innerWidth < 570 ? "64" : innerWidth < 860 ? "80" : "120";
+if (matchMedia("(prefers-color-scheme: light)").matches) theme.value="light";
+reset();
+</script>
+</body>
+</html>
