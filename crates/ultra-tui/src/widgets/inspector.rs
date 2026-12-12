@@ -1,127 +1,7 @@
-use super::{Panel, clock, leases::format_int};
+use super::{Panel, clock, cu};
 use crate::{AppState, InspectorTab};
-use ultra_contract::{GateStatus, SocketEvidenceState};
-use ultra_domain::{Accelerator, LaneKind};
 
-pub fn overview(p: &mut Panel<'_>, state: &AppState, dual: bool) {
-    let t = p.theme;
-    let s = &state.snapshot;
-    let w = p.w();
-    let passed = s
-        .gates
-        .iter()
-        .filter(|g| g.status == GateStatus::Pass)
-        .count();
-    let socket = match s.colab_socket_evidence {
-        SocketEvidenceState::Pass => "Clear",
-        SocketEvidenceState::Stale => "Stale",
-        SocketEvidenceState::Violation => "Violation",
-        SocketEvidenceState::Unknown => "Unknown",
-    };
-    let compact = p.h() < 10;
-    let mut y = if dual || compact { 0 } else { 1 };
-    if !dual {
-        let a = &s.allowances;
-        p.line(
-            y,
-            format!(
-                "{} CU left    Reserve {} CU    GCP {} / {}",
-                a.colab_available_mcu.format_cu_short(),
-                a.colab_floor_mcu.format_cu_short(),
-                a.gcp_spent_uusd.format_usd(),
-                a.gcp_active_cap_uusd.format_usd()
-            ),
-            t.body(),
-        );
-        y += if compact { 1 } else { 2 };
-    }
-    p.text(y, 0, 16, "System checks", t.heading());
-    p.right(
-        y,
-        w,
-        w - 18,
-        format!(
-            "{} of {} gates {}",
-            passed,
-            s.gates.len(),
-            if s.daemon_connected && !state.disconnected {
-                "current"
-            } else {
-                "at last check"
-            }
-        ),
-        t.body(),
-    );
-    y += if compact { 1 } else { 2 };
-    if compact {
-        p.line(
-            y,
-            format!(
-                "Mac {}   /   Socket {socket}   /   Queue {}",
-                s.mac_binding_status,
-                s.outbox_pending.len()
-            ),
-            t.secondary(),
-        );
-        y += 1;
-    } else {
-        for (label, value) in [("Mac", &*s.mac_binding_status), ("Colab socket", socket)] {
-            p.text(y, 0, 14, label, t.secondary());
-            p.right(y, w, w - 16, value, t.body());
-            y += 1;
-        }
-    }
-    if let Some(g) = s.gates.iter().find(|g| g.status != GateStatus::Pass)
-        && !s.admission_reason.contains(&g.gate_id)
-    {
-        p.text(
-            y,
-            0,
-            w - 15,
-            format!("{}   {}", g.gate_id, g.evidence_summary),
-            t.body(),
-        );
-        p.right(y, w, 14, g.status.as_str(), t.heading());
-        y += 1;
-    }
-    if s.reconciliation_pending
-        && let Some(wake) = &state.wake
-    {
-        p.line(y, format!("Before   {}", wake.previous), t.body());
-        p.line(
-            y + 1,
-            format!("{} UTC   Up to {}", clock(wake.time), wake.rate),
-            t.body(),
-        );
-        y += 2;
-    }
-    if compact {
-        p.line(
-            y,
-            format!(
-                "Video {} / {}   Music {} / {}",
-                format_int(s.allowances.flow_video_used.0),
-                format_int(s.allowances.flow_video_cap.0),
-                format_int(s.allowances.flow_music_used.0),
-                format_int(s.allowances.flow_music_cap.0)
-            ),
-            t.secondary(),
-        );
-        return;
-    }
-    y += if p.h() >= 19 { 3 } else { 1 };
-    p.text(y, 0, 15, "Recent events", t.heading());
-    p.right(y, w, 14, "UTC", t.secondary());
-    y += if dual { 2 } else { 1 };
-    if s.recent_events.is_empty() {
-        p.line(y, "No events yet", t.secondary())
-    }
-    for e in s.recent_events.iter().take(5) {
-        p.text(y, 0, w - 11, &e.summary, t.body());
-        p.right(y, w, 8, clock(e.wall_s), t.secondary());
-        y += 1;
-    }
-}
+use ultra_domain::{Accelerator, LaneKind, MilliCu};
 
 fn preview(p: &mut Panel<'_>, state: &AppState) {
     let s = &state.snapshot;
@@ -144,7 +24,7 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
         w,
         w - 22,
         format!(
-            "{}   /   mCU/h",
+            "{}   /   CU/h",
             tpu.map_or("No active TPU", |l| l.accelerator.short_name())
         ),
         t.secondary(),
@@ -191,14 +71,14 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
             gpu.short_name(),
             if active { t.heading() } else { t.body() },
         );
-        p.right(y, 20, 10, format_int(total), t.body());
+        p.right(y, 20, 10, cu(MilliCu(total)), t.body());
         p.right(
             y,
             35,
             13,
             format!(
                 "{} {}",
-                format_int(margin.saturating_abs()),
+                cu(MilliCu(margin.saturating_abs())),
                 if margin < 0 { "over" } else { "free" }
             ),
             t.body(),
@@ -216,13 +96,13 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
     }
     p.line(
         first + 3,
-        "Rate only. All other job checks apply.",
+        "CU means compute units. All other job checks apply.",
         t.secondary(),
     );
     if p.h() > 8 {
         p.line(
             first + 5,
-            format!("Limit {} mCU/h. No job changes.", format_int(limit)),
+            format!("Limit {} CU/h. No job changes.", cu(MilliCu(limit))),
             t.body(),
         );
         if p.h() >= 15 {
@@ -269,39 +149,6 @@ struct Row {
 fn rows(state: &AppState) -> Vec<Row> {
     let s = &state.snapshot;
     match state.active_tab {
-        InspectorTab::Budget => s
-            .owners
-            .iter()
-            .map(|o| Row {
-                label: o.owner_id.clone(),
-                value: format!("{} CU", o.colab_limit_mcu.format_cu_short()),
-                notes: vec![
-                    format!(
-                        "{} / {} CU   GCP {} / {}",
-                        o.colab_used_mcu.format_cu(),
-                        o.colab_limit_mcu.format_cu_short(),
-                        o.gcp_used_uusd.format_usd(),
-                        o.gcp_limit_uusd.format_usd()
-                    ),
-                    format!(
-                        "Video {} / {}   Music {} / {}",
-                        o.flow_video_used.0,
-                        o.flow_video_limit.0,
-                        o.flow_music_used.0,
-                        o.flow_music_limit.0
-                    ),
-                ],
-            })
-            .collect(),
-        InspectorTab::Gates => s
-            .gates
-            .iter()
-            .map(|g| Row {
-                label: format!("{:<4} {}", g.gate_id, g.evidence_summary),
-                value: format!("{}  {:>4}", g.status.as_str(), g.age_label),
-                notes: vec![g.detail.clone(), format!("Audit #{}", g.gate_seq)],
-            })
-            .collect(),
         InspectorTab::Bench => s
             .bench_receipts
             .iter()

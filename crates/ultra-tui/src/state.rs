@@ -5,6 +5,8 @@ use ultra_contract::{AdmissionBannerState, CockpitSnapshot, KillOutcome, SocketE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
     Overview,
+    Jobs,
+    Help,
     Preview,
     History,
     Budget,
@@ -15,7 +17,14 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 5] = [
+    pub const PRIMARY: [Self; 4] = [Self::Overview, Self::Jobs, Self::Budget, Self::Gates];
+
+    pub const ALL: [Self; 10] = [
+        Self::Help,
+        Self::Overview,
+        Self::Jobs,
+        Self::History,
+        Self::Preview,
         Self::Budget,
         Self::Gates,
         Self::Bench,
@@ -26,6 +35,8 @@ impl InspectorTab {
     pub const fn number(self) -> u8 {
         match self {
             Self::Overview => 0,
+            Self::Jobs => 8,
+            Self::Help => 9,
             Self::Preview => 6,
             Self::History => 7,
             Self::Budget => 1,
@@ -38,11 +49,13 @@ impl InspectorTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Overview => "Home",
+            Self::Jobs => "Jobs",
+            Self::Help => "Help",
             Self::Preview => "GPU preview",
             Self::History => "History",
-            Self::Budget => "Budget",
-            Self::Gates => "Checks",
+            Self::Budget => "Usage",
+            Self::Gates => "System",
             Self::Bench => "Bench",
             Self::Doctor => "Doctor",
             Self::Search => "Search",
@@ -88,7 +101,8 @@ pub struct AppState {
     pub search_input_active: bool,
     pub search_buffer: String,
     pub query: String,
-    prior: Option<(InspectorTab, Option<String>)>,
+    prior: Option<(InspectorTab, Option<String>, bool, bool)>,
+    pub show_all_checks: bool,
     pub wake: Option<WakeReport>,
     pub kill_flow: KillFlowState,
     pub show_diagnostics: bool,
@@ -109,6 +123,7 @@ impl AppState {
             search_buffer: String::new(),
             query: String::new(),
             prior: None,
+            show_all_checks: false,
             kill_flow: KillFlowState::Normal,
             show_diagnostics: false,
             status_notice: None,
@@ -158,7 +173,7 @@ impl AppState {
                 return (AdmissionBannerState::Hold, "Check the provider status.");
             }
             if s.colab_socket_evidence != SocketEvidenceState::Pass
-                || s.gates.len() != 12
+                || !self.complete_checks()
                 || s.gates
                     .iter()
                     .any(|g| g.status != ultra_contract::GateStatus::Pass)
@@ -184,13 +199,11 @@ impl AppState {
     /// Replace snapshot while preserving selection by stable identifier AND checking
     /// whether a pending kill confirmation target changed out from under the operator.
     pub fn apply_snapshot(&mut self, next: CockpitSnapshot) {
-        let next_fp = Self::compute_target_fingerprint(&next);
         if let KillFlowState::ConfirmTarget(ref frozen) = self.kill_flow
-            && frozen.target_fingerprint != next_fp
+            && frozen.target_fingerprint != Self::compute_target_fingerprint(&next)
         {
             self.kill_flow = KillFlowState::Invalidated {
-                reason: "Active lease set changed during confirmation; press K to re-target."
-                    .to_string(),
+                reason: "Jobs changed. Press K to review them again.".to_string(),
             };
         }
         self.disconnected = false;
@@ -213,10 +226,14 @@ impl AppState {
             .filter(|l| l.state.potentially_burning())
             .map(|l| {
                 format!(
-                    "{}:{}:{}",
+                    "{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}",
                     l.lease_id,
-                    l.accelerator.short_name(),
-                    l.state.as_str()
+                    l.owner_id,
+                    l.job_label,
+                    l.accelerator,
+                    l.lane,
+                    l.state.as_str(),
+                    l.rate_max_mcu_h.0
                 )
             })
             .collect();
@@ -230,15 +247,7 @@ impl AppState {
         for l in &self.snapshot.active_leases {
             if l.state.potentially_burning() {
                 lease_ids.push(l.lease_id.clone());
-                summary_lines.push(format!(
-                    "{}  {}  {}  {}  {} mCU/h  {}",
-                    l.lease_id,
-                    l.lane.as_str(),
-                    l.accelerator.short_name().trim_start_matches("TPU "),
-                    l.state.short_label(),
-                    l.rate_max_mcu_h.0,
-                    l.job_label
-                ));
+                summary_lines.push(format!("{}  /  {}", l.owner_id, l.job_label));
             }
         }
         FrozenKillTarget {
@@ -248,9 +257,41 @@ impl AppState {
         }
     }
 
+    pub fn complete_checks(&self) -> bool {
+        const REQUIRED: [&str; 12] = [
+            "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12",
+        ];
+        let gates = &self.snapshot.gates;
+        gates.len() == REQUIRED.len()
+            && REQUIRED
+                .iter()
+                .all(|id| gates.iter().any(|g| g.gate_id == *id))
+    }
+
+    pub fn visible_checks(&self) -> impl Iterator<Item = &ultra_contract::GateRecordView> {
+        self.snapshot
+            .gates
+            .iter()
+            .filter(|g| self.show_all_checks || g.status != ultra_contract::GateStatus::Pass)
+    }
+
+    pub fn cycle_page(&mut self, forward: bool) {
+        let pages = InspectorTab::PRIMARY;
+        let index = pages.iter().position(|page| *page == self.active_tab);
+        let offset = if forward { 1 } else { pages.len() - 1 };
+        self.select_tab(pages[index.map_or(0, |n| (n + offset) % pages.len())]);
+    }
+
     pub fn current_tab_ids(&self) -> Vec<String> {
         match self.active_tab {
-            InspectorTab::Overview | InspectorTab::Preview => vec![],
+            InspectorTab::Overview | InspectorTab::Preview | InspectorTab::Help => vec![],
+            InspectorTab::Jobs if self.offline() => vec![],
+            InspectorTab::Jobs => self
+                .snapshot
+                .active_leases
+                .iter()
+                .map(|job| job.lease_id.clone())
+                .collect(),
             InspectorTab::History => self
                 .snapshot
                 .recent_events
@@ -263,12 +304,7 @@ impl AppState {
                 .iter()
                 .map(|o| o.owner_id.clone())
                 .collect(),
-            InspectorTab::Gates => self
-                .snapshot
-                .gates
-                .iter()
-                .map(|g| g.gate_id.clone())
-                .collect(),
+            InspectorTab::Gates => self.visible_checks().map(|g| g.gate_id.clone()).collect(),
             InspectorTab::Bench => self
                 .snapshot
                 .bench_receipts
@@ -329,7 +365,12 @@ impl AppState {
 
     pub fn back(&mut self) {
         self.search_input_active = false;
-        let (tab, id) = self.prior.take().unwrap_or((InspectorTab::Overview, None));
+        let (tab, id, all, info) =
+            self.prior
+                .take()
+                .unwrap_or((InspectorTab::Overview, None, false, false));
+        self.show_all_checks = all;
+        self.show_diagnostics = info;
         self.active_tab = tab;
         self.selected_id = id;
         self.ensure_valid_selection();
@@ -399,16 +440,17 @@ impl AppState {
     }
 
     pub fn select_tab(&mut self, tab: InspectorTab) {
-        self.show_diagnostics = false;
         if self.active_tab != tab {
-            self.prior = Some((self.active_tab, self.selected_id.clone()));
+            self.prior = Some((
+                self.active_tab,
+                self.selected_id.take(),
+                self.show_all_checks,
+                self.show_diagnostics,
+            ));
         }
-        if tab == self.active_tab && tab != InspectorTab::Gates {
-            self.ensure_valid_selection();
-            return;
-        }
+        self.show_diagnostics = false;
+        self.show_all_checks = false;
         self.active_tab = tab;
-        self.selected_id = None;
         self.ensure_valid_selection();
     }
 }

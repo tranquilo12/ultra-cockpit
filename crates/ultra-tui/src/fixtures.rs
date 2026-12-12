@@ -56,7 +56,11 @@ fn all_gates(status: GateStatus, age: &str) -> Vec<GateRecordView> {
             gate_seq: (i + 1) as i64,
             status,
             evidence_summary: (*sum).into(),
-            detail: format!("{gid} ({sum}) verified against live runtime."),
+            detail: if status == GateStatus::Pending {
+                "No result on record.".into()
+            } else {
+                format!("{gid} ({sum}) verified against live runtime.")
+            },
             verified_wall_s: if status == GateStatus::Pending {
                 None
             } else {
@@ -244,6 +248,7 @@ pub fn fixture_one_failed_gate() -> AppState {
     if let Some(g11) = s.gates.iter_mut().find(|g| g.gate_id == "G11") {
         g11.status = GateStatus::Stale;
         g11.age_label = "8d".into();
+        g11.verified_wall_s = Some(FROZEN_WALL_S - 8 * 86_400);
         g11.detail = "G11 requires a current 10-minute empirical CU rate sample.".into();
     }
     AppState::new(s)
@@ -283,7 +288,7 @@ pub fn fixture_both_lanes_active() -> AppState {
     ];
     s.combined_rate_mcu_h = MilliCu(16_434);
     let mut st = AppState::new(s);
-    st.select_tab(InspectorTab::Budget);
+    st.select_tab(InspectorTab::Jobs);
     st
 }
 
@@ -373,6 +378,7 @@ pub fn fixture_shutdown_awaiting_provider() -> AppState {
     if let Some(g11) = s.gates.iter_mut().find(|g| g.gate_id == "G11") {
         g11.status = GateStatus::Stale;
         g11.age_label = "8d".into();
+        g11.verified_wall_s = Some(FROZEN_WALL_S - 8 * 86_400);
         g11.detail = "G11 requires a current rate sample. Admission remains blocked.".into();
     }
     s.recent_events = vec![

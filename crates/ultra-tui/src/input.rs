@@ -108,14 +108,42 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
     }
 
     // 3. Normal cockpit navigation & actions.
+    state.status_notice = None;
     match key.code {
         KeyCode::Char('q') => UiAction::Quit,
         KeyCode::Esc if state.show_diagnostics => {
             state.show_diagnostics = false;
             UiAction::None
         }
+        KeyCode::Esc if state.show_all_checks => {
+            state.show_all_checks = false;
+            state.ensure_valid_selection();
+            UiAction::None
+        }
         KeyCode::Esc => {
             state.back();
+            UiAction::None
+        }
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Right | KeyCode::Left => {
+            state.cycle_page(matches!(key.code, KeyCode::Tab | KeyCode::Right));
+            UiAction::None
+        }
+        KeyCode::Char('J') => {
+            state.select_tab(InspectorTab::Jobs);
+            UiAction::None
+        }
+        KeyCode::Char('?') => {
+            if state.active_tab == InspectorTab::Help {
+                state.back();
+            } else {
+                state.select_tab(InspectorTab::Help);
+            }
+            UiAction::None
+        }
+        KeyCode::Char('a') if state.active_tab == InspectorTab::Gates => {
+            state.show_diagnostics = false;
+            state.show_all_checks = !state.show_all_checks;
+            state.ensure_valid_selection();
             UiAction::None
         }
         KeyCode::Char('0') => {
@@ -159,15 +187,17 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
         KeyCode::Up | KeyCode::Char('k') => {
             if state.active_tab == InspectorTab::Overview {
                 state.select_tab(InspectorTab::Gates);
+            } else {
+                state.move_selection(-1);
             }
-            state.move_selection(-1);
             UiAction::None
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if state.active_tab == InspectorTab::Overview {
                 state.select_tab(InspectorTab::Gates);
+            } else {
+                state.move_selection(1);
             }
-            state.move_selection(1);
             UiAction::None
         }
         KeyCode::Char('r') => {
@@ -178,8 +208,12 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             state.select_tab(InspectorTab::Doctor);
             UiAction::RunDoctor
         }
-        KeyCode::Char('i') => {
-            state.show_diagnostics = !state.show_diagnostics;
+        KeyCode::Char('i') if InspectorTab::PRIMARY.contains(&state.active_tab) => {
+            if state.active_tab != InspectorTab::Jobs
+                || (!state.offline() && !state.snapshot.active_leases.is_empty())
+            {
+                state.show_diagnostics = !state.show_diagnostics;
+            }
             UiAction::None
         }
         KeyCode::Char('K') => {
@@ -193,6 +227,12 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             if frozen.lease_ids.is_empty() || state.offline() {
                 state.kill_flow = KillFlowState::Invalidated {
                     reason: "No current target".into(),
+                };
+            } else if frozen.lease_ids.len() > 2
+                || (frozen.lease_ids.len() == 2 && frozen.lease_ids[0] == frozen.lease_ids[1])
+            {
+                state.kill_flow = KillFlowState::Invalidated {
+                    reason: "Check the list of jobs.".into(),
                 };
             } else if frozen.lease_ids.iter().any(|id| {
                 id.is_empty()

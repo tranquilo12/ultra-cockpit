@@ -1,4 +1,5 @@
 mod allowances;
+mod checks;
 mod focus;
 mod footer;
 mod header;
@@ -6,9 +7,10 @@ mod inspector;
 mod kill_modal;
 mod leases;
 
-use crate::{AppState, InspectorTab, KillFlowState, Theme, layout::Grid, truncate_cells};
+use crate::{AppState, InspectorTab, KillFlowState, Theme, layout::page, truncate_cells};
 use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style};
 use ultra_contract::AdmissionBannerState;
+use ultra_domain::MilliCu;
 use unicode_width::UnicodeWidthStr;
 
 /// Only these methods write cells. All strings, including local event text, use
@@ -18,6 +20,7 @@ struct Panel<'a> {
     area: Rect,
     theme: &'a Theme,
     focus: Style,
+    used: u16,
 }
 impl Panel<'_> {
     fn w(&self) -> u16 {
@@ -31,6 +34,7 @@ impl Panel<'_> {
         if y >= self.h() || width == 0 {
             return;
         }
+        self.used = self.used.max(y + 1);
         let text = truncate_cells(text.as_ref(), width as usize, self.theme.glyphs.ascii_only);
         self.buf.set_stringn(
             self.area.x + x,
@@ -39,6 +43,10 @@ impl Panel<'_> {
             width as usize,
             style,
         );
+    }
+    fn action(&mut self, y: u16, label: &str) {
+        self.text(y, 0, 2, self.theme.glyphs.sel_mark, self.focus);
+        self.indent(y, label, self.focus);
     }
     fn line(&mut self, y: u16, text: impl AsRef<str>, style: Style) {
         self.text(y, 0, self.w(), text, style);
@@ -93,7 +101,7 @@ impl Panel<'_> {
 pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
     let mut area = frame.area();
     if area.width >= 64 && area.height >= 16 {
-        area = Grid::new(area).page;
+        area = page(area);
     }
     area.width = area.width.min(76);
     let mut p = Panel {
@@ -101,6 +109,7 @@ pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
         buf: frame.buffer_mut(),
         theme,
         focus: theme.hold(),
+        used: 0,
     };
     if fetching {
         p.line(0, "ULTRA  /  Checking local service", theme.heading());
@@ -130,45 +139,91 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         buf: frame.buffer_mut(),
         theme,
         focus,
+        used: 0,
     };
     if area.width < 64 || area.height < 16 {
-        pane.line(
-            0,
-            format!(
-                "NEW COLAB JOB   {:?}  {}",
-                state.admission().0,
-                state.admission().1
-            ),
-            focus,
-        );
+        pane.line(0, header::notice(state).action, focus);
         pane.line(1, "Resize to 64 x 16.  Esc cancel   q quit", theme.body());
         return;
     }
-    let grid = Grid::new(area);
-    pane.area = grid.page;
-    let message = header::message(state);
-    if focus::render(&mut pane, state, &message) {
+    let full = page(area);
+    pane.area = full;
+    if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) && !state.offline() {
+        kill_modal::render(&mut pane, state);
         return;
     }
-    pane.area.height = grid.leases.y - grid.page.y;
-    header::render(&mut pane, state, message);
-    pane.area = grid.leases;
-    leases::render(&mut pane, state);
-    let dual = grid.left != grid.right;
-    if dual {
-        pane.area = grid.left;
-        allowances::render(&mut pane, state);
+    header::navigation(&mut pane, state);
+    let home = state.active_tab == InspectorTab::Overview;
+    let mut start = 2;
+    let notice = header::notice(state);
+    if home
+        || (state.admission().0 != AdmissionBannerState::Allow
+            && !(notice.check && state.active_tab == InspectorTab::Gates))
+    {
+        pane.action(start, &notice.action);
+        start += 1;
+        if home
+            || state.offline()
+            || state.snapshot.colab_socket_evidence
+                == ultra_contract::SocketEvidenceState::Violation
+            || state.missing_release()
+            || state.snapshot.reconciliation_pending
+        {
+            pane.indent(start, &notice.reason, theme.body());
+            start += 1;
+        }
+        if full.height >= 20 && !(home && notice.check) {
+            start += 1;
+        }
     }
-    pane.area = grid.right;
-    if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
-        kill_modal::render(&mut pane, state);
-    } else if state.active_tab == InspectorTab::Overview {
-        inspector::overview(&mut pane, state, dual);
-    } else {
-        inspector::render(&mut pane, state);
+    pane.area.y += start;
+    pane.area.height -= start + 3;
+    pane.used = 0;
+    match state.active_tab {
+        InspectorTab::Overview => focus::render(&mut pane, state, notice.check),
+        InspectorTab::Jobs => leases::render(&mut pane, state),
+        InspectorTab::Budget => allowances::render(&mut pane, state),
+        InspectorTab::Gates => checks::render(&mut pane, state, notice.check),
+        InspectorTab::Help => footer::help(&mut pane, state),
+        _ => inspector::render(&mut pane, state),
     }
-    pane.area = grid.footer;
+    let end = (start + pane.used + 1).min(full.height - 3);
+    pane.area = Rect::new(full.x, full.y + end, full.width, 3);
     footer::render(&mut pane, state);
+}
+
+/// Preserve all three decimal places when needed, including fractional rates.
+fn cu(value: MilliCu) -> String {
+    value
+        .format_cu()
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn sample_age(label: &str) -> String {
+    let Some((digits, unit)) = label.split_at_checked(label.len().saturating_sub(1)) else {
+        return "Age unknown".into();
+    };
+    let Ok(n) = digits.parse::<u64>() else {
+        return "Age unknown".into();
+    };
+    let unit = match unit {
+        "d" => "day",
+        "h" => "hour",
+        "m" => "minute",
+        "s" => "second",
+        _ => return "Age unknown".into(),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..86400 => format!("{} min", seconds / 60),
+        _ => format!("{} d", seconds / 86400),
+    }
 }
 
 fn clock(t: i64) -> String {

@@ -76,7 +76,7 @@ def supply(server, snap=SNAP):
 def test_controls(server):
     for demo in ['01_empty_ledger', '04_both_lanes_active']:
         with terminal(server, demo) as (m, _, _):
-            frame(m, b'NEW COLAB JOB')
+            frame(m, b'Home')
             os.write(m, b'K')
             frame(m,b'')
             time.sleep(.2)
@@ -90,7 +90,7 @@ def test_controls(server):
             assert not select.select([server], [], [], 1.1)[0], "demo refresh contacted daemon"
     with terminal(server) as (m, _, _):
         supply(server)
-        frame(m, b'NEW COLAB JOB')
+        frame(m, b'Home')
         os.write(m, b'\x1b[200~K\r\x1b[201~')
         assert not select.select([server], [], [], .1)[0], "paste sent a daemon request"
         os.write(m, b'K')
@@ -108,8 +108,8 @@ def test_controls(server):
 
 def test_focus(server):
     for demo, title, detail in [
-        ('03', b'G11', b'630'),
-        ('07', b'TPSExperiments', b'l-gpu-812'),
+        ('03', b'Measure', b'630'),
+        ('07', b'TPSExperiments', b'32.2'),
         ('09', b'OFFLINE', b'710'),
     ]:
         with terminal(server, demo) as (m, _, _):
@@ -132,7 +132,7 @@ def test_focus(server):
         conn, req = request(server)
         assert req['request'] == 'GetSnapshot'
         conn.close()
-        frame(m, b'OFFLINE')
+        frame(m, b'Reconnect')
         os.write(m, b'i')
         frame(m, b'charges')
         os.write(m, b'r')
@@ -141,37 +141,54 @@ def test_focus(server):
     print('OK: three detail views, failed first read, lost connection and recovery')
 
 
+def test_pages(server):
+    with terminal(server, '07') as (m, proc, _):
+        frame(m, b'TPSExperiments')
+        size(m, 108, 26)
+        proc.send_signal(signal.SIGWINCH)
+        frame(m, b'Wait for Colab')
+        for key, evidence in [
+            (b'2', b'network'), (b'a', b'Coding'), (b'i', b'Audit'),
+            (b'0', b'TPSExperiments'), (b'\t', b'32.2'),
+            (b'1', b'Monthly'), (b'2', b'Before'), (b'?', b'Shift-Tab'),
+        ]:
+            os.write(m, key)
+            frame(m, evidence)
+        assert not select.select([server], [], [], .1)[0], 'page change contacted daemon'
+    print('OK: 108x26, four pages, all checks, audit details and help')
+
+
 def bench(server):
     samples = {k: [] for k in ['launch', 'tab', 'resize', 'during refresh']}
     for i in range(103):
         with terminal(server, '07_shutdown_awaiting_provider') as (m, _, start):
-            elapsed = frame(m, b'STOP REQUESTED', start)
+            elapsed = frame(m, b'Wait for Colab', start)
             if i >= 3:
                 samples['launch'].append(elapsed)
-            for key, word in [(b'1', b'Budg'), (b'2', b'Checks')] * 5:
+            for key, word in [(b'1', b'Monthly'), (b'2', b'Before')] * 5:
                 start = time.perf_counter_ns()
                 os.write(m, key)
                 elapsed = frame(m, word, start)
                 if i >= 3:
                     samples['tab'].append(elapsed)
         with terminal(server, '07_shutdown_awaiting_provider', True) as (m, p, _):
-            frame(m, b'STOP REQUESTED')
+            frame(m, b'Wait for Colab')
             start = time.perf_counter_ns()
             size(m)
             p.send_signal(signal.SIGWINCH)
-            elapsed = frame(m, b'STOP REQUESTED', start)
+            elapsed = frame(m, b'Wait for Colab', start)
             if i >= 3:
                 samples['resize'].append(elapsed)
         with terminal(server) as (m, _, _):
             supply(server)
-            frame(m, b'NEW COLAB JOB')
+            frame(m, b'Home')
             os.write(m, b'r')
             conn, req = request(server)
             with conn:
                 assert req['request'] == 'GetSnapshot'
                 start = time.perf_counter_ns()
                 os.write(m, b'1')
-                elapsed = frame(m, b'Budg', start)
+                elapsed = frame(m, b'Monthly', start)
                 assert elapsed < 250
                 time.sleep(max(0, (250 - elapsed) / 1000))
             if i >= 3:
@@ -181,7 +198,7 @@ def bench(server):
         print(key, len(series), 'p95', round(p95, 3), 'ms')
         assert p95 <= (16 if key == 'tab' else 50)
     with terminal(server, '07_shutdown_awaiting_provider') as (m, _, _):
-        frame(m, b'STOP REQUESTED')
+        frame(m, b'Wait for Colab')
         assert not select.select([server, m], [], [], 60)[0]
     print('OK: 60 seconds idle, no output or daemon traffic')
 
@@ -193,5 +210,6 @@ if __name__ == '__main__':
         listener.settimeout(2)
         test_controls(listener)
         test_focus(listener)
+        test_pages(listener)
         if '--bench' in sys.argv:
             bench(listener)

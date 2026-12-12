@@ -102,44 +102,59 @@ fn assert_tufte_cell_invariants(
 }
 
 fn assert_operational_state(name: &str, text: &str) {
-    let first = text.lines().next().unwrap_or_default();
-    let (status, columns): (&str, &[&str]) = match &name[..2] {
-        "03" => (
-            "BLOCKED",
-            &[
-                "NEW COLAB JOB",
-                "GPU",
-                "TPU",
-                "G11",
-                "i Balance and reserve",
-            ],
-        ),
-        "07" => (
-            "STOP REQUESTED",
-            &[
-                "G4 GPU",
-                "HOLD",
-                "TPSExperiments",
-                "DSpark D1-D8 judge",
-                "12.88 CU/h",
-                "K Stop",
-            ],
-        ),
-        "09" => (
+    let columns: &[&str] = match &name[..2] {
+        "01" => &["Device release time", "No result", "0 of 12 checks passed"],
+        "02" => &["Ready for", "710 compute units", "80 in reserve"],
+        "03" => &[
+            "New jobs must wait",
+            "10 minutes",
+            "8 days ago",
+            "11 of 12 checks passed",
+        ],
+        "04" => &[
+            "Colab jobs",
+            "G4 GPU",
+            "v5e-1 TPU",
+            "Max. CU/h",
+            "CU set aside",
+            "16.315",
+            "4.502",
+        ],
+        "05" => &[
+            "Stop the jobs",
+            "network connections",
+            "12.88 compute units",
+            "7.004 compute units",
+            "Status unknown",
+        ],
+        "06" => &["Ready for", "112 compute units", "40 in reserve"],
+        "07" => &[
+            "G4 GPU",
+            "Stop requested",
+            "TPSExperiments",
+            "DSpark D1-D8 judge",
+            "12.88 compute units per hour",
+            "K Stop all",
+            "Before the next job",
+        ],
+        "08" => &["Get a new Colab balance", "Released", "final charges"],
+        "09" => &[
             "OFFLINE",
-            &[
-                "Read only",
-                "Job status unknown",
-                "i Last record",
-                "2 Checks",
-            ],
-        ),
-        _ => (
-            "NEW COLAB JOB",
-            &["COLAB JOBS", "Reserved CU", "mCU/h", "GPU", "TPU"],
-        ),
+            "Read only",
+            "Job status unknown",
+            "i Last record",
+            "System",
+        ],
+        "10" => &[
+            "Stop both",
+            "l-gpu-01",
+            "l-tpu-02",
+            "Enter  Confirm stop",
+            "Esc  Cancel",
+        ],
+        "11" => &["Exp 12", "Search", "Esc Back"],
+        _ => unreachable!(),
     };
-    assert!(first.contains(status), "{name}: {first}");
     for word in columns {
         assert!(text.contains(word), "{name}: missing {word}\n{text}");
     }
@@ -183,9 +198,9 @@ fn compact_sub_80x24_retains_operational_state_and_kill_action() {
     let theme = Theme::new(ThemeProfile::Dark, false);
     let buf = render_buf(&state, 64, 16, &theme);
     let txt = buffer_text(&buf);
-    assert!(txt.contains("STOP REQUESTED"));
-    assert!(txt.contains("HOLD"));
-    assert!(txt.contains("i Job details"));
+    assert!(txt.contains("Stop requested"));
+    assert!(txt.contains("Wait for Colab"));
+    assert!(txt.contains("i Details"));
     assert!(txt.contains("G4"));
     assert!(txt.contains("K Stop"));
 }
@@ -277,12 +292,8 @@ fn no_stale_allow_and_no_empty_stop() {
     let mut s = ultra_tui::fixtures::fixture_all_gates_current();
     s.snapshot.ledger_age_s = 901;
     let theme = Theme::new(ThemeProfile::Dark, false);
-    assert!(
-        buffer_text(&render_buf(&s, 80, 24, &theme))
-            .lines()
-            .next()
-            .is_some_and(|line| line.contains("HOLD") && !line.contains("ALLOW"))
-    );
+    let text = buffer_text(&render_buf(&s, 80, 24, &theme));
+    assert!(text.contains("Get a new Colab balance") && !text.contains("Ready for"));
     handle_key_event(
         &mut s,
         KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
@@ -332,8 +343,9 @@ fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
                     assert!(!ascii || txt.is_ascii(), "{name} {w}");
                     assert!(lines[0].contains("DEMO"));
                     assert!(
-                        lines[0..4]
+                        lines
                             .iter()
+                            .take(5)
                             .any(|l| l.contains("▸") || l.contains('>'))
                     );
                     assert!(
@@ -344,25 +356,30 @@ fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
                     );
                     assert_operational_state(name, &txt);
                     if name.starts_with("10") {
-                        assert!(lines[h as usize - 1].contains("Confirm stop"));
-                        assert!(!txt.contains("j/k Select"));
-                        assert!(txt.contains("l-gpu-01") && txt.contains("l-tpu-02"));
-                    } else if matches!(&name[..2], "03" | "07" | "09") {
-                        assert!(txt.contains("r Refresh") && txt.contains("q Quit"));
-                        assert_eq!(txt.contains("K Stop"), name.starts_with("07"));
+                        assert!(txt.contains("Confirm stop") && !txt.contains("j/k Select"));
+                        assert!(!txt.contains("q Quit"));
                     } else {
-                        assert!(lines[h as usize - 1].contains("K Stop"));
+                        assert!(txt.contains("r Refresh") && txt.contains("q Quit"));
+                        let stoppable = state
+                            .snapshot
+                            .active_leases
+                            .iter()
+                            .any(|l| l.state.potentially_burning());
+                        assert_eq!(txt.contains("K Stop all"), stoppable);
+                        assert!(lines[0].contains("Tab Next"));
                     }
                     assert!(txt.matches("PASS").count() <= 1, "{name} {w}");
                     let expected = match &name[..2] {
-                        "01" => "Check gate G1",
-                        "02" | "04" | "06" | "11" => "Ready for",
-                        "03" => "Measure CU use for 10 minutes",
-                        "05" => "Colab sockets",
+                        "01" => "Device release time",
+                        "02" | "06" => "Ready for",
+                        "04" => "Colab jobs",
+                        "11" => "Search",
+                        "03" => "Measure Colab usage for 10 minutes",
+                        "05" => "network connections",
                         "07" => "Wait for Colab",
                         "08" => "Get a new Colab balance",
                         "09" => "Reconnect",
-                        "10" => "Check the lease IDs",
+                        "10" => "Stop both Colab jobs?",
                         _ => unreachable!(),
                     };
                     assert!(
@@ -380,7 +397,9 @@ fn one_cell_change_and_stable_selection() {
     let mut s = fixture_both_lanes_active();
     let theme = Theme::new(ThemeProfile::Dark, false);
     let mut next = s.snapshot.clone();
-    next.allowances.gcp_spent_uusd.0 += 10_000;
+    press(&mut s, KeyCode::Char('1'));
+    press(&mut s, KeyCode::Char('i'));
+    next.allowances.gcp_hourly_uusd.0 += 10_000;
     let before = render_buf(&s, 120, 36, &theme);
     s.apply_snapshot(next);
     let after = render_buf(&s, 120, 36, &theme);
@@ -391,23 +410,32 @@ fn one_cell_change_and_stable_selection() {
         .filter(|(a, b)| a != b)
         .collect();
     assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].0.symbol(), "0");
-    assert_eq!(changed[0].1.symbol(), "1");
+    assert_eq!(changed[0].0.symbol(), "2");
+    assert_eq!(changed[0].1.symbol(), "3");
+    press(&mut s, KeyCode::Char('J'));
+    let after = render_buf(&s, 120, 36, &theme);
     let text = buffer_text(&after);
     let end = |line: &str, value: &str| {
-        line.find(value)
-            .unwrap_or_else(|| panic!("Missing {value} in {line}"))
-            + value.len()
+        let (prefix, _) = line
+            .split_once(value)
+            .unwrap_or_else(|| panic!("Missing {value} in {line}"));
+        unicode_width::UnicodeWidthStr::width(prefix) + value.len()
     };
     let row = |rate: &str| {
         text.lines()
             .find(|l| l.contains(rate))
             .unwrap_or_else(|| panic!("Missing job rate {rate} in {text}"))
     };
-    let gpu = row("12,880");
-    let tpu = row("3,554");
-    assert_eq!(end(gpu, "12,880"), end(tpu, "3,554"));
+    let gpu = row("12.88");
+    let tpu = row("3.554");
+    assert_eq!(end(gpu, "12.88"), end(tpu, "3.554"));
     assert_eq!(end(gpu, "16.315"), end(tpu, "4.502"));
+    let job = s.selected_id.clone();
+    let mut updated = s.snapshot.clone();
+    updated.active_leases.reverse();
+    s.apply_snapshot(updated);
+    assert_eq!(s.selected_id, job);
+    press(&mut s, KeyCode::Char('1'));
     let id = s.selected_id.clone();
     let mut next = s.snapshot.clone();
     next.owners.reverse();
@@ -426,7 +454,7 @@ fn title_search_and_escape_restore_the_owner_and_selection() {
     let selected = state.selected_id.clone();
     let t = Theme::new(ThemeProfile::Dark, false);
     let text = buffer_text(&render_buf(&state, 80, 24, &t));
-    assert!(text.contains("320.0 CU") && text.contains("GCP $0.00"));
+    assert!(text.contains("320 CU") && text.contains("GCP $0.00"));
     for ch in "/nVFp4".chars() {
         press(&mut state, KeyCode::Char(ch));
     }
@@ -454,11 +482,11 @@ fn preview_compares_rates_and_cannot_submit() {
         ));
         for word in [
             "GPU rate preview",
-            "18,711",
-            "711 over",
+            "18.711",
+            "0.711 over",
             "Over limit",
-            "16,434",
-            "1,566 free",
+            "16.434",
+            "1.566 free",
             "Fits rate",
             "L4",
             "Current",
@@ -478,10 +506,10 @@ fn resize_at_breakpoints_preserves_critical_text() {
             let txt = buffer_text(&render_buf(&st, w, h, &theme));
             for token in [
                 "Wait for Colab",
-                "until release",
+                "until Colab releases",
                 "TPSExperiments",
-                "STOP REQUESTED",
-                "12.88 CU/h",
+                "Stop requested",
+                "12.88 compute units per hour",
                 "K Stop",
             ] {
                 assert!(txt.contains(token), "{w}x{h} {token}");
@@ -518,10 +546,10 @@ fn interruption_restores_prior_status_from_audit_after_restart() {
         ));
         for word in [
             "GPU STOP_REQUESTED",
-            "UNKNOWN",
+            "Job status unknown",
             "14:40:00 UTC",
             "12880 mCU/h",
-            "Check the runtime with the provider",
+            "Check the job status in Colab",
         ] {
             assert!(txt.contains(word), "{w} {word}");
         }
@@ -534,8 +562,8 @@ fn release_needs_confirmation_and_stale_snapshots_cannot_allow() {
     let theme = Theme::new(ThemeProfile::Dark, false);
     state.snapshot.active_leases[0].release_confirmed_wall_s = None;
     let text = buffer_text(&render_buf(&state, 120, 36, &theme));
-    assert!(text.contains("No release time") && text.contains("UNKNOWN"));
-    assert!(!text.contains("✓") && !text.contains("SETTLING"));
+    assert!(text.contains("No release time") && text.contains("Status unknown"));
+    assert!(!text.contains("✓") && !text.contains("Released"));
     let mut state = fixture_both_lanes_active();
     state.disconnected = true;
     let text = buffer_text(&render_buf(&state, 120, 36, &theme));
@@ -567,12 +595,9 @@ fn focused_views_keep_the_action_and_hide_unrelated_panels() {
             (
                 ultra_tui::fixtures::fixture_one_failed_gate(),
                 &[
-                    "NEW COLAB JOB",
-                    "BLOCKED",
-                    "GPU",
-                    "TPU",
+                    "New jobs must wait",
+                    "11 of 12 checks passed",
                     "10 minutes",
-                    "G11",
                     "8 days ago",
                 ][..],
                 &["710 CU", "80 CU", "630 CU", "before other deductions"][..],
@@ -580,14 +605,14 @@ fn focused_views_keep_the_action_and_hide_unrelated_panels() {
             (
                 fixture_shutdown_awaiting_provider(),
                 &[
-                    "STOP REQUESTED",
+                    "Stop requested",
                     "G4",
                     "GPU",
                     "TPSExperiments",
                     "DSpark D1-D8 judge",
                     "15 s ago",
-                    "12.88 CU/h",
-                    "release",
+                    "12.88 compute units per hour",
+                    "releases",
                     "K Stop",
                 ][..],
                 &["l-gpu-812", "32.2 CU", "80 CU", "job"][..],
@@ -601,17 +626,25 @@ fn focused_views_keep_the_action_and_hide_unrelated_panels() {
                     "70 min",
                     "Job status unknown",
                 ][..],
-                &["710 CU", "12 of 12", "Stale", "Last record"][..],
+                &["710 CU", "12 of 12", "70 min", "Last record"][..],
             ),
         ] {
             let text = overview_text(&state, w, h);
             for word in words {
                 assert!(text.contains(word), "{w}x{h} {word}\n{text}");
             }
-            assert!(text.lines().filter(|line| !line.trim().is_empty()).count() <= 7);
+            let budget = if text.contains("Stop requested") {
+                12
+            } else {
+                7
+            };
+            assert!(text.lines().filter(|line| !line.trim().is_empty()).count() <= budget);
             for hidden in [
                 "Monthly limits",
                 "ADMISSION",
+                "mCU",
+                "G11",
+                "lease ID",
                 "ACTIVE LEASES",
                 "Recent events",
                 "Idle",
@@ -635,7 +668,7 @@ fn disconnection_hides_cached_lanes_and_keeps_checks_read_only() {
     let mut st = fixture_both_lanes_active();
     let original = st.snapshot.clone();
     st.disconnected = true;
-    for key in ['0', 'i', '2', 'w', 'p', '0'] {
+    for key in ['0', 'i', '2', 'a', 'J', '1', 'w', 'p', '0'] {
         press(&mut st, KeyCode::Char(key));
         let text = overview_text(&st, 64, 16);
         for word in ["OFFLINE", "Read only", "Job status unknown"] {
@@ -645,14 +678,24 @@ fn disconnection_hides_cached_lanes_and_keeps_checks_read_only() {
             "K Stop",
             "ALLOW",
             "ACTIVE LEASES",
-            "Idle",
-            "16,434 /",
+            "GPU   Idle",
+            "TPU   Idle",
+            "16.434 /",
+            "Pallas telemetry",
             "Enter  Confirm",
         ] {
             assert!(!text.contains(hidden), "{key} {hidden}\n{text}");
         }
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.split_whitespace().last() == Some("Idle"))
+        );
         if key == '2' {
-            assert!(text.contains("Checks") && text.contains("G1 "));
+            assert!(text.contains("Last record") && text.contains("12 of 12 checks passed"));
+        }
+        if key == 'a' {
+            assert!(text.contains("Device release time") && text.contains("Passed"));
         }
     }
     press(&mut st, KeyCode::Char('K'));
@@ -706,8 +749,8 @@ fn a_stop_on_one_lane_does_not_hide_the_other_lane() {
             "DSpark D1-D8 judge",
             "G4",
             "TPU",
-            "ACTIVE",
-            "3,554",
+            "Active",
+            "3.554",
             "K Stop",
         ] {
             assert!(text.contains(word), "{w}: {word}\n{text}");
@@ -745,8 +788,193 @@ fn explicit_read_only_session_never_suggests_a_live_refresh_or_stop() {
 fn socket_and_recovery_warnings_take_priority_over_a_stop() {
     let mut state = fixture_shutdown_awaiting_provider();
     state.snapshot.colab_socket_evidence = ultra_contract::SocketEvidenceState::Violation;
-    assert!(overview_text(&state, 64, 16).contains("Check the Colab sockets"));
+    assert!(overview_text(&state, 64, 16).contains("Check Colab network connections"));
     state.snapshot.colab_socket_evidence = ultra_contract::SocketEvidenceState::Stale;
     state.snapshot.reconciliation_pending = true;
-    assert!(overview_text(&state, 64, 16).contains("Check the runtime with the provider"));
+    assert!(overview_text(&state, 64, 16).contains("Check the job status in Colab"));
+}
+
+#[test]
+fn ipad_system_explains_the_stop_and_the_next_check_separately() {
+    let mut s = fixture_shutdown_awaiting_provider();
+    s.demo = true;
+    let original = s.snapshot.clone();
+    for key in ['0', '2'] {
+        press(&mut s, KeyCode::Char(key));
+        let text = overview_text(&s, 108, 26);
+        for term in [
+            "Wait for Colab to confirm the stop.",
+            "Measure Colab usage for 10 minutes.",
+            "8 days ago",
+            "11 of 12 checks passed",
+        ] {
+            assert!(text.contains(term), "{key} {term}\n{text}");
+        }
+        for raw in [
+            "G11",
+            "SIGTERM",
+            "G1 ",
+            "mCU",
+            "HOLD",
+            "11 / 12",
+            "Admission",
+            "Settle",
+            "5,120 free",
+            "Idle",
+        ] {
+            assert!(!text.contains(raw), "{key} {raw}\n{text}");
+        }
+    }
+    press(&mut s, KeyCode::Char('i'));
+    let audit = overview_text(&s, 108, 26);
+    assert!(audit.contains("G11") && audit.contains("Audit #11"));
+    assert!(audit.contains("Colab network   Stale") && audit.contains("Last network check"));
+    press(&mut s, KeyCode::Esc);
+    press(&mut s, KeyCode::Char('a'));
+    let all = overview_text(&s, 108, 26);
+    assert!(all.contains("Device release") && all.contains("Coding status"));
+    press(&mut s, KeyCode::Up);
+    assert!(overview_text(&s, 108, 26).contains("11 of 12 checks passed"));
+    press(&mut s, KeyCode::Esc);
+    assert_eq!(s.selected_id.as_deref(), Some("G11"));
+    assert_eq!(s.snapshot, original);
+}
+
+#[test]
+fn primary_pages_use_real_units_and_return_to_the_same_selection() {
+    use ultra_tui::InspectorTab;
+    let mut st = fixture_shutdown_awaiting_provider();
+    let snap = st.snapshot.clone();
+    for (key, tab) in [
+        (KeyCode::Tab, InspectorTab::Jobs),
+        (KeyCode::Right, InspectorTab::Budget),
+        (KeyCode::Tab, InspectorTab::Gates),
+        (KeyCode::Right, InspectorTab::Overview),
+        (KeyCode::BackTab, InspectorTab::Gates),
+        (KeyCode::Left, InspectorTab::Budget),
+        (KeyCode::Char('J'), InspectorTab::Jobs),
+    ] {
+        assert_eq!(press(&mut st, key), UiAction::None);
+        assert_eq!(st.active_tab, tab);
+        for (w, h) in [(64, 16), (80, 24), (108, 26), (120, 36), (160, 48)] {
+            let text = overview_text(&st, w, h);
+            assert!(text.contains("Wait for Colab") && text.contains("K Stop all"));
+            assert!(!text.contains("mCU") && !text.contains("G11") && !text.contains("Idle"));
+            let words: &[&str] = match tab {
+                InspectorTab::Jobs => &[
+                    "Max. CU/h",
+                    "CU set aside",
+                    "12.88",
+                    "32.2",
+                    "TPSExperiments",
+                    "DSpark D1-D8 judge",
+                ],
+                InspectorTab::Budget => &[
+                    "710 CU",
+                    "80 CU",
+                    "630 CU",
+                    "12.88 / 18 CU/h",
+                    "5.12 CU/h left",
+                    "$12.40",
+                    "$23.60",
+                    "3,400",
+                    "13,600",
+                ],
+                InspectorTab::Gates => &[
+                    "11 of 12 checks passed",
+                    "8 days ago",
+                    "10 minutes",
+                    "network connections",
+                    "a All checks",
+                ],
+                InspectorTab::Overview => &[
+                    "15 s ago",
+                    "12.88 compute units per hour",
+                    "Before the next job",
+                ],
+                _ => unreachable!(),
+            };
+            for word in words {
+                assert!(text.contains(word), "{tab:?} {word}\n{text}");
+            }
+        }
+    }
+    press(&mut st, KeyCode::Char('i'));
+    press(&mut st, KeyCode::Char('?'));
+    assert!(overview_text(&st, 64, 16).contains("Shift-Tab"));
+    press(&mut st, KeyCode::Esc);
+    assert!(st.show_diagnostics);
+    assert!(overview_text(&st, 64, 16).contains("l-gpu-812"));
+    assert_eq!(snap, st.snapshot);
+}
+
+#[test]
+fn system_follows_unresolved_checks_without_counting_the_cursor() {
+    use ultra_contract::GateStatus;
+    let mut st = ultra_tui::fixtures::fixture_empty_ledger();
+    press(&mut st, KeyCode::Char('2'));
+    let first = overview_text(&st, 64, 16);
+    assert!(first.contains("Issue 1 of 12") && !first.contains("Process shutdown"));
+    press(&mut st, KeyCode::Down);
+    let second = overview_text(&st, 64, 16);
+    assert!(second.contains("Process shutdown") && second.contains("0 of 12 checks passed"));
+    let mut snap = st.snapshot.clone();
+    snap.gates[0].status = GateStatus::Pass;
+    st.apply_snapshot(snap);
+    assert_eq!(st.selected_id.as_deref(), Some("G2"));
+    assert!(overview_text(&st, 64, 16).contains("Issue 1 of 11"));
+    press(&mut st, KeyCode::Char('a'));
+    press(&mut st, KeyCode::Up);
+    press(&mut st, KeyCode::Char('/'));
+    press(&mut st, KeyCode::Esc);
+    assert!(st.show_all_checks);
+    assert_eq!(st.selected_id.as_deref(), Some("G1"));
+    press(&mut st, KeyCode::Esc);
+    assert_eq!(st.selected_id.as_deref(), Some("G2"));
+    let mut snap = ultra_tui::fixtures::fixture_all_gates_current().snapshot;
+    st.apply_snapshot(snap.clone());
+    assert!(st.selected_id.is_none());
+    assert!(overview_text(&st, 64, 16).contains("12 of 12 checks passed"));
+    snap.gates[11].gate_id = "G1".into();
+    st.apply_snapshot(snap);
+    assert!(overview_text(&st, 64, 16).contains("Incomplete set"));
+    press(&mut st, KeyCode::Char('0'));
+    assert!(!overview_text(&st, 64, 16).contains("Ready for"));
+}
+
+#[test]
+fn one_cent_spent_changes_only_the_two_related_amounts() {
+    let mut st = fixture_both_lanes_active();
+    press(&mut st, KeyCode::Char('1'));
+    let before = overview_text(&st, 108, 26);
+    st.snapshot.allowances.gcp_spent_uusd.0 += 10_000;
+    let after = overview_text(&st, 108, 26);
+    assert!(after.contains("$12.41") && after.contains("$23.59"));
+    assert_eq!(
+        before
+            .replace("$12.40", "$12.41")
+            .replace("$23.60", "$23.59"),
+        after
+    );
+}
+
+#[test]
+fn confirmation_requires_a_complete_stable_list_of_jobs() {
+    let mut st = fixture_kill_confirmation();
+    let mut snap = st.snapshot.clone();
+    snap.active_leases[0].job_label = "Other job".into();
+    st.apply_snapshot(snap);
+    assert!(matches!(st.kill_flow, KillFlowState::Invalidated { .. }));
+    for duplicate in [true, false] {
+        let mut st = fixture_both_lanes_active();
+        let job = st.snapshot.active_leases[0].clone();
+        if duplicate {
+            st.snapshot.active_leases[1] = job;
+        } else {
+            st.snapshot.active_leases.push(job);
+        }
+        press(&mut st, KeyCode::Char('K'));
+        assert_eq!(press(&mut st, KeyCode::Enter), UiAction::None);
+        assert!(matches!(st.kill_flow, KillFlowState::Invalidated { .. }));
+    }
 }

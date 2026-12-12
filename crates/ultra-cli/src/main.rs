@@ -495,6 +495,7 @@ fn run_acceptance_demo() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Export real `TestBackend` Ratatui buffers into a self-contained Tufte HTML preview page.
 fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use ultra_tui::InspectorTab;
     let mut frames = String::new();
     let mut states = all_eleven_fixtures();
     let mut preview = fixture_both_lanes_active();
@@ -503,21 +504,37 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     for (name, mut state) in states {
         state.demo = true;
         let id = &name[..2];
-        let versions: &[&str] = match id {
-            "03" | "07" | "09" => &["", "-info"],
-            _ => &[""],
-        };
-        for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
-            for profile in ThemeProfile::ALL {
-                for suffix in versions {
-                    state.show_diagnostics = !suffix.is_empty();
-                    let mut term = Terminal::new(TestBackend::new(w, h))?;
-                    term.draw(|f| draw(f, &state, &Theme::new(profile, ascii)))?;
-                    let frame = buffer_to_html_preview(name, term.backend().buffer(), profile);
-                    frames.push_str(&format!(
-                        r#"<template id="{id}-{w}-{}{suffix}">{frame}</template>"#,
-                        profile.as_str()
-                    ));
+        let mut pages = vec![("", state.clone())];
+        if id == "07" {
+            for (page, tab) in [
+                ("-jobs", InspectorTab::Jobs),
+                ("-usage", InspectorTab::Budget),
+                ("-system", InspectorTab::Gates),
+                ("-all", InspectorTab::Gates),
+            ] {
+                let mut view = state.clone();
+                view.select_tab(tab);
+                view.show_all_checks = page == "-all";
+                pages.push((page, view));
+            }
+        }
+        let details = matches!(id, "03" | "07" | "09");
+        for (page, mut state) in pages {
+            for (w, h) in [(64, 16), (80, 24), (108, 26), (120, 36), (160, 48)] {
+                for profile in ThemeProfile::ALL {
+                    for suffix in ["", "-info"] {
+                        state.show_diagnostics = !suffix.is_empty();
+                        if state.show_diagnostics && !details {
+                            continue;
+                        }
+                        let mut term = Terminal::new(TestBackend::new(w, h))?;
+                        term.draw(|f| draw(f, &state, &Theme::new(profile, ascii)))?;
+                        let frame = buffer_to_html_preview(name, term.backend().buffer(), profile);
+                        frames.push_str(&format!(
+                            r#"<template id="{id}-{w}-{}{page}{suffix}">{frame}</template>"#,
+                            profile.as_str()
+                        ));
+                    }
                 }
             }
         }
@@ -558,6 +575,9 @@ fn run_interactive_tui(
     let _restore = RestoreTerminal;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    // Crossterm installs the resize signal handler on the first poll. Arm it
+    // before the first frame so an immediate resize cannot lose SIGWINCH.
+    let _ = event::poll(Duration::ZERO)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let (tx, rx) = mpsc::channel();
     let offline_ro = session.as_ref().is_some_and(|s| s.offline_ro);
@@ -600,7 +620,7 @@ fn run_interactive_tui(
                     state.kill_flow = if ok {
                         KillFlowState::Outcome {
                             outcome: KillOutcome::StopRequested,
-                            detail: "Wait for provider release".into(),
+                            detail: "Stop request recorded.".into(),
                         }
                     } else {
                         KillFlowState::Outcome {

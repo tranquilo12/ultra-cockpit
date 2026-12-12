@@ -1,38 +1,69 @@
-use super::Panel;
-use super::leases::format_int;
-use crate::{AppState, KillFlowState};
-use ultra_contract::{
-    AdmissionBannerState as Status, GateRecordView, GateStatus, LeaseView, SocketEvidenceState,
-};
-use ultra_domain::LeaseState;
+use super::{Panel, checks, cu, elapsed};
+use crate::{AppState, InspectorTab};
+use ultra_contract::{AdmissionBannerState, GateStatus, SocketEvidenceState};
+use ultra_domain::{AdmissionPolicy, LeaseState};
 
-/// Select the most important condition once, before choosing a layout.
-pub(super) enum Message<'a> {
-    Offline,
-    Rate(&'a GateRecordView),
-    Stop(&'a LeaseView),
-    Standard(String, String),
+pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
+    let t = p.theme;
+    let mut x = 0;
+    for tab in InspectorTab::PRIMARY {
+        let label = tab.label();
+        let active = state.active_tab == tab;
+        let style = if active {
+            t.heading()
+                .add_modifier(ratatui::style::Modifier::UNDERLINED)
+        } else {
+            t.secondary()
+        };
+        p.text(0, x, 10, label, style);
+        x += label.len() as u16 + if p.w() >= 74 { 5 } else { 3 };
+    }
+    if !state.search_input_active {
+        p.text(0, x + 2, 10, "Tab Next", t.secondary());
+    }
+    let tag = match (state.demo, state.offline()) {
+        (true, true) => "DEMO   OFFLINE",
+        (true, _) => "DEMO",
+        (_, true) => "OFFLINE",
+        _ => "ULTRA",
+    };
+    p.right(0, p.w(), 16, tag, t.secondary());
 }
 
-pub(super) fn message(state: &AppState) -> Message<'_> {
-    let s = &state.snapshot;
-    let (status, why) = state.admission();
-    if state.offline() {
-        return Message::Offline;
+pub struct Notice {
+    pub action: String,
+    pub reason: String,
+    pub check: bool,
+}
+
+impl Notice {
+    fn new(action: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            reason: reason.into(),
+            check: false,
+        }
     }
-    if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
-        return Message::Standard(
-            "Check the lease IDs for the selected jobs.".into(),
-            "A stop request cannot prove release.".into(),
+}
+
+/// Keep the same urgent instruction when the operator changes pages.
+pub fn notice(state: &AppState) -> Notice {
+    let s = &state.snapshot;
+    let a = &s.allowances;
+    if state.offline() {
+        return Notice::new(
+            if state.offline_ro {
+                "Restart without --offline-ro for live data."
+            } else {
+                "Reconnect to the local service."
+            },
+            "Read only. Job status unknown. Charges can continue.",
         );
     }
     if s.colab_socket_evidence == SocketEvidenceState::Violation {
-        return Message::Standard(
-            "Stop compute. Check the Colab sockets.".into(),
-            format!(
-                "Socket violation  /  Rate limit {} mCU/h",
-                format_int(s.max_combined_rate_mcu_h.0)
-            ),
+        return Notice::new(
+            "Stop the jobs. Check Colab network connections.",
+            "Colab reported an unexpected network connection.",
         );
     }
     if s.reconciliation_pending
@@ -40,185 +71,90 @@ pub(super) fn message(state: &AppState) -> Message<'_> {
             .iter()
             .any(|l| l.state == LeaseState::Unknown)
     {
-        return Message::Standard(
-            "Check the runtime with the provider.".into(),
-            "Runtime status unknown. Charges can continue.  w History".into(),
+        return Notice::new(
+            "Check the job status in Colab.",
+            "Job status unknown. Charges can continue.",
         );
     }
-    if let Some(job) = s
-        .active_leases
+    if s.active_leases
         .iter()
-        .find(|l| l.state == LeaseState::StopRequested)
+        .any(|l| l.state == LeaseState::StopRequested)
     {
-        return Message::Stop(job);
+        return Notice::new(
+            "Wait for Colab to confirm the stop.",
+            "Charges can continue until Colab releases the device.",
+        );
     }
     if state.missing_release() {
-        return Message::Standard(
-            "Check release with the provider.".into(),
-            "No release time on record. Charges can continue.".into(),
+        return Notice::new(
+            "Check the stop with Colab.",
+            "No release time on record. Job status unknown.",
         );
     }
     if let Some(time) = s.settlement.cooldown_remaining_s
         && time > 0
     {
-        return Message::Standard(
+        return Notice::new(
             format!("Wait {time} s before the next balance check."),
-            "The settlement interval is 1,200 seconds.".into(),
+            "Allow 20 minutes for final charges after release.",
         );
     }
-    if s.settlement.awaiting_balance_refresh
-        || (s.ledger_age_s > ultra_domain::AdmissionPolicy::default().max_balance_age_s.0
-            && status == Status::Hold)
-    {
-        return Message::Standard(
-            "Get a new Colab balance.".into(),
-            "The last balance cannot authorize compute.".into(),
+    if s.settlement.awaiting_balance_refresh || s.settlement.cooldown_remaining_s == Some(0) {
+        return Notice::new(
+            "Get a new Colab balance.",
+            "Colab released the device. Verify the final charges.",
         );
     }
-    let a = &s.allowances;
-    if status == Status::Allow {
-        return Message::Standard(
-            "Ready for a new Colab job.".into(),
+    if s.combined_rate_mcu_h > s.max_combined_rate_mcu_h {
+        return Notice::new(
+            "Reduce the combined Colab rate.",
             format!(
-                "{} CU above the reserve. Check the rate before launch.",
-                ultra_domain::MilliCu(a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0))
-                    .format_cu_short()
+                "Up to {} CU/h exceeds the {} CU/h limit.",
+                cu(s.combined_rate_mcu_h),
+                cu(s.max_combined_rate_mcu_h)
             ),
         );
     }
-    if s.combined_rate_mcu_h > s.max_combined_rate_mcu_h
-        || a.colab_available_mcu <= a.colab_floor_mcu
-    {
-        return Message::Standard("Check the compute limits.".into(), why.into());
+    if a.colab_available_mcu <= a.colab_floor_mcu {
+        return Notice::new(
+            "Keep the Colab reserve intact.",
+            format!(
+                "Balance {} CU. Reserve {} CU. No new jobs.",
+                cu(a.colab_available_mcu),
+                cu(a.colab_floor_mcu)
+            ),
+        );
     }
     if let Some(g) = s.gates.iter().find(|g| g.status != GateStatus::Pass) {
-        if g.gate_id == "G11" && g.status == GateStatus::Stale {
-            return Message::Rate(g);
-        }
-        return Message::Standard(
-            format!("Check gate {} before launch.", g.gate_id),
-            format!(
-                "{}  /  {}  /  {}  /  {}",
-                g.gate_id,
-                g.status.as_str(),
-                g.evidence_summary,
-                g.age_label
-            ),
+        return Notice {
+            action: checks::action(g),
+            reason: checks::reason(g),
+            check: true,
+        };
+    }
+    if s.ledger_age_s > AdmissionPolicy::default().max_balance_age_s.0 {
+        return Notice::new(
+            "Get a new Colab balance.",
+            format!("The last balance is {} old.", elapsed(s.ledger_age_s)),
         );
     }
-    Message::Standard("Check the job requirements.".into(), why.into())
-}
-
-pub(super) fn render(p: &mut Panel<'_>, state: &AppState, message: Message<'_>) {
-    let t = p.theme;
-    let status = match state.admission().0 {
-        Status::Allow => "ALLOW",
-        Status::Hold => "HOLD",
-        Status::Blocked => "BLOCKED",
-    };
-    let mode = if state.demo { "DEMO" } else { "LIVE" };
-    p.text(0, 0, 5, "ULTRA", t.heading());
-    p.text(0, 7, 16, "/  NEW COLAB JOB", t.secondary());
-    p.text(0, 25, 7, status, p.focus);
-    let age = state.snapshot.ledger_age_s;
-    let age = if age >= 3600 {
-        format!("{}h {:02}m", age / 3600, age % 3600 / 60)
-    } else {
-        format!("{age}s")
-    };
-    p.right(
-        0,
-        p.w(),
-        29,
-        format!("{mode}  /  Balance {age} ago"),
-        t.secondary(),
-    );
-    let lead = if p.h() >= 6 { 2 } else { 1 };
-    let (title, note) = match message {
-        Message::Standard(title, note) => (title, note),
-        Message::Stop(job) => {
-            let jobs = &state.snapshot.active_leases;
-            if jobs.len() > 1 && jobs.iter().all(|j| j.state == LeaseState::StopRequested) {
-                (
-                    "Wait for Colab to release both devices.".into(),
-                    "Charges can continue until release.".into(),
-                )
-            } else {
-                (
-                    format!(
-                        "Wait for {} release. Charges can continue.",
-                        job.accelerator.short_name()
-                    ),
-                    format!("{}  /  {}", job.owner_id, job.job_label),
-                )
-            }
-        }
-        Message::Rate(gate) => (
-            "Measure CU use for 10 minutes.".into(),
-            format!(
-                "New GPU and TPU jobs must wait. G11 age  {}",
-                gate.age_label
-            ),
-        ),
-        Message::Offline => unreachable!("offline records use the read-only view"),
-    };
-    let mark = if t.glyphs.ascii_only { ">" } else { "▸" };
-    p.text(lead, 0, 2, mark, p.focus);
-    let step = if state
-        .snapshot
-        .active_leases
-        .iter()
-        .any(|l| l.state == LeaseState::StopRequested)
-    {
-        Some(0)
-    } else if state
-        .snapshot
-        .settlement
-        .cooldown_remaining_s
-        .is_some_and(|s| s > 0)
-    {
-        Some(1)
-    } else if state.snapshot.settlement.awaiting_balance_refresh {
-        Some(2)
-    } else {
-        None
-    };
-    let progress = step.filter(|_| {
-        p.w() >= 102
-            && state.snapshot.daemon_connected
-            && !state.disconnected
-            && !state.snapshot.reconciliation_pending
-            && !state.missing_release()
-            && !matches!(state.kill_flow, KillFlowState::ConfirmTarget(_))
-    });
-    let end = if progress.is_some() {
-        p.w() - 36
-    } else {
-        p.w()
-    };
-    p.text(lead, 3, end - 3, title, t.heading());
-    p.text(lead + 1, 3, end - 3, note, t.secondary());
-    if let Some(current) = progress {
-        let x = p.w() - 33;
-        for (i, name) in ["Release", "Settle", "Balance"].iter().enumerate() {
-            let left = x + i as u16 * 13;
-            let style = if i == current { p.focus } else { t.secondary() };
-            let point = match (i.cmp(&current), t.glyphs.ascii_only) {
-                (std::cmp::Ordering::Less, true) => "+",
-                (std::cmp::Ordering::Equal, true) => "*",
-                (_, true) => "o",
-                (std::cmp::Ordering::Less, false) => "✓",
-                (std::cmp::Ordering::Equal, false) => "●",
-                _ => "○",
-            };
-            p.text(lead, left + 3, 1, point, style);
-            if i < 2 {
-                p.text(lead, left + 5, 9, t.glyphs.h_rule.repeat(9), t.rule());
-            }
-            p.text(lead + 1, left, 7, name, style);
-        }
+    if s.colab_socket_evidence != SocketEvidenceState::Pass {
+        return Notice::new("Check Colab network connections.", checks::network(state));
     }
-    if p.h() >= 6 {
-        p.rule(lead + 2)
+    if state.admission().0 == AdmissionBannerState::Allow {
+        if s.active_leases.len() >= 2 {
+            return Notice::new(
+                "Both Colab devices are in use.",
+                "Wait for a free device before the next job.",
+            );
+        }
+        return Notice::new(
+            "Ready for a new Colab job.",
+            "Check the device rate before you start.",
+        );
     }
+    Notice::new(
+        "Review System before the next job.",
+        "Colab cannot start a new job yet.",
+    )
 }
