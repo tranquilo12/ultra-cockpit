@@ -83,21 +83,24 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
     if state.search_input_active {
         match key.code {
             KeyCode::Esc => {
-                state.search_input_active = false;
+                state.back();
                 return UiAction::None;
             }
             KeyCode::Enter => {
                 state.search_input_active = false;
-                state.select_tab(InspectorTab::Search);
+                state.query = state.search_buffer.clone();
+                state.ensure_valid_selection();
                 return UiAction::SubmitSearch(state.search_buffer.clone());
             }
             KeyCode::Backspace => {
                 state.search_buffer.pop();
+                state.ensure_valid_selection();
                 return UiAction::None;
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if state.search_buffer.len() < 120 {
                     state.search_buffer.push(c);
+                    state.ensure_valid_selection();
                 }
                 return UiAction::None;
             }
@@ -108,6 +111,22 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
     // 3. Normal cockpit navigation & actions.
     match key.code {
         KeyCode::Char('q') => UiAction::Quit,
+        KeyCode::Esc => {
+            state.back();
+            UiAction::None
+        }
+        KeyCode::Char('0') => {
+            state.select_tab(InspectorTab::Overview);
+            UiAction::None
+        }
+        KeyCode::Char('p') => {
+            state.select_tab(InspectorTab::Preview);
+            UiAction::None
+        }
+        KeyCode::Char('w') => {
+            state.select_tab(InspectorTab::History);
+            UiAction::None
+        }
         KeyCode::Char('1') => {
             state.select_tab(InspectorTab::Budget);
             UiAction::None
@@ -129,15 +148,22 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             UiAction::None
         }
         KeyCode::Char('/') => {
+            state.search_buffer.clear();
             state.search_input_active = true;
             state.select_tab(InspectorTab::Search);
             UiAction::None
         }
         KeyCode::Up | KeyCode::Char('k') => {
+            if state.active_tab == InspectorTab::Overview {
+                state.select_tab(InspectorTab::Gates);
+            }
             state.move_selection(-1);
             UiAction::None
         }
         KeyCode::Down | KeyCode::Char('j') => {
+            if state.active_tab == InspectorTab::Overview {
+                state.select_tab(InspectorTab::Gates);
+            }
             state.move_selection(1);
             UiAction::None
         }

@@ -271,3 +271,239 @@ fn confirmation_shows_exact_ids_and_both_controls_even_in_compact_mode() {
         }
     }
 }
+
+fn press(state: &mut AppState, key: KeyCode) -> UiAction {
+    handle_key_event(state, KeyEvent::new(key, KeyModifiers::NONE))
+}
+
+#[test]
+fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
+    for (name, mut state) in all_eleven_fixtures() {
+        state.demo = true;
+        for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
+            for profile in ThemeProfile::ALL {
+                for ascii in [false, true] {
+                    let buf = render_buf(&state, w, h, &Theme::new(profile, ascii));
+                    assert_tufte_cell_invariants(name, &buf, profile, state.is_emergency_active());
+                    let txt = buffer_text(&buf);
+                    let lines: Vec<_> = txt.lines().collect();
+                    let palette: std::collections::BTreeSet<_> = buf
+                        .content
+                        .iter()
+                        .filter_map(|c| match c.fg {
+                            Color::Indexed(i) if !matches!(i, 240 | 249 | 250) => Some(i),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(palette.len() <= 1);
+                    assert!(!ascii || txt.is_ascii(), "{name} {w}");
+                    assert!(lines[0].contains("ADMISSION") && lines[0].contains("DEMO"));
+                    assert!(
+                        lines[0..4]
+                            .iter()
+                            .any(|l| l.contains("▸") || l.contains('>'))
+                    );
+                    assert!(
+                        lines[0..4]
+                            .iter()
+                            .all(|l| !l.contains('…') && !l.contains("...")),
+                        "{name} {w}"
+                    );
+                    for item in ["ACTIVE LEASES", "Reserved CU", "mCU/h", "GPU", "TPU"] {
+                        assert!(txt.contains(item), "{name} {w} {item}");
+                    }
+                    if name.starts_with("10") {
+                        assert!(lines[h as usize - 1].contains("Confirm stop"));
+                        assert!(!txt.contains("j/k Select"));
+                        assert!(txt.contains("l-gpu-01") && txt.contains("l-tpu-02"));
+                    } else {
+                        assert!(lines[h as usize - 1].contains("K Stop"));
+                    }
+                    assert!(txt.matches("PASS").count() <= 1, "{name} {w}");
+                    let expected = match &name[..2] {
+                        "01" => "Check gate G1",
+                        "02" | "04" | "06" | "11" => "Ready for",
+                        "03" => "10-minute rate sample",
+                        "05" => "Colab sockets",
+                        "07" => "Wait for the provider",
+                        "08" => "Get a new Colab balance",
+                        "09" => "Reconnect",
+                        "10" => "Check the lease IDs",
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        lines[..3].iter().any(|l| l.contains(expected)),
+                        "{name} {w} {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_cell_change_and_stable_selection() {
+    let mut s = fixture_both_lanes_active();
+    let theme = Theme::new(ThemeProfile::Dark, false);
+    let mut next = s.snapshot.clone();
+    next.allowances.gcp_spent_uusd.0 += 10_000;
+    let before = render_buf(&s, 120, 36, &theme);
+    s.apply_snapshot(next);
+    let after = render_buf(&s, 120, 36, &theme);
+    let changed: Vec<_> = before
+        .content
+        .iter()
+        .zip(&after.content)
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].0.symbol(), "0");
+    assert_eq!(changed[0].1.symbol(), "1");
+    let text = buffer_text(&after);
+    let end = |line: &str, value: &str| line.find(value).unwrap() + value.len();
+    let gpu = text.lines().find(|l| l.contains("12,880")).unwrap();
+    let tpu = text.lines().find(|l| l.contains("3,554")).unwrap();
+    assert_eq!(end(gpu, "12,880"), end(tpu, "3,554"));
+    assert_eq!(end(gpu, "16.315"), end(tpu, "4.502"));
+    let id = s.selected_id.clone();
+    let mut next = s.snapshot.clone();
+    next.owners.reverse();
+    s.apply_snapshot(next);
+    assert_eq!(s.selected_id, id);
+    assert!(buffer_text(&render_buf(&s, 64, 16, &theme)).contains("TPSExperiments"));
+}
+
+#[test]
+fn title_search_and_escape_restore_the_owner_and_selection() {
+    let mut state = ultra_tui::fixtures::fixture_one_failed_gate();
+    press(&mut state, KeyCode::Char('2'));
+    assert_eq!(state.selected_id.as_deref(), Some("G11"));
+    press(&mut state, KeyCode::Char('1'));
+    press(&mut state, KeyCode::Char('j'));
+    let selected = state.selected_id.clone();
+    let t = Theme::new(ThemeProfile::Dark, false);
+    let text = buffer_text(&render_buf(&state, 80, 24, &t));
+    assert!(text.contains("320.0 CU") && text.contains("GCP $0.00"));
+    for ch in "/nVFp4".chars() {
+        press(&mut state, KeyCode::Char(ch));
+    }
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.selected_id.as_deref(), Some("bench:r-exp12"));
+    assert_eq!(state.results().len(), 1);
+    assert!(buffer_text(&render_buf(&state, 64, 16, &t)).contains("Exp 12"));
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(state.selected_id, selected);
+    assert_eq!(state.active_tab, ultra_tui::InspectorTab::Budget);
+}
+
+#[test]
+fn preview_compares_rates_and_cannot_submit() {
+    let mut state = fixture_both_lanes_active();
+    let original = state.snapshot.clone();
+    assert_eq!(press(&mut state, KeyCode::Char('p')), UiAction::None);
+    assert_eq!(press(&mut state, KeyCode::Enter), UiAction::None);
+    for (w, h) in [(64, 16), (80, 24), (108, 30), (120, 36), (160, 48)] {
+        let text = buffer_text(&render_buf(
+            &state,
+            w,
+            h,
+            &Theme::new(ThemeProfile::Mono, false),
+        ));
+        for word in [
+            "GPU rate preview",
+            "18,711",
+            "711 over",
+            "Over limit",
+            "16,434",
+            "1,566 free",
+            "Fits rate",
+            "L4",
+            "Current",
+        ] {
+            assert!(text.contains(word), "{w} missing {word}");
+        }
+    }
+    assert_eq!(state.snapshot, original);
+}
+
+#[test]
+fn resize_at_breakpoints_preserves_critical_text() {
+    for w in [64, 79, 80, 107, 108, 147, 148, 160] {
+        for h in [16, 23, 24, 29, 30, 36, 48] {
+            let mut st = fixture_shutdown_awaiting_provider();
+            let theme = Theme::new(ThemeProfile::Light, false);
+            let txt = buffer_text(&render_buf(&st, w, h, &theme));
+            for token in [
+                "Wait for the provider",
+                "Charges can continue",
+                "ACTIVE LEASES",
+                "STOPPING",
+                "12,880",
+                "K Stop",
+            ] {
+                assert!(txt.contains(token), "{w}x{h} {token}");
+            }
+            press(&mut st, KeyCode::Char('K'));
+            let txt = buffer_text(&render_buf(&st, w, h, &theme));
+            assert!(txt.contains("l-gpu-812") && txt.contains("Esc  Cancel"));
+        }
+    }
+}
+
+#[test]
+fn interruption_restores_prior_status_from_audit_after_restart() {
+    let mut s = fixture_shutdown_awaiting_provider().snapshot;
+    s.reconciliation_pending = true;
+    s.active_leases[0].state = ultra_domain::LeaseState::Unknown;
+    s.recent_events.insert(
+        0,
+        ultra_contract::AuditEventView {
+            event_id: 813,
+            wall_s: 1_797_000_000,
+            severity: "INFO".into(),
+            summary: "Before interruption: GPU STOP_REQUESTED | 12880 mCU/h".into(),
+        },
+    );
+    let mut st = AppState::new(s);
+    press(&mut st, KeyCode::Char('w'));
+    for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
+        let txt = buffer_text(&render_buf(
+            &st,
+            w,
+            h,
+            &Theme::new(ThemeProfile::Mono, false),
+        ));
+        for word in [
+            "GPU STOP_REQUESTED",
+            "UNKNOWN",
+            "14:40:00 UTC",
+            "12880 mCU/h",
+            "Check the runtime with the provider",
+        ] {
+            assert!(txt.contains(word), "{w} {word}");
+        }
+    }
+}
+
+#[test]
+fn release_needs_confirmation_and_stale_snapshots_cannot_allow() {
+    let mut state = ultra_tui::fixtures::fixture_settlement_awaiting_balance();
+    let theme = Theme::new(ThemeProfile::Dark, false);
+    state.snapshot.active_leases[0].release_confirmed_wall_s = None;
+    let text = buffer_text(&render_buf(&state, 120, 36, &theme));
+    assert!(text.contains("No release time") && text.contains("UNKNOWN"));
+    assert!(!text.contains("✓") && !text.contains("SETTLING"));
+    let mut state = fixture_both_lanes_active();
+    state.disconnected = true;
+    let text = buffer_text(&render_buf(&state, 120, 36, &theme));
+    assert!(text.contains("Reconnect") && !text.contains("ALLOW"));
+}
+
+#[test]
+fn repeat_enter_cannot_stop_confirmed_targets() {
+    let mut state = fixture_kill_confirmation();
+    let mut event = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    event.kind = KeyEventKind::Repeat;
+    assert_eq!(handle_key_event(&mut state, event), UiAction::None);
+    assert!(matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)));
+}

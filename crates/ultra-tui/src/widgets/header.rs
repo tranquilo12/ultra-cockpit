@@ -1,90 +1,204 @@
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
-use ultra_contract::{AdmissionBannerState, SocketEvidenceState};
+use super::Panel;
+use super::leases::format_int;
+use crate::{AppState, KillFlowState};
+use ultra_contract::{AdmissionBannerState as Status, GateStatus, SocketEvidenceState};
+use ultra_domain::LeaseState;
 
-use crate::sanitize::truncate_cells;
-use crate::state::AppState;
-use crate::theme::Theme;
-
-/// Operational status header (Rows 1–2):
-/// Row 1: `ADMISSION   ALLOW|HOLD|BLOCKED   <exact blocking reason>   Ledger age Xs`
-/// Row 2: `Mac  <Loopback only>    Colab socket evidence  <PASS|STALE|VIOLATION|UNKNOWN>`
-pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
-    let ascii = theme.glyphs.ascii_only;
-    let emergency = state.is_emergency_active();
-    let w = area.width as usize;
-
-    let (state_word, state_style) = match state.admission().0 {
-        AdmissionBannerState::Allow => ("ALLOW  ", theme.accent(emergency)),
-        AdmissionBannerState::Hold => ("HOLD   ", theme.hold()),
-        AdmissionBannerState::Blocked => ("BLOCKED", theme.danger()),
-    };
-
-    let age_text = if !state.snapshot.daemon_connected {
-        "DAEMON OFFLINE".to_string()
-    } else {
-        format!("Ledger age {}s", state.snapshot.ledger_age_s)
-    };
-
-    let prefix = "ADMISSION   ";
-    let left_fixed = prefix.len() + state_word.len() + 2;
-    let right_len = age_text.len() + 2;
-    let reason_budget = w.saturating_sub(left_fixed + right_len);
-    let reason = truncate_cells(state.admission().1, reason_budget, ascii);
-    let used_left = left_fixed + unicode_width::UnicodeWidthStr::width(reason.as_str());
-    let gap = w.saturating_sub(used_left + age_text.len());
-
-    let row1 = Line::from(vec![
-        Span::styled(prefix, theme.secondary()),
-        Span::styled(state_word, state_style),
-        Span::styled("  ", theme.body()),
-        Span::styled(reason, theme.heading()),
-        Span::styled(" ".repeat(gap), theme.body()),
-        Span::styled(
-            age_text,
-            if !state.snapshot.daemon_connected || state.snapshot.ledger_age_s > 900 {
-                theme.danger()
-            } else {
-                theme.secondary()
-            },
-        ),
-    ]);
-
-    let mut lines = vec![row1];
-
-    if area.height >= 2 {
-        let mac_style = if state.snapshot.doctor.mac_loopback_ok {
-            theme.body()
-        } else {
-            theme.danger()
-        };
-        let (sock_word, sock_style) = match state.snapshot.colab_socket_evidence {
-            SocketEvidenceState::Pass => ("PASS", theme.accent(emergency)),
-            SocketEvidenceState::Stale => ("STALE", theme.hold()),
-            SocketEvidenceState::Violation => ("VIOLATION", theme.danger()),
-            SocketEvidenceState::Unknown => ("UNKNOWN", theme.hold()),
-        };
-
-        let mac_val = truncate_cells(&state.snapshot.mac_binding_status, 22, ascii);
-        let row2_spans = if w >= 68 {
-            vec![
-                Span::styled("Mac         ", theme.secondary()),
-                Span::styled(format!("{mac_val:<19}"), mac_style),
-                Span::styled("  Colab socket evidence  ", theme.secondary()),
-                Span::styled(sock_word, sock_style),
-            ]
-        } else {
-            vec![
-                Span::styled("Mac ", theme.secondary()),
-                Span::styled(truncate_cells(&mac_val, 14, ascii), mac_style),
-                Span::styled("  Colab sock ", theme.secondary()),
-                Span::styled(sock_word, sock_style),
-            ]
-        };
-        lines.push(Line::from(row2_spans));
+fn message(state: &AppState) -> (String, String) {
+    let s = &state.snapshot;
+    let (status, why) = state.admission();
+    if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
+        return (
+            "Check the lease IDs before you stop compute.".into(),
+            "A stop request cannot prove release.".into(),
+        );
     }
+    if state.disconnected || !s.daemon_connected {
+        return (
+            "Reconnect to the daemon.".into(),
+            "Read only. The last snapshot can be out of date.".into(),
+        );
+    }
+    if s.colab_socket_evidence == SocketEvidenceState::Violation {
+        return (
+            "Stop compute. Check the Colab sockets.".into(),
+            format!(
+                "Socket violation  /  Rate limit {} mCU/h",
+                format_int(s.max_combined_rate_mcu_h.0)
+            ),
+        );
+    }
+    if s.reconciliation_pending
+        || s.active_leases
+            .iter()
+            .any(|l| l.state == LeaseState::Unknown)
+    {
+        return (
+            "Check the runtime with the provider.".into(),
+            "Runtime status unknown. Charges can continue.  w History".into(),
+        );
+    }
+    if let Some(l) = s
+        .active_leases
+        .iter()
+        .find(|l| l.state == LeaseState::StopRequested)
+    {
+        return (
+            format!(
+                "Wait for the provider to release {}.",
+                l.accelerator.short_name()
+            ),
+            "Charges can continue until release.".into(),
+        );
+    }
+    if state.missing_release() {
+        return (
+            "Check release with the provider.".into(),
+            "No release time on record. Charges can continue.".into(),
+        );
+    }
+    if let Some(time) = s.settlement.cooldown_remaining_s
+        && time > 0
+    {
+        return (
+            format!("Wait {time} s before the next balance check."),
+            "The settlement interval is 1,200 seconds.".into(),
+        );
+    }
+    if s.settlement.awaiting_balance_refresh
+        || (s.ledger_age_s > ultra_domain::AdmissionPolicy::default().max_balance_age_s.0
+            && status == Status::Hold)
+    {
+        return (
+            "Get a new Colab balance.".into(),
+            "The last balance cannot authorize compute.".into(),
+        );
+    }
+    let a = &s.allowances;
+    if status == Status::Allow {
+        return (
+            "Ready for the next request.".into(),
+            format!(
+                "{} CU above the floor. Check the rate before launch.",
+                ultra_domain::MilliCu(a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0))
+                    .format_cu_short()
+            ),
+        );
+    }
+    if s.combined_rate_mcu_h > s.max_combined_rate_mcu_h
+        || a.colab_available_mcu <= a.colab_floor_mcu
+    {
+        return ("Check the compute limits.".into(), why.into());
+    }
+    if let Some(g) = s.gates.iter().find(|g| g.status != GateStatus::Pass) {
+        let action = if g.gate_id == "G11" && g.status == GateStatus::Stale {
+            "Take a new 10-minute rate sample.".into()
+        } else {
+            format!("Check gate {} before launch.", g.gate_id)
+        };
+        return (
+            action,
+            format!(
+                "{}  /  {}  /  {}  /  {}",
+                g.gate_id,
+                g.status.as_str(),
+                g.evidence_summary,
+                g.age_label
+            ),
+        );
+    }
+    ("Check admission before launch.".into(), why.into())
+}
 
-    frame.render_widget(Paragraph::new(lines), area);
+pub fn render(p: &mut Panel<'_>, state: &AppState) {
+    let t = p.theme;
+    let status = match state.admission().0 {
+        Status::Allow => "ALLOW",
+        Status::Hold => "HOLD",
+        Status::Blocked => "BLOCKED",
+    };
+    let mode = if state.demo {
+        "DEMO"
+    } else if state.disconnected || !state.snapshot.daemon_connected {
+        "OFFLINE"
+    } else {
+        "LIVE"
+    };
+    p.text(0, 0, 5, "ULTRA", t.heading());
+    p.text(0, 7, 13, "/  ADMISSION", t.secondary());
+    p.text(0, 21, 8, status, p.focus);
+    let age = state.snapshot.ledger_age_s;
+    let age = if age >= 3600 {
+        format!("{}h {:02}m", age / 3600, age % 3600 / 60)
+    } else {
+        format!("{age}s")
+    };
+    p.right(
+        0,
+        p.w(),
+        32,
+        format!("{mode}   /   Balance {age} ago"),
+        t.secondary(),
+    );
+    let lead = if p.h() >= 6 { 2 } else { 1 };
+    let (title, note) = message(state);
+    let mark = if t.glyphs.ascii_only { ">" } else { "▸" };
+    p.text(lead, 0, 2, mark, p.focus);
+    let step = if state
+        .snapshot
+        .active_leases
+        .iter()
+        .any(|l| l.state == LeaseState::StopRequested)
+    {
+        Some(0)
+    } else if state
+        .snapshot
+        .settlement
+        .cooldown_remaining_s
+        .is_some_and(|s| s > 0)
+    {
+        Some(1)
+    } else if state.snapshot.settlement.awaiting_balance_refresh {
+        Some(2)
+    } else {
+        None
+    };
+    let progress = step.filter(|_| {
+        p.w() >= 102
+            && state.snapshot.daemon_connected
+            && !state.disconnected
+            && !state.snapshot.reconciliation_pending
+            && !state.missing_release()
+            && !matches!(state.kill_flow, KillFlowState::ConfirmTarget(_))
+    });
+    let end = if progress.is_some() {
+        p.w() - 36
+    } else {
+        p.w()
+    };
+    p.text(lead, 3, end - 3, title, t.heading());
+    p.text(lead + 1, 3, end - 3, note, t.secondary());
+    if let Some(current) = progress {
+        let x = p.w() - 33;
+        for (i, name) in ["Release", "Settle", "Balance"].iter().enumerate() {
+            let left = x + i as u16 * 13;
+            let style = if i == current { p.focus } else { t.secondary() };
+            let point = match (i.cmp(&current), t.glyphs.ascii_only) {
+                (std::cmp::Ordering::Less, true) => "+",
+                (std::cmp::Ordering::Equal, true) => "*",
+                (_, true) => "o",
+                (std::cmp::Ordering::Less, false) => "✓",
+                (std::cmp::Ordering::Equal, false) => "●",
+                _ => "○",
+            };
+            p.text(lead, left + 3, 1, point, style);
+            if i < 2 {
+                p.text(lead, left + 5, 9, t.glyphs.h_rule.repeat(9), t.rule());
+            }
+            p.text(lead + 1, left, 7, name, style);
+        }
+    }
+    if p.h() >= 6 {
+        p.rule(lead + 2)
+    }
 }

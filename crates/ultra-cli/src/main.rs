@@ -452,6 +452,15 @@ fn run_acceptance_demo() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (det, affected) = eng.reaper_clock_tick(&c1, 5)?;
     assert_eq!(det, SleepDetection::SleepGapDetected { sleep_gap_s: 600 });
+    let snapshot = eng.capture_snapshot(t0 + 625, true, synthetic_doctor_report(t0 + 625, true))?;
+    let view = AppState::new(snapshot);
+    let prior = view.wake.as_ref().ok_or("Missing interruption record")?;
+    assert_eq!(prior.previous, "GPU STOP_REQUESTED");
+    assert_eq!(prior.time, t0 + 625);
+    assert_eq!(prior.rate, "12880 mCU/h");
+    assert_eq!(view.snapshot.active_leases[0].state, LeaseState::Unknown);
+    assert_eq!(view.snapshot.active_leases[0].release_confirmed_wall_s, None);
+    assert_eq!(view.admission().0, ultra_contract::AdmissionBannerState::Hold);
     println!("[4] macOS sleep gap detected ({det:?}): affected={affected:?} moved to UNKNOWN; admission HELD");
 
     // Step 4: Verify admission blocked during reconciliation
@@ -679,7 +688,16 @@ fn run_interactive_tui(
                             reason,
                         },
                     );
-                    let ok = matches!(response,Ok(IpcResponse {ok:true,payload:IpcPayload::StopAccepted{outcome:KillOutcome::StopRequested,affected_lease_ids,..},..}) if affected_lease_ids.len()==lease_ids.len() && lease_ids.iter().all(|id| affected_lease_ids.contains(id)));
+                    let ok = matches!(
+                        response,
+                        Ok(IpcResponse {
+                            ok: true,
+                            payload: IpcPayload::StopAccepted {
+                                outcome: KillOutcome::StopRequested, affected_lease_ids, ..
+                            }, ..
+                        }) if affected_lease_ids.len() == lease_ids.len()
+                            && lease_ids.iter().all(|id| affected_lease_ids.contains(id))
+                    );
                     let _ = tx.send(Update::Stop(ok));
                 });
             }

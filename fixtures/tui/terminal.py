@@ -102,6 +102,7 @@ def test_controls(server):
             ids = req['request']['StopTargets']['lease_ids']
             assert sorted(ids) == sorted(lease['lease_id'] for lease in SNAP['active_leases'])
         frame(m, b'unconfirmed')
+        supply(server)  # Refresh after an uncertain stop.
     print('OK: demo isolation, bracketed paste, exact targets, missing acknowledgement')
 
 
@@ -112,7 +113,7 @@ def bench(server):
             elapsed = frame(m, b'ADMISSION', start)
             if i >= 3:
                 samples['launch'].append(elapsed)
-            for key, word in [(b'1', b'Budget'), (b'2', b'Gates')] * 5:
+            for key, word in [(b'1', b'Budg'), (b'2', b'Gates')] * 5:
                 start = time.perf_counter_ns()
                 os.write(m, key)
                 elapsed = frame(m, word, start)
@@ -135,7 +136,7 @@ def bench(server):
                 assert req['request'] == 'GetSnapshot'
                 start = time.perf_counter_ns()
                 os.write(m, b'1')
-                elapsed = frame(m, b'Budget', start)
+                elapsed = frame(m, b'Budg', start)
                 assert elapsed < 250
                 time.sleep(max(0, (250 - elapsed) / 1000))
             if i >= 3:

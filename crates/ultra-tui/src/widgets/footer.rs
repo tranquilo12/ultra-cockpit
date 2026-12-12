@@ -1,59 +1,74 @@
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use super::Panel;
+use crate::{AppState, InspectorTab, KillFlowState};
 
-use crate::sanitize::truncate_cells;
-use crate::state::{AppState, KillFlowState};
-use crate::theme::Theme;
-
-pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
-    let ascii = theme.glyphs.ascii_only;
-    let w = area.width as usize;
-
-    let (text, style) = match &state.kill_flow {
-        KillFlowState::ConfirmTarget(_) => (
-            "KILL CONFIRM: Enter confirm stop   Esc cancel (repeats ignored)".to_string(),
-            theme.danger(),
-        ),
-        KillFlowState::RequestSent { target_count } => (
-            format!("STOP SENT ({target_count} target(s)) — awaiting durable daemon acknowledgement…"),
-            theme.danger(),
-        ),
-        KillFlowState::Invalidated { reason } => (
-            format!("STOP CANCELLED: {reason}   (Esc dismiss)"),
-            theme.danger(),
-        ),
-        KillFlowState::Outcome { outcome, detail } => (
-            format!("STOP OUTCOME: {} — {}   (Esc dismiss)", outcome.label(), detail),
-            theme.hold(),
-        ),
-        KillFlowState::Normal => {
-            if state.search_input_active {
-                (
-                    format!(
-                        "SEARCH: /{}   Enter submit   Esc cancel (K disabled while typing)",
-                        state.search_buffer
-                    ),
-                    theme.heading(),
-                )
-            } else {
-                let mut base = if w >= 72 {
-                    "1-5 Inspect   j/k Select   / Search   r Refresh   d Doctor   K Stop   q Quit"
-                        .to_string()
-                } else {
-                    "1-5 Tab  / Find  r Ref  K Stop  q Quit".to_string()
-                };
-                if let Some(ref notice) = state.status_notice {
-                    base = format!("{base}   | {notice}");
-                }
-                (base, theme.secondary())
-            }
-        }
+pub fn render(p: &mut Panel<'_>, state: &AppState) {
+    let w = p.w();
+    let t = p.theme;
+    let y = p.h() - 1;
+    if y == 2 {
+        p.rule(0)
+    }
+    let notice = match &state.kill_flow {
+        KillFlowState::ConfirmTarget(_) => Some("Enter  Confirm stop     Esc  Cancel".to_owned()),
+        KillFlowState::RequestSent { .. } => Some("Stop sent. Wait for the daemon.".into()),
+        KillFlowState::Invalidated { reason } => Some(format!("Esc  Dismiss    {reason}")),
+        KillFlowState::Outcome { detail, .. } => Some(format!("Esc  Dismiss    {detail}")),
+        KillFlowState::Normal => None,
     };
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(truncate_cells(&text, w, ascii), style))),
-        area,
-    );
+    let help = if notice.is_some() {
+        String::new()
+    } else if state.search_input_active {
+        "Filter titles in this snapshot".into()
+    } else if state.show_diagnostics {
+        format!(
+            "Snapshot #{}   Read {:.1} ms   Protocol {}   i Close",
+            state.snapshot.snapshot_seq,
+            state.snapshot.diagnostics_latency_ms_tenths as f64 / 10.,
+            state.snapshot.protocol_version
+        )
+    } else if let Some(info) = &state.status_notice {
+        info.clone()
+    } else if state.active_tab == InspectorTab::Preview {
+        "Esc Back    0 Overview".into()
+    } else if state.active_tab == InspectorTab::Doctor {
+        "j/k Select    d Run checks    Esc Back    0 Overview".into()
+    } else if state.active_tab != InspectorTab::Overview {
+        "j/k Select    Esc Back    0 Overview".into()
+    } else if w >= 96 {
+        "1 Budget    2 Gates    3 Bench    4 Doctor    / Search    p GPU preview    w History"
+            .into()
+    } else {
+        "1 Budget  2 Gates  3 Bench  4 Doctor  / Find  p GPU  w Log".into()
+    };
+    p.line(y - 1, help, t.secondary());
+    if let Some(note) = notice {
+        p.line(y, note, p.focus);
+    } else if state.search_input_active {
+        p.text(
+            y,
+            0,
+            w - 23,
+            format!("/ {}_", state.search_buffer),
+            t.heading(),
+        );
+        p.right(y, w, 22, "Enter Find  Esc Back", t.secondary());
+    } else {
+        let pending = state.snapshot.outbox_pending.len();
+        if w >= 96 && pending > 0 {
+            p.text(
+                y,
+                0,
+                w - 44,
+                format!("Queue   {pending} pending"),
+                t.secondary(),
+            );
+        }
+        p.right(
+            y,
+            w,
+            43,
+            "r Refresh    i Info    K Stop    q Quit",
+            t.body(),
+        );
+    }
 }

@@ -584,15 +584,27 @@ impl LedgerWriter {
         )?;
 
         let mut affected = Vec::new();
+        let mut previous = Vec::new();
+        let mut rate = 0i64;
         {
             let mut stmt = tx.prepare(
-                "SELECT lease_id FROM leases WHERE state IN ('STARTING','ACTIVE','STOP_REQUESTED')",
+                "SELECT lease_id, lane, state, rate_max_mcu_h FROM leases
+                 WHERE state IN ('RESERVED','STARTING','ACTIVE','STOP_REQUESTED','UNKNOWN') ORDER BY lane",
             )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                affected.push(row?);
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let lane: String = row.get(1)?;
+                let state: String = row.get(2)?;
+                rate += row.get::<_,i64>(3)?;
+                previous.push(format!("{lane} {state}"));
+                if matches!(state.as_str(), "STARTING" | "ACTIVE" | "STOP_REQUESTED") {
+                    affected.push(row.get::<_,String>(0)?);
+                }
             }
         }
+        let before = if previous.is_empty() { "Idle".into() } else { previous.join(", ") };
+        append_audit_event(&tx, wall_s, "INFO",
+            &format!("Before interruption: {before} | {rate} mCU/h"))?;
 
         for lid in &affected {
             tx.execute(
