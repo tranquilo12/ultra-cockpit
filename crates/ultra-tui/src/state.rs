@@ -42,7 +42,7 @@ impl InspectorTab {
             Self::Preview => "GPU preview",
             Self::History => "History",
             Self::Budget => "Budget",
-            Self::Gates => "Gates",
+            Self::Gates => "Checks",
             Self::Bench => "Bench",
             Self::Doctor => "Doctor",
             Self::Search => "Search",
@@ -80,6 +80,8 @@ pub struct AppState {
     pub snapshot: CockpitSnapshot,
     pub demo: bool,
     pub disconnected: bool,
+    /// The operator explicitly selected the local ledger with --offline-ro.
+    pub offline_ro: bool,
     pub active_tab: InspectorTab,
     /// Stable identifier of the selected row in the active inspector tab.
     pub selected_id: Option<String>,
@@ -100,6 +102,7 @@ impl AppState {
             snapshot,
             demo: false,
             disconnected: false,
+            offline_ro: false,
             active_tab: InspectorTab::Overview,
             selected_id: None,
             search_input_active: false,
@@ -114,6 +117,10 @@ impl AppState {
         s
     }
 
+    pub fn offline(&self) -> bool {
+        self.offline_ro || self.disconnected || !self.snapshot.daemon_connected
+    }
+
     pub fn missing_release(&self) -> bool {
         self.snapshot
             .active_leases
@@ -123,7 +130,7 @@ impl AppState {
 
     pub fn admission(&self) -> (AdmissionBannerState, &str) {
         let s = &self.snapshot;
-        if self.disconnected || !s.daemon_connected {
+        if self.offline() {
             return (AdmissionBannerState::Blocked, "Daemon offline. Reconnect.");
         }
         if self.missing_release() {
@@ -187,6 +194,11 @@ impl AppState {
             };
         }
         self.disconnected = false;
+        if !next.daemon_connected && matches!(self.kill_flow, KillFlowState::ConfirmTarget(_)) {
+            self.kill_flow = KillFlowState::Invalidated {
+                reason: "Lost the connection".into(),
+            };
+        }
         if let Some(report) = WakeReport::from_snapshot(&next) {
             self.wake = Some(report);
         }
@@ -387,6 +399,7 @@ impl AppState {
     }
 
     pub fn select_tab(&mut self, tab: InspectorTab) {
+        self.show_diagnostics = false;
         if self.active_tab != tab {
             self.prior = Some((self.active_tab, self.selected_id.clone()));
         }

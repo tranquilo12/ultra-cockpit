@@ -11,7 +11,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let rate = s.combined_rate_mcu_h.0;
     let limit = s.max_combined_rate_mcu_h.0;
     let diff = limit.saturating_sub(rate);
-    p.text(0, 0, 14, "ACTIVE LEASES", t.heading());
+    p.text(0, 0, 14, "COLAB JOBS", t.heading());
     let score = format!("{} / {} mCU/h", format_int(rate), format_int(limit));
     p.right(
         0,

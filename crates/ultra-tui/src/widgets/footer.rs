@@ -1,6 +1,16 @@
 use super::Panel;
 use crate::{AppState, InspectorTab, KillFlowState};
 
+pub(super) fn stop_notice(state: &AppState) -> Option<String> {
+    match &state.kill_flow {
+        KillFlowState::ConfirmTarget(_) => Some("Enter  Confirm stop     Esc  Cancel".to_owned()),
+        KillFlowState::RequestSent { .. } => Some("Stop sent. Wait for the daemon.".into()),
+        KillFlowState::Invalidated { reason } => Some(format!("Esc  Dismiss    {reason}")),
+        KillFlowState::Outcome { detail, .. } => Some(format!("Esc  Dismiss    {detail}")),
+        KillFlowState::Normal => None,
+    }
+}
+
 pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let w = p.w();
     let t = p.theme;
@@ -8,13 +18,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     if y == 2 {
         p.rule(0)
     }
-    let notice = match &state.kill_flow {
-        KillFlowState::ConfirmTarget(_) => Some("Enter  Confirm stop     Esc  Cancel".to_owned()),
-        KillFlowState::RequestSent { .. } => Some("Stop sent. Wait for the daemon.".into()),
-        KillFlowState::Invalidated { reason } => Some(format!("Esc  Dismiss    {reason}")),
-        KillFlowState::Outcome { detail, .. } => Some(format!("Esc  Dismiss    {detail}")),
-        KillFlowState::Normal => None,
-    };
+    let notice = stop_notice(state);
     let help = if notice.is_some() {
         String::new()
     } else if state.search_input_active {
@@ -35,10 +39,10 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     } else if state.active_tab != InspectorTab::Overview {
         "j/k Select    Esc Back    0 Overview".into()
     } else if w >= 96 {
-        "1 Budget    2 Gates    3 Bench    4 Doctor    / Search    p GPU preview    w History"
+        "1 Budget    2 Checks    3 Bench    4 Doctor    / Search    p GPU preview    w History"
             .into()
     } else {
-        "1 Budget  2 Gates  3 Bench  4 Doctor  / Find  p GPU  w Log".into()
+        "1 Budget  2 Checks  3 Bench  4 Doctor  / Find  p GPU  w Log".into()
     };
     p.line(y - 1, help, t.secondary());
     if let Some(note) = notice {
@@ -53,6 +57,16 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         );
         p.right(y, w, 22, "Enter Find  Esc Back", t.secondary());
     } else {
+        if state.offline() {
+            p.right(
+                y,
+                w,
+                45,
+                "Last record    r Refresh    i Info    q Quit",
+                t.body(),
+            );
+            return;
+        }
         let pending = state.snapshot.outbox_pending.len();
         if w >= 96 && pending > 0 {
             p.text(

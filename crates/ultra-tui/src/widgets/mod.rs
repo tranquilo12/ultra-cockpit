@@ -1,4 +1,5 @@
 mod allowances;
+mod focus;
 mod footer;
 mod header;
 mod inspector;
@@ -41,6 +42,9 @@ impl Panel<'_> {
     }
     fn line(&mut self, y: u16, text: impl AsRef<str>, style: Style) {
         self.text(y, 0, self.w(), text, style);
+    }
+    fn indent(&mut self, y: u16, text: impl AsRef<str>, style: Style) {
+        self.text(y, 3, self.w().saturating_sub(3), text, style);
     }
     fn right(&mut self, y: u16, end: u16, width: u16, text: impl AsRef<str>, style: Style) {
         let clipped = truncate_cells(
@@ -85,6 +89,31 @@ impl Panel<'_> {
     }
 }
 
+/// Before the first snapshot, there are no trustworthy jobs or balances.
+pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
+    let mut area = frame.area();
+    if area.width >= 64 && area.height >= 16 {
+        area = Grid::new(area).page;
+    }
+    area.width = area.width.min(76);
+    let mut p = Panel {
+        area,
+        buf: frame.buffer_mut(),
+        theme,
+        focus: theme.hold(),
+    };
+    if fetching {
+        p.line(0, "ULTRA  /  Checking local service", theme.heading());
+        p.line(1, "q Quit", theme.body());
+        return;
+    }
+    p.line(0, "ULTRA  /  OFFLINE   Read only", p.focus);
+    p.line(1, "Reconnect to the local service.", theme.heading());
+    p.line(2, "No record available. Job status unknown.", theme.body());
+    p.rule(3);
+    p.line(4, "r Retry    q Quit", theme.body());
+}
+
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let area = frame.area();
     if area.is_empty() {
@@ -106,7 +135,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         pane.line(
             0,
             format!(
-                "ADMISSION   {:?}  {}",
+                "NEW COLAB JOB   {:?}  {}",
                 state.admission().0,
                 state.admission().1
             ),
@@ -117,8 +146,12 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     }
     let grid = Grid::new(area);
     pane.area = grid.page;
+    let message = header::message(state);
+    if focus::render(&mut pane, state, &message) {
+        return;
+    }
     pane.area.height = grid.leases.y - grid.page.y;
-    header::render(&mut pane, state);
+    header::render(&mut pane, state, message);
     pane.area = grid.leases;
     leases::render(&mut pane, state);
     let dual = grid.left != grid.right;

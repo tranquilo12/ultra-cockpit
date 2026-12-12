@@ -60,7 +60,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     p.rule(y);
     for (i, (k, v)) in [
         (
-            "CU floor",
+            "CU reserve",
             format!(
                 "{} CU   /   Day {}",
                 a.colab_floor_mcu.format_cu_short(),

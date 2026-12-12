@@ -341,13 +341,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|(_, s)| s)
                     .ok_or("Unknown demo. Use 01 through 11.")?;
                 state.demo = true;
-                state
+                Some(state)
+            } else if offline_ro {
+                let mut state = AppState::new(fetch_snapshot(&sock, &db, true)?);
+                state.offline_ro = true;
+                Some(state)
             } else {
-                let snap = fetch_snapshot(&sock, &db, offline_ro)?;
-                AppState::new(snap)
+                // Use the same nonblocking IPC path for initial load and reconnect.
+                None
             };
 
-            run_interactive_tui(initial_state, tui_theme, &sock, &db, offline_ro)?;
+            run_interactive_tui(initial_state, tui_theme, &sock, &db)?;
         }
     }
     Ok(())
@@ -498,16 +502,23 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     states.push(("12_gpu_preview", preview));
     for (name, mut state) in states {
         state.demo = true;
+        let id = &name[..2];
+        let versions: &[&str] = match id {
+            "03" | "07" | "09" => &["", "-info"],
+            _ => &[""],
+        };
         for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
             for profile in ThemeProfile::ALL {
-                let mut term = Terminal::new(TestBackend::new(w, h))?;
-                term.draw(|f| draw(f, &state, &Theme::new(profile, ascii)))?;
-                let frame = buffer_to_html_preview(name, term.backend().buffer(), profile);
-                frames.push_str(&format!(
-                    r#"<template id="{}-{w}-{}">{frame}</template>"#,
-                    &name[..2],
-                    profile.as_str()
-                ));
+                for suffix in versions {
+                    state.show_diagnostics = !suffix.is_empty();
+                    let mut term = Terminal::new(TestBackend::new(w, h))?;
+                    term.draw(|f| draw(f, &state, &Theme::new(profile, ascii)))?;
+                    let frame = buffer_to_html_preview(name, term.backend().buffer(), profile);
+                    frames.push_str(&format!(
+                        r#"<template id="{id}-{w}-{}{suffix}">{frame}</template>"#,
+                        profile.as_str()
+                    ));
+                }
             }
         }
     }
@@ -538,11 +549,10 @@ impl Drop for RestoreTerminal {
 }
 
 fn run_interactive_tui(
-    mut state: AppState,
+    mut session: Option<AppState>,
     theme: Theme,
     sock: &Path,
     db: &Path,
-    offline_ro: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
@@ -550,24 +560,30 @@ fn run_interactive_tui(
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let (tx, rx) = mpsc::channel();
-    let mut dirty = true;
+    let offline_ro = session.as_ref().is_some_and(|s| s.offline_ro);
+    let live = session.is_none();
+    let mut first_read = live;
+    let mut dirty = !live;
+    let connecting_at = Instant::now() + Duration::from_millis(150);
     let mut fetching = false;
     let mut checking = false;
-    let mut refresh = false;
+    let mut refresh = live;
     let mut next_poll = Instant::now() + Duration::from_secs(1);
     let mut armed = None;
-    let live = !state.demo && !offline_ro;
     loop {
         for update in rx.try_iter() {
             match update {
                 Update::Snapshot(result) => {
                     fetching = false;
-                    match result {
-                        Ok(snap) => {
+                    first_read = false;
+                    match (session.as_mut(), result) {
+                        (None, Ok(snap)) => session = Some(AppState::new(*snap)),
+                        (None, Err(_)) => {} // No cached data. Only retry and quit are available.
+                        (Some(state), Ok(snap)) => {
                             state.apply_snapshot(*snap);
                             state.status_notice = None;
                         }
-                        Err(_) => {
+                        (Some(state), Err(_)) => {
                             state.disconnected = true;
                             state.status_notice = Some("Refresh failed".into());
                         }
@@ -575,9 +591,12 @@ fn run_interactive_tui(
                 }
                 Update::Doctor(report) => {
                     checking = false;
-                    state.snapshot.doctor = report;
+                    if let Some(state) = &mut session {
+                        state.snapshot.doctor = report;
+                    }
                 }
                 Update::Stop(ok) => {
+                    let Some(state) = &mut session else { continue };
                     state.kill_flow = if ok {
                         KillFlowState::Outcome {
                             outcome: KillOutcome::StopRequested,
@@ -586,7 +605,7 @@ fn run_interactive_tui(
                     } else {
                         KillFlowState::Outcome {
                             outcome: KillOutcome::RuntimeStatusUnknown,
-                            detail: "Stop unconfirmed. Check the leases.".into(),
+                            detail: "Stop unconfirmed. Check the jobs.".into(),
                         }
                     };
                     refresh = true;
@@ -594,6 +613,47 @@ fn run_interactive_tui(
             }
             dirty = true;
         }
+        if !fetching && (refresh || (live && Instant::now() >= next_poll)) {
+            fetching = true;
+            next_poll = Instant::now() + Duration::from_secs(1);
+            refresh = false;
+            let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
+            std::thread::spawn(move || {
+                let _ = tx.send(Update::Snapshot(
+                    fetch_snapshot(&sock, &db, offline_ro).map(Box::new),
+                ));
+            });
+        }
+        if first_read && Instant::now() >= connecting_at {
+            dirty = true;
+            first_read = false;
+        }
+        let Some(state) = session.as_mut() else {
+            if dirty {
+                terminal.draw(|f| ultra_tui::widgets::draw_no_record(f, &theme, fetching))?;
+                dirty = false;
+            }
+            if event::poll(Duration::from_millis(if fetching { 10 } else { 200 }))? {
+                match event::read()? {
+                    Event::Resize(_, _) => dirty = true,
+                    Event::Key(k) if k.kind == event::KeyEventKind::Press => match k.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Char('c')
+                            if k.modifiers.contains(event::KeyModifiers::CONTROL) =>
+                        {
+                            break;
+                        }
+                        KeyCode::Char('r') if !fetching => {
+                            refresh = true;
+                            dirty = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            continue;
+        };
         if live
             && !state.disconnected
             && !(0..=2).contains(&now_wall_s().saturating_sub(state.snapshot.captured_wall_s))
@@ -607,19 +667,8 @@ fn run_interactive_tui(
             };
             dirty = true;
         }
-        if !state.demo && !fetching && (refresh || (live && Instant::now() >= next_poll)) {
-            fetching = true;
-            next_poll = Instant::now() + Duration::from_secs(1);
-            refresh = false;
-            let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
-            std::thread::spawn(move || {
-                let _ = tx.send(Update::Snapshot(
-                    fetch_snapshot(&sock, &db, offline_ro).map(Box::new),
-                ));
-            });
-        }
         if dirty {
-            terminal.draw(|f| draw(f, &state, &theme))?;
+            terminal.draw(|f| draw(f, state, &theme))?;
             if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
                 armed.get_or_insert_with(Instant::now);
             } else {
@@ -657,7 +706,7 @@ fn run_interactive_tui(
                 continue;
             }
         }
-        match handle_key_event(&mut state, key) {
+        match handle_key_event(state, key) {
             UiAction::Quit => break,
             UiAction::RefreshSnapshot => {
                 if state.demo {

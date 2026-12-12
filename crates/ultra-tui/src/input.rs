@@ -44,8 +44,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             }
             KeyCode::Enter => {
                 if frozen.lease_ids.is_empty()
-                    || state.disconnected
-                    || !state.snapshot.daemon_connected
+                    || state.offline()
                     || frozen.target_fingerprint
                         != AppState::compute_target_fingerprint(&state.snapshot)
                 {
@@ -111,6 +110,10 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
     // 3. Normal cockpit navigation & actions.
     match key.code {
         KeyCode::Char('q') => UiAction::Quit,
+        KeyCode::Esc if state.show_diagnostics => {
+            state.show_diagnostics = false;
+            UiAction::None
+        }
         KeyCode::Esc => {
             state.back();
             UiAction::None
@@ -187,8 +190,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
                 return UiAction::None;
             }
             let frozen = state.build_frozen_kill_target();
-            if frozen.lease_ids.is_empty() || state.disconnected || !state.snapshot.daemon_connected
-            {
+            if frozen.lease_ids.is_empty() || state.offline() {
                 state.kill_flow = KillFlowState::Invalidated {
                     reason: "No current target".into(),
                 };

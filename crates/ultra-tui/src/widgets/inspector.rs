@@ -25,7 +25,7 @@ pub fn overview(p: &mut Panel<'_>, state: &AppState, dual: bool) {
         p.line(
             y,
             format!(
-                "{} CU left    Floor {} CU    GCP {} / {}",
+                "{} CU left    Reserve {} CU    GCP {} / {}",
                 a.colab_available_mcu.format_cu_short(),
                 a.colab_floor_mcu.format_cu_short(),
                 a.gcp_spent_uusd.format_usd(),
@@ -127,13 +127,9 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
     let s = &state.snapshot;
     let t = p.theme;
     let w = p.w();
-    if state.disconnected
-        || !s.daemon_connected
-        || state.missing_release()
-        || s.reconciliation_pending
-    {
+    if state.offline() || state.missing_release() || s.reconciliation_pending {
         p.line(0, "GPU rate preview", t.heading());
-        p.line(2, "Check the current leases before a comparison.", p.focus);
+        p.line(2, "Check the current jobs before a comparison.", p.focus);
         return;
     }
     let tpu = s
@@ -220,13 +216,13 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
     }
     p.line(
         first + 3,
-        "Rate only. All other admission checks apply.",
+        "Rate only. All other job checks apply.",
         t.secondary(),
     );
     if p.h() > 8 {
         p.line(
             first + 5,
-            format!("Limit {} mCU/h. No lease changes.", format_int(limit)),
+            format!("Limit {} mCU/h. No job changes.", format_int(limit)),
             t.body(),
         );
         if p.h() >= 15 {

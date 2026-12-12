@@ -10,7 +10,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let warning = if state.demo {
         "Simulation only. No command will leave this demo."
     } else {
-        "Selected leases"
+        "Selected jobs and lease IDs"
     };
     p.line(0, warning, p.focus);
     for (i, description) in target.summary_lines.iter().enumerate() {

@@ -17,10 +17,11 @@ use ultra_tui::{AppState, KillFlowState, Theme, ThemeProfile, UiAction, draw, ha
 
 fn render_buf(state: &AppState, width: u16, height: u16, theme: &Theme) -> Buffer {
     let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend).expect("test backend init");
+    let mut terminal = Terminal::new(backend)
+        .unwrap_or_else(|e| panic!("Cannot open {width}x{height} terminal: {e}"));
     terminal
         .draw(|f| draw(f, state, theme))
-        .expect("draw succeeds");
+        .unwrap_or_else(|e| panic!("Cannot draw {width}x{height} terminal: {e}"));
     terminal.backend().buffer().clone()
 }
 
@@ -100,6 +101,50 @@ fn assert_tufte_cell_invariants(
     );
 }
 
+fn assert_operational_state(name: &str, text: &str) {
+    let first = text.lines().next().unwrap_or_default();
+    let (status, columns): (&str, &[&str]) = match &name[..2] {
+        "03" => (
+            "BLOCKED",
+            &[
+                "NEW COLAB JOB",
+                "GPU",
+                "TPU",
+                "G11",
+                "i Balance and reserve",
+            ],
+        ),
+        "07" => (
+            "STOP REQUESTED",
+            &[
+                "G4 GPU",
+                "HOLD",
+                "TPSExperiments",
+                "DSpark D1-D8 judge",
+                "12.88 CU/h",
+                "K Stop",
+            ],
+        ),
+        "09" => (
+            "OFFLINE",
+            &[
+                "Read only",
+                "Job status unknown",
+                "i Last record",
+                "2 Checks",
+            ],
+        ),
+        _ => (
+            "NEW COLAB JOB",
+            &["COLAB JOBS", "Reserved CU", "mCU/h", "GPU", "TPU"],
+        ),
+    };
+    assert!(first.contains(status), "{name}: {first}");
+    for word in columns {
+        assert!(text.contains(word), "{name}: missing {word}\n{text}");
+    }
+}
+
 #[test]
 fn visual_matrix_99_deterministic_fixtures() {
     let fixtures = all_eleven_fixtures();
@@ -117,18 +162,7 @@ fn visual_matrix_99_deterministic_fixtures() {
                 assert_tufte_cell_invariants(name, &buf, profile, state.is_emergency_active());
 
                 let txt = buffer_text(&buf);
-                // Every screen MUST keep operational ADMISSION state on Row 1
-                assert!(
-                    txt.lines().next().unwrap_or("").contains("ADMISSION"),
-                    "{name} ({w}x{h} {:?}): Row 1 missing ADMISSION banner",
-                    profile
-                );
-                // Every screen MUST expose ACTIVE LEASES operational status
-                assert!(
-                    txt.contains("ACTIVE LEASES"),
-                    "{name} ({w}x{h} {:?}): missing ACTIVE LEASES",
-                    profile
-                );
+                assert_operational_state(name, &txt);
                 // Verify determinism: re-rendering identical state produces cell-for-cell identical Buffer
                 let buf2 = render_buf(state, w, h, &theme);
                 assert_eq!(
@@ -149,9 +183,9 @@ fn compact_sub_80x24_retains_operational_state_and_kill_action() {
     let theme = Theme::new(ThemeProfile::Dark, false);
     let buf = render_buf(&state, 64, 16, &theme);
     let txt = buffer_text(&buf);
-    assert!(txt.contains("ADMISSION"));
+    assert!(txt.contains("STOP REQUESTED"));
     assert!(txt.contains("HOLD"));
-    assert!(txt.contains("ACTIVE LEASES"));
+    assert!(txt.contains("i Job details"));
     assert!(txt.contains("G4"));
     assert!(txt.contains("K Stop"));
 }
@@ -244,11 +278,10 @@ fn no_stale_allow_and_no_empty_stop() {
     s.snapshot.ledger_age_s = 901;
     let theme = Theme::new(ThemeProfile::Dark, false);
     assert!(
-        !buffer_text(&render_buf(&s, 80, 24, &theme))
+        buffer_text(&render_buf(&s, 80, 24, &theme))
             .lines()
             .next()
-            .unwrap()
-            .contains("ALLOW")
+            .is_some_and(|line| line.contains("HOLD") && !line.contains("ALLOW"))
     );
     handle_key_event(
         &mut s,
@@ -297,7 +330,7 @@ fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
                         .collect();
                     assert!(palette.len() <= 1);
                     assert!(!ascii || txt.is_ascii(), "{name} {w}");
-                    assert!(lines[0].contains("ADMISSION") && lines[0].contains("DEMO"));
+                    assert!(lines[0].contains("DEMO"));
                     assert!(
                         lines[0..4]
                             .iter()
@@ -309,13 +342,14 @@ fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
                             .all(|l| !l.contains('…') && !l.contains("...")),
                         "{name} {w}"
                     );
-                    for item in ["ACTIVE LEASES", "Reserved CU", "mCU/h", "GPU", "TPU"] {
-                        assert!(txt.contains(item), "{name} {w} {item}");
-                    }
+                    assert_operational_state(name, &txt);
                     if name.starts_with("10") {
                         assert!(lines[h as usize - 1].contains("Confirm stop"));
                         assert!(!txt.contains("j/k Select"));
                         assert!(txt.contains("l-gpu-01") && txt.contains("l-tpu-02"));
+                    } else if matches!(&name[..2], "03" | "07" | "09") {
+                        assert!(txt.contains("r Refresh") && txt.contains("q Quit"));
+                        assert_eq!(txt.contains("K Stop"), name.starts_with("07"));
                     } else {
                         assert!(lines[h as usize - 1].contains("K Stop"));
                     }
@@ -323,9 +357,9 @@ fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
                     let expected = match &name[..2] {
                         "01" => "Check gate G1",
                         "02" | "04" | "06" | "11" => "Ready for",
-                        "03" => "10-minute rate sample",
+                        "03" => "Measure CU use for 10 minutes",
                         "05" => "Colab sockets",
-                        "07" => "Wait for the provider",
+                        "07" => "Wait for Colab",
                         "08" => "Get a new Colab balance",
                         "09" => "Reconnect",
                         "10" => "Check the lease IDs",
@@ -360,9 +394,18 @@ fn one_cell_change_and_stable_selection() {
     assert_eq!(changed[0].0.symbol(), "0");
     assert_eq!(changed[0].1.symbol(), "1");
     let text = buffer_text(&after);
-    let end = |line: &str, value: &str| line.find(value).unwrap() + value.len();
-    let gpu = text.lines().find(|l| l.contains("12,880")).unwrap();
-    let tpu = text.lines().find(|l| l.contains("3,554")).unwrap();
+    let end = |line: &str, value: &str| {
+        line.find(value)
+            .unwrap_or_else(|| panic!("Missing {value} in {line}"))
+            + value.len()
+    };
+    let row = |rate: &str| {
+        text.lines()
+            .find(|l| l.contains(rate))
+            .unwrap_or_else(|| panic!("Missing job rate {rate} in {text}"))
+    };
+    let gpu = row("12,880");
+    let tpu = row("3,554");
     assert_eq!(end(gpu, "12,880"), end(tpu, "3,554"));
     assert_eq!(end(gpu, "16.315"), end(tpu, "4.502"));
     let id = s.selected_id.clone();
@@ -434,11 +477,11 @@ fn resize_at_breakpoints_preserves_critical_text() {
             let theme = Theme::new(ThemeProfile::Light, false);
             let txt = buffer_text(&render_buf(&st, w, h, &theme));
             for token in [
-                "Wait for the provider",
-                "Charges can continue",
-                "ACTIVE LEASES",
-                "STOPPING",
-                "12,880",
+                "Wait for Colab",
+                "until release",
+                "TPSExperiments",
+                "STOP REQUESTED",
+                "12.88 CU/h",
                 "K Stop",
             ] {
                 assert!(txt.contains(token), "{w}x{h} {token}");
@@ -506,4 +549,204 @@ fn repeat_enter_cannot_stop_confirmed_targets() {
     event.kind = KeyEventKind::Repeat;
     assert_eq!(handle_key_event(&mut state, event), UiAction::None);
     assert!(matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)));
+}
+
+fn overview_text(state: &AppState, w: u16, h: u16) -> String {
+    buffer_text(&render_buf(
+        state,
+        w,
+        h,
+        &Theme::new(ThemeProfile::Dark, false),
+    ))
+}
+
+#[test]
+fn focused_views_keep_the_action_and_hide_unrelated_panels() {
+    for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
+        for (mut state, words, more) in [
+            (
+                ultra_tui::fixtures::fixture_one_failed_gate(),
+                &[
+                    "NEW COLAB JOB",
+                    "BLOCKED",
+                    "GPU",
+                    "TPU",
+                    "10 minutes",
+                    "G11",
+                    "8 days ago",
+                ][..],
+                &["710 CU", "80 CU", "630 CU", "before other deductions"][..],
+            ),
+            (
+                fixture_shutdown_awaiting_provider(),
+                &[
+                    "STOP REQUESTED",
+                    "G4",
+                    "GPU",
+                    "TPSExperiments",
+                    "DSpark D1-D8 judge",
+                    "15 s ago",
+                    "12.88 CU/h",
+                    "release",
+                    "K Stop",
+                ][..],
+                &["l-gpu-812", "32.2 CU", "80 CU", "job"][..],
+            ),
+            (
+                ultra_tui::fixtures::fixture_stale_disconnected(),
+                &[
+                    "OFFLINE",
+                    "Read only",
+                    "Reconnect",
+                    "70 min",
+                    "Job status unknown",
+                ][..],
+                &["710 CU", "12 of 12", "Stale", "Last record"][..],
+            ),
+        ] {
+            let text = overview_text(&state, w, h);
+            for word in words {
+                assert!(text.contains(word), "{w}x{h} {word}\n{text}");
+            }
+            assert!(text.lines().filter(|line| !line.trim().is_empty()).count() <= 7);
+            for hidden in [
+                "Monthly limits",
+                "ADMISSION",
+                "ACTIVE LEASES",
+                "Recent events",
+                "Idle",
+                "PASS",
+            ] {
+                assert!(!text.contains(hidden), "{hidden}\n{text}");
+            }
+            assert_eq!(press(&mut state, KeyCode::Char('i')), UiAction::None);
+            let details = overview_text(&state, w, h);
+            for word in more {
+                assert!(details.contains(word), "{w}x{h} {word}\n{details}");
+            }
+            press(&mut state, KeyCode::Esc);
+            assert_eq!(text, overview_text(&state, w, h));
+        }
+    }
+}
+
+#[test]
+fn disconnection_hides_cached_lanes_and_keeps_checks_read_only() {
+    let mut st = fixture_both_lanes_active();
+    let original = st.snapshot.clone();
+    st.disconnected = true;
+    for key in ['0', 'i', '2', 'w', 'p', '0'] {
+        press(&mut st, KeyCode::Char(key));
+        let text = overview_text(&st, 64, 16);
+        for word in ["OFFLINE", "Read only", "Job status unknown"] {
+            assert!(text.contains(word), "{key} {word}\n{text}");
+        }
+        for hidden in [
+            "K Stop",
+            "ALLOW",
+            "ACTIVE LEASES",
+            "Idle",
+            "16,434 /",
+            "Enter  Confirm",
+        ] {
+            assert!(!text.contains(hidden), "{key} {hidden}\n{text}");
+        }
+        if key == '2' {
+            assert!(text.contains("Checks") && text.contains("G1 "));
+        }
+    }
+    press(&mut st, KeyCode::Char('K'));
+    assert_eq!(press(&mut st, KeyCode::Enter), UiAction::None);
+    press(&mut st, KeyCode::Esc);
+    st.apply_snapshot(original);
+    assert!(overview_text(&st, 64, 16).contains("K Stop"));
+}
+
+#[test]
+fn details_follow_actual_reserves_and_stop_targets() {
+    let mut st = ultra_tui::fixtures::fixture_one_failed_gate();
+    st.snapshot.allowances.colab_floor_mcu.0 = 40_000;
+    st.snapshot.allowances.colab_available_mcu.0 = 97_321;
+    st.snapshot.gates[10].age_label = "3h".into();
+    press(&mut st, KeyCode::Char('i'));
+    let text = overview_text(&st, 64, 16);
+    for word in ["40 CU", "97.321 CU", "57.321 CU", "3 hours ago"] {
+        assert!(text.contains(word), "{word}\n{text}");
+    }
+    let mut st = fixture_shutdown_awaiting_provider();
+    let job = &mut st.snapshot.active_leases[0];
+    job.lease_id = "other-42".into();
+    job.owner_id = "OtherOwner".into();
+    job.job_label = "\x1b[32mFresh task\u{202e}".into();
+    job.rate_max_mcu_h.0 = 15_157;
+    job.reserved_mcu.0 = 1_203;
+    press(&mut st, KeyCode::Char('i'));
+    let text = overview_text(&st, 64, 16);
+    for word in [
+        "other-42",
+        "OtherOwner",
+        "Fresh task",
+        "15.157 CU/h",
+        "1.203 CU",
+    ] {
+        assert!(text.contains(word), "{word}\n{text}");
+    }
+    assert!(!text.contains("15 s ago") && !text.contains('\x1b') && !text.contains('\u{202e}'));
+}
+
+#[test]
+fn a_stop_on_one_lane_does_not_hide_the_other_lane() {
+    let mut state = fixture_both_lanes_active();
+    press(&mut state, KeyCode::Char('0'));
+    state.snapshot.active_leases[0].state = ultra_domain::LeaseState::StopRequested;
+    for (w, h) in [(64, 16), (80, 24), (120, 36)] {
+        let text = overview_text(&state, w, h);
+        for word in [
+            "TPSExperiments",
+            "DSpark D1-D8 judge",
+            "G4",
+            "TPU",
+            "ACTIVE",
+            "3,554",
+            "K Stop",
+        ] {
+            assert!(text.contains(word), "{w}: {word}\n{text}");
+        }
+    }
+    state.snapshot.active_leases[1].state = ultra_domain::LeaseState::StopRequested;
+    press(&mut state, KeyCode::Char('i'));
+    let text = overview_text(&state, 64, 16);
+    for word in [
+        "l-gpu-01",
+        "l-tpu-02",
+        "12.88 CU/h",
+        "3.554 CU/h",
+        "Pallas telemetry",
+        "Esc Back",
+        "K Stop",
+    ] {
+        assert!(text.contains(word), "{word}\n{text}");
+    }
+}
+
+#[test]
+fn explicit_read_only_session_never_suggests_a_live_refresh_or_stop() {
+    let mut state = fixture_both_lanes_active();
+    press(&mut state, KeyCode::Char('0'));
+    state.offline_ro = true;
+    let text = overview_text(&state, 64, 16);
+    assert!(text.contains("without --offline-ro") && !text.contains("K Stop"));
+    press(&mut state, KeyCode::Char('K'));
+    assert_eq!(press(&mut state, KeyCode::Enter), UiAction::None);
+    assert!(matches!(state.kill_flow, KillFlowState::Invalidated { .. }));
+}
+
+#[test]
+fn socket_and_recovery_warnings_take_priority_over_a_stop() {
+    let mut state = fixture_shutdown_awaiting_provider();
+    state.snapshot.colab_socket_evidence = ultra_contract::SocketEvidenceState::Violation;
+    assert!(overview_text(&state, 64, 16).contains("Check the Colab sockets"));
+    state.snapshot.colab_socket_evidence = ultra_contract::SocketEvidenceState::Stale;
+    state.snapshot.reconciliation_pending = true;
+    assert!(overview_text(&state, 64, 16).contains("Check the runtime with the provider"));
 }

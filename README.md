@@ -19,18 +19,28 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 
 ## Terminal controls
 
-The first line shows admission status. The next two lines give the next step and the cause.
-The demo uses local data. It sends no commands to the daemon.
+The first line gives the status of a new Colab job, a stop request or the local service.
+The next lines identify the action and the cause. Press `i` for details. Press `Esc` to close them.
+
+| Demo | Main view | Details |
+|---|---|---|
+| `03` | An old rate measurement blocks new GPU and TPU jobs. | Colab balance, minimum reserve and the difference before other deductions. |
+| `07` | The job can still cause charges until Colab confirms release. | Device assignment (lease ID), job hold and separate minimum reserve. |
+| `09` | The service is offline. The current job status is unknown. | Balance and checks from the last record. |
+
+The demo uses local test data. It sends no commands to the daemon.
+If the first live read fails, the TUI retries the connection. Press `r` to retry immediately.
+The TUI cannot send a stop request while offline. With `--offline-ro`, `r` reads the local ledger only.
 
 | Key | Function |
 |---|---|
 | `0`, `Esc` | Open the overview or go back to the previous selection. |
-| `1` to `4` | Open Budget, Gates, Bench or Doctor. |
+| `1` to `4` | Open Budget, Checks, Bench or Doctor. |
 | `/`, `j`, `k` | Find a title in the snapshot or move the selection. |
 | `p` | Compare GPU rates with the current TPU. This check cannot start a lease. |
 | `w` | Read the audit history and the last available interruption record. |
 | `r`, `i`, `d` | Refresh data, show diagnostics or run local checks. |
-| `K` | Review the lease IDs before a stop. Use `Esc` to cancel. |
+| `K` | Review the lease IDs for the selected jobs. Use `Esc` to cancel. |
 | `q` | Close the terminal display. |
 
 Use the matching daemon for live controls. Earlier versions cannot process `StopTargets`.
@@ -55,7 +65,7 @@ cargo test --workspace
 cargo build --locked --release --bin ultra --bin ultra-daemon
 ./target/release/ultra tui --demo 07
 
-# Export the offline gallery. Run the terminal tests.
+# Export the gallery with the three detail views. Run the terminal tests.
 ./target/release/ultra tui --export-html target/gallery.html
 python3 fixtures/tui/terminal.py --bench
 ```

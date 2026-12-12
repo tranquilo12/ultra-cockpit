@@ -26,10 +26,10 @@ small { color:var(--muted-foreground,GrayText);font-size:12px }
 <strong>Ultra cockpit</strong>
 <select id="scene" aria-label="Screen">
 <option value="01">01 · Empty ledger</option><option value="02">02 · Ready</option>
-<option value="03">03 · Gate check</option><option value="04">04 · Two lanes</option>
+<option value="03">03 · Colab rate check</option><option value="04">04 · Two lanes</option>
 <option value="05">05 · Rate limit</option><option value="06">06 · Reserve change</option>
 <option value="07" selected>07 · Stop request</option><option value="08">08 · Settlement</option>
-<option value="09">09 · Disconnection</option><option value="10">10 · Confirmation</option>
+<option value="09">09 · Offline</option><option value="10">10 · Confirmation</option>
 <option value="11">11 · Search</option><option value="12">12 · GPU preview</option>
 </select>
 <select id="size" aria-label="Terminal dimensions">
@@ -40,6 +40,7 @@ small { color:var(--muted-foreground,GrayText);font-size:12px }
 </header>
 <main id="terminal"></main>
 <footer>
+<button id="info" aria-pressed="false" hidden>Show details</button>
 <button id="trial">Start the three-second test</button>
 <button id="end" hidden>Exit test</button>
 <span id="instruction" aria-live="polite"></span>
@@ -51,12 +52,22 @@ const get = id => document.getElementById(id);
 const screenArea = get("terminal");
 const scene = get("scene"), width = get("size"), theme = get("theme");
 const trial = get("trial"), end = get("end"), note = get("instruction");
+const info = get("info");
 const trials = ["02","03","07","08","09"];
 let index = 0, timeout;
-function render(id) {
-  const frame = get([id, width.value, theme.value].join("-")).content.cloneNode(true);
+function render(id, expanded = false) {
+  const key = [id, width.value, theme.value].join("-");
+  const details = get(key + "-info");
+  info.hidden = !end.hidden || !details;
+  info.setAttribute("aria-pressed", String(expanded));
+  info.textContent = expanded ? "Hide details" : "Show details";
+  const frame = (expanded ? details : get(key)).content.cloneNode(true);
+  // Keep the source buffer intact. Omit empty rows below the last command.
+  const tail = frame.querySelector("pre").lastChild;
+  if (tail.nodeType === Node.TEXT_NODE) tail.data = tail.data.trimEnd();
   screenArea.replaceChildren(frame);
 }
+info.addEventListener("click", () => render(scene.value, info.getAttribute("aria-pressed") !== "true"));
 function reset() {
   clearTimeout(timeout);
   scene.hidden = get("caption").hidden = trial.disabled = width.disabled = theme.disabled = false;
@@ -69,6 +80,7 @@ for (const control of [scene,width,theme]) control.addEventListener("change",res
 trial.addEventListener("click",()=>{
   if (end.hidden) {
     index = 0;
+    info.hidden = true;
     scene.hidden = get("caption").hidden = width.disabled = theme.disabled = true;
     end.hidden = false;
     screenArea.replaceChildren();
