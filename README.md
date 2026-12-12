@@ -14,13 +14,32 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 | `crates/ultra-engine` | Admission coordinator, 1,200 s settlement enforcement, macOS dual-clock (`CLOCK_UPTIME_RAW` vs `CLOCK_MONOTONIC_RAW` + `kern.bootsessionuuid`) sleep-gap & reboot recovery. |
 | `crates/ultra-gates` | Read-only host diagnostics (`ultra doctor`) across the five macOS credential directories, `litellm-platform` loopback check, and host binaries. |
 | `crates/ultra-control` | Exclusive single-writer `ultra-daemon` over private Unix-domain socket (`0700` dir, `0600` sock, peer UID verified), `tokio::sync::watch` snapshot publisher, priority shutdown queue, localhost HTTP (`127.0.0.1:4010/:4011/:4012`), 7 Draft 2020-12 MCP policy tools + per-scope single-flight ADC lock, and 60 s sleep-aware reaper. |
-| `crates/ultra-tui` | Edward Tufte `ratatui` TUI (operational state first, allowances second, evidence third; `Dark`/`Light`/`Mono` + `NO_COLOR`; grapheme-width truncation & ANSI/BiDi sanitization; target-frozen `K` kill-switch FSM; 99 deterministic `TestBackend` visual fixtures). |
-| `crates/ultra-cli` | Fast `<2 ms` `ultra` binary (`clap`), IPC client, explicit `--offline-ro` diagnostic mode, `ultra demo`, and `ultra tui`. |
+| `crates/ultra-tui` | Edward Tufte `ratatui` TUI (operational state first, allowances second, evidence third; `Dark`/`Light`/`Mono` + `NO_COLOR`; grapheme-width truncation & ANSI/BiDi sanitization; target-frozen `K` kill-switch FSM; 264 `TestBackend` combinations). |
+| `crates/ultra-cli` | `ultra` binary (`clap`), IPC client, explicit `--offline-ro` diagnostic mode, `ultra demo`, and `ultra tui`. |
+
+## Terminal controls
+
+The first line shows admission status. The next two lines give the next step and the cause.
+The demo uses local data. It sends no commands to the daemon.
+
+| Key | Function |
+|---|---|
+| `0`, `Esc` | Open the overview or go back to the previous selection. |
+| `1` to `4` | Open Budget, Gates, Bench or Doctor. |
+| `/`, `j`, `k` | Find a title in the snapshot or move the selection. |
+| `p` | Compare GPU rates with the current TPU. This check cannot start a lease. |
+| `w` | Read the audit history and the last available interruption record. |
+| `r`, `i`, `d` | Refresh data, show diagnostics or run local checks. |
+| `K` | Review the lease IDs before a stop. Use `Esc` to cancel. |
+| `q` | Close the terminal display. |
+
+Use the matching daemon for live controls. Earlier versions cannot process `StopTargets`.
+See the [test report](GALLERY.md) and [scorecard](DESIGN_RUBRIC.md).
 
 ## Quick Commands
 
 ```bash
-# Build & verify everything (Rust + 99 TUI visual tests + 9,216 taint parity + Pyright strict)
+# Build & verify everything (Rust + 264 TUI display combinations + 9,216 taint parity + Pyright strict)
 cargo clippy --workspace --lib --bins -- -D warnings
 cargo test --workspace
 (cd py && pyright && python3 parity/test_taint_parity.py)
@@ -32,6 +51,11 @@ cargo test --workspace
 ./target/release/ultra doctor
 ./target/release/ultra budget
 
-# Launch Edward Tufte Ratatui TUI (demo fixture or live daemon)
-./target/release/ultra tui --demo 07_shutdown_awaiting_provider
+# Build both binaries. Run the isolated demo.
+cargo build --locked --release --bin ultra --bin ultra-daemon
+./target/release/ultra tui --demo 07
+
+# Export the offline gallery. Run the terminal tests.
+./target/release/ultra tui --export-html target/gallery.html
+python3 fixtures/tui/terminal.py --bench
 ```
