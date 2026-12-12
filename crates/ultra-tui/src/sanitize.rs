@@ -64,7 +64,13 @@ pub fn truncate_cells(input: &str, max_cells: usize, ascii_only: bool) -> String
     if max_cells == 0 {
         return String::new();
     }
-    let clean = sanitize_terminal_text(input);
+    let mut clean = sanitize_terminal_text(input);
+    if ascii_only && !clean.is_ascii() {
+        clean = clean
+            .chars()
+            .map(|ch| if ch.is_ascii() { ch } else { '?' })
+            .collect();
+    }
     if UnicodeWidthStr::width(clean.as_str()) <= max_cells {
         return clean;
     }

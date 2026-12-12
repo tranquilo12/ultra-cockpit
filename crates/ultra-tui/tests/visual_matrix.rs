@@ -229,9 +229,45 @@ fn kill_switch_state_machine_resists_repeat_paste_and_target_drift() {
     let mut st2 = fixture_kill_confirmation();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let act = handle_key_event(&mut st2, enter);
-    assert!(matches!(act, UiAction::DispatchEmergencyStop { lease_ids, .. } if lease_ids.len() == 2));
+    assert!(
+        matches!(act, UiAction::DispatchEmergencyStop { lease_ids, .. } if lease_ids.len() == 2)
+    );
     assert!(matches!(
         st2.kill_flow,
         KillFlowState::RequestSent { target_count: 2 }
     ));
+}
+
+#[test]
+fn no_stale_allow_and_no_empty_stop() {
+    let mut s = ultra_tui::fixtures::fixture_all_gates_current();
+    s.snapshot.ledger_age_s = 901;
+    let theme = Theme::new(ThemeProfile::Dark, false);
+    assert!(
+        !buffer_text(&render_buf(&s, 80, 24, &theme))
+            .lines()
+            .next()
+            .unwrap()
+            .contains("ALLOW")
+    );
+    handle_key_event(
+        &mut s,
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(
+        handle_key_event(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        UiAction::None
+    );
+}
+
+#[test]
+fn confirmation_shows_exact_ids_and_both_controls_even_in_compact_mode() {
+    for (w, h) in [(64, 16), (80, 24), (120, 36)] {
+        let state = fixture_kill_confirmation();
+        let buf = render_buf(&state, w, h, &Theme::new(ThemeProfile::Mono, true));
+        let txt = buffer_text(&buf);
+        for token in ["l-gpu-01", "l-tpu-02", "Enter", "Esc"] {
+            assert!(txt.contains(token), "{w} missing {token}");
+        }
+    }
 }

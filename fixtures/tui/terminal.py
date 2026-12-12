@@ -1,0 +1,160 @@
+"""Run the release CLI in a private PTY with a test socket. No live daemon."""
+import contextlib
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = ROOT / 'target/release/ultra'
+SNAP = json.loads(Path(__file__).with_name("active.json").read_text())
+END = b'\x1b[?25l'
+
+
+def size(fd, w=120, h=36):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', h, w, 0, 0))
+
+
+@contextlib.contextmanager
+def terminal(server, demo=None, narrow=False):
+    m, s = pty.openpty()
+    size(s, *([80, 24] if narrow else []))
+    cmd = [str(BIN), '--socket', server.getsockname(), '--db', '/dev/null/test', 'tui']
+    if demo:
+        cmd += ['--demo', demo]
+    env = dict(os.environ, TERM='xterm-256color')
+    env.pop('NO_COLOR', None)
+    start = time.perf_counter_ns()
+    p = subprocess.Popen(cmd, stdin=s, stdout=s, stderr=s, env=env)
+    try:
+        yield m, p, start
+    finally:
+        if p.poll() is None:
+            p.terminate()
+        p.wait(timeout=2)
+        os.close(m)
+        os.close(s)
+
+
+def frame(fd, needle, start=0):
+    raw = b''
+    end = time.monotonic() + 2
+    while needle not in raw or not raw.endswith(END):
+        assert time.monotonic() < end and select.select([fd], [], [], 2)[0], (needle, raw[-240:])
+        raw += os.read(fd, 16384)
+    return (time.perf_counter_ns() - start) / 1e6
+
+
+def request(server):
+    conn = server.accept()[0]
+    conn.settimeout(2)
+    with conn.makefile('rb') as reader:
+        data = json.loads(reader.readline())
+    return conn, data
+
+
+def supply(server, snap=SNAP):
+    conn, req = request(server)
+    with conn:
+        assert req['request'] == 'GetSnapshot'
+        reply = dict(ok=True, protocol_version=1, idempotency_key=req['idempotency_key'],
+                     payload={'Snapshot': dict(snap, captured_wall_s=int(time.time()))})
+        conn.sendall((json.dumps(reply) + '\n').encode())
+
+
+def test_controls(server):
+    for demo in ['01_empty_ledger', '04_both_lanes_active']:
+        with terminal(server, demo) as (m, _, _):
+            frame(m, b'ADMISSION')
+            os.write(m, b'K')
+            frame(m,b'')
+            time.sleep(.2)
+            os.write(m, b'\r')
+            assert not select.select([server], [], [], .2)[0], "demo sent a daemon request"
+            if select.select([m], [], [], .05)[0]:
+                frame(m,b'')
+            os.write(m, b'r')
+            if select.select([m], [], [], .05)[0]:
+                frame(m,b'')
+            assert not select.select([server], [], [], 1.1)[0], "demo refresh contacted daemon"
+    with terminal(server) as (m, _, _):
+        supply(server)
+        frame(m, b'ADMISSION')
+        os.write(m, b'\x1b[200~K\r\x1b[201~')
+        assert not select.select([server], [], [], .1)[0], "paste sent a daemon request"
+        os.write(m, b'K')
+        frame(m, b'l-gpu-01')
+        time.sleep(.2)
+        os.write(m, b'\r')
+        conn, req = request(server)
+        with conn:
+            ids = req['request']['StopTargets']['lease_ids']
+            assert sorted(ids) == sorted(lease['lease_id'] for lease in SNAP['active_leases'])
+        frame(m, b'unconfirmed')
+    print('OK: demo isolation, bracketed paste, exact targets, missing acknowledgement')
+
+
+def bench(server):
+    samples = {k: [] for k in ['launch', 'tab', 'resize', 'during refresh']}
+    for i in range(103):
+        with terminal(server, '07_shutdown_awaiting_provider') as (m, _, start):
+            elapsed = frame(m, b'ADMISSION', start)
+            if i >= 3:
+                samples['launch'].append(elapsed)
+            for key, word in [(b'1', b'Budget'), (b'2', b'Gates')] * 5:
+                start = time.perf_counter_ns()
+                os.write(m, key)
+                elapsed = frame(m, word, start)
+                if i >= 3:
+                    samples['tab'].append(elapsed)
+        with terminal(server, '07_shutdown_awaiting_provider', True) as (m, p, _):
+            frame(m, b'ADMISSION')
+            start = time.perf_counter_ns()
+            size(m)
+            p.send_signal(signal.SIGWINCH)
+            elapsed = frame(m, b'ADMISSION', start)
+            if i >= 3:
+                samples['resize'].append(elapsed)
+        with terminal(server) as (m, _, _):
+            supply(server)
+            frame(m, b'ADMISSION')
+            os.write(m, b'r')
+            conn, req = request(server)
+            with conn:
+                assert req['request'] == 'GetSnapshot'
+                start = time.perf_counter_ns()
+                os.write(m, b'1')
+                elapsed = frame(m, b'Budget', start)
+                assert elapsed < 250
+                time.sleep(max(0, (250 - elapsed) / 1000))
+            if i >= 3:
+                samples['during refresh'].append(elapsed)
+    for key, series in samples.items():
+        p95 = sorted(series)[math.ceil(.95 * len(series)) - 1]
+        print(key, len(series), 'p95', round(p95, 3), 'ms')
+        assert p95 <= (16 if key == 'tab' else 50)
+    with terminal(server, '07_shutdown_awaiting_provider') as (m, _, _):
+        frame(m, b'ADMISSION')
+        assert not select.select([server, m], [], [], 60)[0]
+    print('OK: 60 seconds idle, no output or daemon traffic')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as path, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(os.path.join(path, 'mock'))
+        listener.listen()
+        listener.settimeout(2)
+        test_controls(listener)
+        if '--bench' in sys.argv:
+            bench(listener)

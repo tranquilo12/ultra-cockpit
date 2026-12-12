@@ -458,30 +458,43 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut lease_ids = Vec::new();
-        {
-            let mut stmt = if let Some(lid) = target_lease_id {
-                let mut s = tx.prepare(
-                    "SELECT lease_id FROM leases WHERE lease_id = ?1 AND state IN ('RESERVED','STARTING','ACTIVE','UNKNOWN','STOP_REQUESTED')",
-                )?;
-                let rows = s.query_map(params![lid], |r| r.get::<_, String>(0))?;
-                for row in rows {
-                    lease_ids.push(row?);
-                }
-                None
-            } else {
-                Some(tx.prepare(
-                    "SELECT lease_id FROM leases WHERE state IN ('RESERVED','STARTING','ACTIVE','UNKNOWN','STOP_REQUESTED')",
-                )?)
-            };
-            if let Some(ref mut s) = stmt {
-                let rows = s.query_map([], |r| r.get::<_, String>(0))?;
-                for row in rows {
-                    lease_ids.push(row?);
-                }
+        self.stop_transaction(idempotency_key, target_lease_id, None, reason, wall_s)
+    }
+
+    /// Compare the displayed set and enqueue effects under the same SQLite write lock.
+    pub fn stop_targets(
+        &mut self,
+        key: &str,
+        expected: &[String],
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
+        self.stop_transaction(key, None, Some(expected), reason, wall_s)
+    }
+
+    fn stop_transaction(
+        &mut self,
+        idempotency_key: &str,
+        target_lease_id: Option<&str>,
+        expected: Option<&[String]>,
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT lease_id FROM leases
+                 WHERE state IN ('RESERVED','STARTING','ACTIVE','UNKNOWN','STOP_REQUESTED')
+                   AND (?1 IS NULL OR lease_id = ?1) ORDER BY lease_id",
+            )?;
+            stmt.query_map(params![target_lease_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        if let Some(ids) = expected {
+            let mut frozen = ids.to_vec();
+            frozen.sort_unstable();
+            if frozen.is_empty() || frozen != lease_ids {
+                return Err(StoreError::Domain("Stop targets changed. Review the leases again.".into()));
             }
         }
 
@@ -507,7 +520,7 @@ impl LedgerWriter {
                 NewOutboxEffect {
                     idempotency_key: &format!("stop:{idempotency_key}:{lid}"),
                     lease_id: lid,
-                    effect_kind: if target_lease_id.is_none() {
+                    effect_kind: if target_lease_id.is_none() && !(expected.is_some() && lease_ids.len() == 1) {
                         "EMERGENCY_KILL"
                     } else {
                         "UNASSIGN_RUNTIME"
@@ -943,6 +956,26 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn stale_or_empty_confirmation_cannot_expand_to_all_leases() {
+        let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
+        w.raw_connection().execute_batch(
+            "INSERT INTO leases(lease_id,idempotency_key,owner_id,lane,accelerator,state,
+             rate_max_mcu_h,ttl_s,tail_s,reserved_mcu,created_wall_s,job_label) VALUES
+             ('gpu','x','TPSExperiments','GPU','G4','RESERVED',12880,3600,960,16315,1796000000,'first'),
+             ('tpu','y','TPSExperiments','TPU','TPU v5e-1','RESERVED',3554,3600,960,4502,1796000000,'second')"
+        ).unwrap();
+        for ids in [vec![], vec!["gpu".into()], vec!["gpu".into(),"gpu".into()], vec!["old".into(),"tpu".into()]] {
+            assert!(w.stop_targets("wrong", &ids, "test", 1_796_000_001).is_err());
+        }
+        for query in ["SELECT count(*) FROM effect_outbox", "SELECT count(*) FROM leases WHERE state != 'RESERVED'"] {
+            assert_eq!(w.raw_connection().query_row(query, [], |row| row.get::<_,i64>(0)).unwrap(),0);
+        }
+        let (_, ids, outbox) = w.stop_targets("right", &["tpu".into(),"gpu".into()], "test", 1_796_000_002).unwrap();
+        assert_eq!(ids, ["gpu","tpu"]);
+        assert_eq!(outbox.len(),2);
     }
 
     #[test]

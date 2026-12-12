@@ -108,7 +108,7 @@ impl DaemonHandle {
     }
 
     pub async fn dispatch(&self, envelope: IpcEnvelope) -> IpcResponse {
-        if matches!(envelope.request, IpcRequest::RequestStop { .. }) {
+        if matches!(envelope.request, IpcRequest::RequestStop { .. } | IpcRequest::StopTargets { .. }) {
             return self.dispatch_priority(envelope).await;
         }
         let idem = envelope.idempotency_key.clone();
@@ -206,8 +206,16 @@ fn handle_envelope(
             },
             Err(e) => error_resp(idem, "admission_error", &e.to_string()),
         },
-        IpcRequest::RequestStop { lease_id, reason } => {
-            match engine.request_stop(&idem, lease_id.as_deref(), &reason, now_wall_s) {
+        request @ (IpcRequest::RequestStop { .. } | IpcRequest::StopTargets { .. }) => {
+            let result = match request {
+                IpcRequest::StopTargets { lease_ids, reason } => engine.writer_mut()
+                    .stop_targets(&idem, &lease_ids, &reason, now_wall_s)
+                    .map_err(ultra_engine::EngineError::from),
+                IpcRequest::RequestStop { lease_id, reason } =>
+                    engine.request_stop(&idem, lease_id.as_deref(), &reason, now_wall_s),
+                _ => unreachable!(),
+            };
+            match result {
                 Ok((outcome, affected_lease_ids, outbox_ids)) => IpcResponse {
                     protocol_version: PROTOCOL_VERSION,
                     ok: true,

@@ -10,10 +10,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
 
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, EnableBracketedPaste, DisableBracketedPaste, KeyCode};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -336,11 +337,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let initial_state = if let Some(fix_name) = demo {
-                all_eleven_fixtures()
+                let mut state = all_eleven_fixtures()
                     .into_iter()
                     .find(|(n, _)| *n == fix_name || n.contains(&fix_name))
                     .map(|(_, s)| s)
-                    .unwrap_or_else(fixture_shutdown_awaiting_provider)
+                    .ok_or("Unknown demo. Use 01 through 11.")?;
+                state.demo = true;
+                state
             } else {
                 let snap = fetch_snapshot(&sock, &db, offline_ro)?;
                 AppState::new(snap)
@@ -509,6 +512,25 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     Ok(())
 }
 
+enum Update {
+    Snapshot(Result<Box<CockpitSnapshot>, String>),
+    Doctor(ultra_contract::DoctorReport),
+    Stop(bool),
+}
+
+struct RestoreTerminal;
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(
+            std::io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
 fn run_interactive_tui(
     mut state: AppState,
     theme: Theme,
@@ -516,103 +538,160 @@ fn run_interactive_tui(
     db: &Path,
     offline_ro: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Install panic hook to guarantee terminal restoration even on unexpected panics.
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
-        prev_hook(info);
-    }));
-
     enable_raw_mode()?;
+    let _restore = RestoreTerminal;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    let (tx, rx) = mpsc::channel();
     let mut dirty = true;
-    let mut last_tick = std::time::Instant::now();
-
+    let mut fetching = false;
+    let mut checking = false;
+    let mut refresh = false;
+    let mut next_poll = Instant::now() + Duration::from_secs(1);
+    let mut armed = None;
+    let live = !state.demo && !offline_ro;
     loop {
+        for update in rx.try_iter() {
+            match update {
+                Update::Snapshot(result) => {
+                    fetching = false;
+                    match result {
+                        Ok(snap) => {
+                            state.apply_snapshot(*snap);
+                            state.status_notice = None;
+                        }
+                        Err(_) => {
+                            state.disconnected = true;
+                            state.status_notice = Some("Refresh failed".into());
+                        }
+                    }
+                }
+                Update::Doctor(report) => {
+                    checking = false;
+                    state.snapshot.doctor = report;
+                }
+                Update::Stop(ok) => {
+                    state.kill_flow = if ok {
+                        KillFlowState::Outcome {
+                            outcome: KillOutcome::StopRequested,
+                            detail: "Wait for provider release".into(),
+                        }
+                    } else {
+                        KillFlowState::Outcome {
+                            outcome: KillOutcome::RuntimeStatusUnknown,
+                            detail: "Stop unconfirmed. Check the leases.".into(),
+                        }
+                    };
+                    refresh = true;
+                }
+            }
+            dirty = true;
+        }
+        if live
+            && !state.disconnected
+            && !(0..=2).contains(&now_wall_s().saturating_sub(state.snapshot.captured_wall_s))
+        {
+            state.disconnected = true;
+            dirty = true;
+        }
+        if state.disconnected && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
+            state.kill_flow = KillFlowState::Invalidated {
+                reason: "Lost the connection".into(),
+            };
+            dirty = true;
+        }
+        if !state.demo && !fetching && (refresh || (live && Instant::now() >= next_poll)) {
+            fetching = true;
+            next_poll = Instant::now() + Duration::from_secs(1);
+            refresh = false;
+            let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
+            std::thread::spawn(move || {
+                let _ = tx.send(Update::Snapshot(
+                    fetch_snapshot(&sock, &db, offline_ro).map(Box::new),
+                ));
+            });
+        }
         if dirty {
             terminal.draw(|f| draw(f, &state, &theme))?;
+            if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
+                armed.get_or_insert_with(Instant::now);
+            } else {
+                armed = None;
+            }
             dirty = false;
         }
-
-        if event::poll(Duration::from_millis(200))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    match handle_key_event(&mut state, key) {
-                        UiAction::Quit => break,
-                        UiAction::RefreshSnapshot => {
-                            if let Ok(next) = fetch_snapshot(sock, db, offline_ro) {
-                                state.apply_snapshot(next);
-                                state.status_notice = None;
-                            }
-                        }
-                        UiAction::RunDoctor => {
-                            let rep = run_host_doctor();
-                            state.snapshot.doctor = rep;
-                        }
-                        UiAction::DispatchEmergencyStop { lease_ids, reason } => {
-                            let target = if lease_ids.len() == 1 {
-                                Some(lease_ids[0].clone())
-                            } else {
-                                None
-                            };
-                            match send_ipc(
-                                sock,
-                                IpcRequest::RequestStop {
-                                    lease_id: target,
-                                    reason,
-                                },
-                            ) {
-                                Ok(IpcResponse {
-                                    ok: true,
-                                    payload: IpcPayload::StopAccepted { outcome, .. },
-                                    ..
-                                }) => {
-                                    state.kill_flow = KillFlowState::Outcome {
-                                        outcome,
-                                        detail: "Durable STOP_REQUESTED logged in cockpit.db"
-                                            .into(),
-                                    };
-                                }
-                                _ => {
-                                    state.kill_flow = KillFlowState::Outcome {
-                                        outcome: KillOutcome::RequestNotDelivered,
-                                        detail: "Daemon unreachable; stop request not delivered"
-                                            .into(),
-                                    };
-                                }
-                            }
-                        }
-                        UiAction::SubmitSearch(q) => {
-                            state.snapshot.search_query = q;
-                        }
-                        UiAction::None => {}
-                    }
-                    dirty = true;
-                }
-                Event::Resize(_, _) => {
-                    dirty = true;
-                }
-                _ => {}
-            }
+        let busy =
+            fetching || checking || matches!(state.kill_flow, KillFlowState::RequestSent { .. });
+        if !event::poll(Duration::from_millis(if busy { 10 } else { 200 }))? {
+            continue;
         }
-
-        // Slow 1-second countdown / reconciliation refresh tick.
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            last_tick = std::time::Instant::now();
-            if let Ok(next) = fetch_snapshot(sock, db, offline_ro) {
-                state.apply_snapshot(next);
+        let key = match event::read()? {
+            Event::Resize(_, _) => {
                 dirty = true;
+                armed = None;
+                continue;
+            }
+            Event::Key(k) => k,
+            // Never interpret a bracketed paste as a command.
+            _ => continue,
+        };
+        if key.code == KeyCode::Enter && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_))
+        {
+            let size = terminal.size()?;
+            if size.width < 64 || size.height < 16 {
+                state.kill_flow = KillFlowState::Invalidated {
+                    reason: "Use at least 64 x 16".into(),
+                };
+                dirty = true;
+                continue;
+            }
+            // A queued K + Return cannot confirm before the operator sees the targets.
+            if armed.is_none_or(|when| when.elapsed() < Duration::from_millis(150)) {
+                continue;
             }
         }
+        match handle_key_event(&mut state, key) {
+            UiAction::Quit => break,
+            UiAction::RefreshSnapshot => {
+                if state.demo {
+                    state.status_notice = Some("Demo data".into())
+                } else {
+                    refresh = true
+                }
+            }
+            UiAction::RunDoctor if !state.demo && !checking => {
+                checking = true;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Update::Doctor(run_host_doctor()));
+                });
+            }
+            UiAction::DispatchEmergencyStop { lease_ids, reason }
+                if live && !lease_ids.is_empty() =>
+            {
+                let (tx, sock) = (tx.clone(), sock.to_owned());
+                std::thread::spawn(move || {
+                    let response = send_ipc(
+                        &sock,
+                        IpcRequest::StopTargets {
+                            lease_ids: lease_ids.clone(),
+                            reason,
+                        },
+                    );
+                    let ok = matches!(response,Ok(IpcResponse {ok:true,payload:IpcPayload::StopAccepted{outcome:KillOutcome::StopRequested,affected_lease_ids,..},..}) if affected_lease_ids.len()==lease_ids.len() && lease_ids.iter().all(|id| affected_lease_ids.contains(id)));
+                    let _ = tx.send(Update::Stop(ok));
+                });
+            }
+            UiAction::DispatchEmergencyStop { .. } => {
+                state.kill_flow = KillFlowState::Invalidated {
+                    reason: "Read only. No command sent.".into(),
+                };
+            }
+            UiAction::SubmitSearch(q) => state.snapshot.search_query = q,
+            _ => {}
+        }
+        dirty = true;
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
     Ok(())
 }

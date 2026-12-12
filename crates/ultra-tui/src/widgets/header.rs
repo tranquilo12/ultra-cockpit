@@ -16,7 +16,7 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
     let emergency = state.is_emergency_active();
     let w = area.width as usize;
 
-    let (state_word, state_style) = match state.snapshot.admission_state {
+    let (state_word, state_style) = match state.admission().0 {
         AdmissionBannerState::Allow => ("ALLOW  ", theme.accent(emergency)),
         AdmissionBannerState::Hold => ("HOLD   ", theme.hold()),
         AdmissionBannerState::Blocked => ("BLOCKED", theme.danger()),
@@ -32,7 +32,7 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
     let left_fixed = prefix.len() + state_word.len() + 2;
     let right_len = age_text.len() + 2;
     let reason_budget = w.saturating_sub(left_fixed + right_len);
-    let reason = truncate_cells(&state.snapshot.admission_reason, reason_budget, ascii);
+    let reason = truncate_cells(state.admission().1, reason_budget, ascii);
     let used_left = left_fixed + unicode_width::UnicodeWidthStr::width(reason.as_str());
     let gap = w.saturating_sub(used_left + age_text.len());
 

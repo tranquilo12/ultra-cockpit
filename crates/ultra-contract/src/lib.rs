@@ -260,6 +260,11 @@ pub enum IpcRequest {
         lease_id: Option<String>, // None = stop all active leases (X-Ultra-Kill)
         reason: String,
     },
+    /// The TUI must send a nonempty list. Older daemons reject unknown variants.
+    StopTargets {
+        lease_ids: Vec<String>,
+        reason: String,
+    },
     ConfirmRelease {
         lease_id: String,
         confirmed_wall_s: i64,

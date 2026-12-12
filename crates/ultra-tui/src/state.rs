@@ -54,14 +54,23 @@ pub struct FrozenKillTarget {
 pub enum KillFlowState {
     Normal,
     ConfirmTarget(FrozenKillTarget),
-    Invalidated { reason: String },
-    RequestSent { target_count: usize },
-    Outcome { outcome: KillOutcome, detail: String },
+    Invalidated {
+        reason: String,
+    },
+    RequestSent {
+        target_count: usize,
+    },
+    Outcome {
+        outcome: KillOutcome,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub snapshot: CockpitSnapshot,
+    pub demo: bool,
+    pub disconnected: bool,
     pub active_tab: InspectorTab,
     /// Stable identifier of the selected row in the active inspector tab.
     pub selected_id: Option<String>,
@@ -76,6 +85,8 @@ impl AppState {
     pub fn new(snapshot: CockpitSnapshot) -> Self {
         let mut s = Self {
             snapshot,
+            demo: false,
+            disconnected: false,
             active_tab: InspectorTab::Gates,
             selected_id: None,
             search_input_active: false,
@@ -88,8 +99,39 @@ impl AppState {
         s
     }
 
+    pub fn admission(&self) -> (AdmissionBannerState, &str) {
+        let s = &self.snapshot;
+        if self.disconnected || !s.daemon_connected {
+            return (AdmissionBannerState::Blocked, "Daemon offline. Reconnect.");
+        }
+        if s.admission_state == AdmissionBannerState::Allow {
+            if s.ledger_age_s > ultra_domain::AdmissionPolicy::default().max_balance_age_s.0 {
+                return (AdmissionBannerState::Hold, "Refresh the stale balance.");
+            }
+            if s.reconciliation_pending
+                || s.active_leases
+                    .iter()
+                    .any(|l| l.state.blocks_new_admission())
+            {
+                return (AdmissionBannerState::Hold, "Check the provider status.");
+            }
+            if s.colab_socket_evidence != SocketEvidenceState::Pass
+                || s.gates.len() != 12
+                || s.gates
+                    .iter()
+                    .any(|g| g.status != ultra_contract::GateStatus::Pass)
+            {
+                return (
+                    AdmissionBannerState::Blocked,
+                    "Check the gates and socket status.",
+                );
+            }
+        }
+        (s.admission_state, &s.admission_reason)
+    }
+
     pub fn is_emergency_active(&self) -> bool {
-        self.snapshot.admission_state == AdmissionBannerState::Blocked
+        self.admission().0 == AdmissionBannerState::Blocked
             || self.snapshot.colab_socket_evidence == SocketEvidenceState::Violation
             || matches!(
                 self.kill_flow,
@@ -109,6 +151,7 @@ impl AppState {
                     .to_string(),
             };
         }
+        self.disconnected = false;
         self.snapshot = next;
         self.ensure_valid_selection();
     }
@@ -118,7 +161,14 @@ impl AppState {
             .active_leases
             .iter()
             .filter(|l| l.state.potentially_burning())
-            .map(|l| format!("{}:{}:{}", l.lease_id, l.accelerator.short_name(), l.state.as_str()))
+            .map(|l| {
+                format!(
+                    "{}:{}:{}",
+                    l.lease_id,
+                    l.accelerator.short_name(),
+                    l.state.as_str()
+                )
+            })
             .collect();
         parts.sort();
         parts.join("|")
@@ -131,12 +181,13 @@ impl AppState {
             if l.state.potentially_burning() {
                 lease_ids.push(l.lease_id.clone());
                 summary_lines.push(format!(
-                    "{} {} ({}) · {} · {} mCU/h",
+                    "{}  {}  {}  {}  {} mCU/h  {}",
+                    l.lease_id,
                     l.lane.as_str(),
                     l.accelerator.short_name(),
                     l.state.short_label(),
-                    l.job_label,
-                    l.rate_max_mcu_h.0
+                    l.rate_max_mcu_h.0,
+                    l.job_label
                 ));
             }
         }

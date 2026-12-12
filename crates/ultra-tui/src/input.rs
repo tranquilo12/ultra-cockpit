@@ -43,9 +43,22 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
                 return UiAction::None;
             }
             KeyCode::Enter => {
+                if frozen.lease_ids.is_empty()
+                    || state.disconnected
+                    || !state.snapshot.daemon_connected
+                    || frozen.target_fingerprint
+                        != AppState::compute_target_fingerprint(&state.snapshot)
+                {
+                    state.kill_flow = KillFlowState::Invalidated {
+                        reason: "No current target".into(),
+                    };
+                    return UiAction::None;
+                }
                 let lease_ids = frozen.lease_ids.clone();
                 let count = lease_ids.len();
-                state.kill_flow = KillFlowState::RequestSent { target_count: count };
+                state.kill_flow = KillFlowState::RequestSent {
+                    target_count: count,
+                };
                 return UiAction::DispatchEmergencyStop {
                     lease_ids,
                     reason: "Operator confirmed K stop in ultra TUI".to_string(),
@@ -144,8 +157,28 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             if key.kind == KeyEventKind::Repeat {
                 return UiAction::None;
             }
+            if matches!(state.kill_flow, KillFlowState::RequestSent { .. }) {
+                return UiAction::None;
+            }
             let frozen = state.build_frozen_kill_target();
-            state.kill_flow = KillFlowState::ConfirmTarget(frozen);
+            if frozen.lease_ids.is_empty() || state.disconnected || !state.snapshot.daemon_connected
+            {
+                state.kill_flow = KillFlowState::Invalidated {
+                    reason: "No current target".into(),
+                };
+            } else if frozen.lease_ids.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 32
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            }) {
+                state.kill_flow = KillFlowState::Invalidated {
+                    reason: "Cannot display the complete lease ID".into(),
+                };
+            } else {
+                state.kill_flow = KillFlowState::ConfirmTarget(frozen);
+            }
             UiAction::None
         }
         _ => UiAction::None,

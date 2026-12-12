@@ -1,0 +1,222 @@
+{
+  "active_leases": [
+    {
+      "accelerator": "G4Blackwell",
+      "created_wall_s": 1796999100,
+      "job_label": "DSpark D1-D8 judge",
+      "lane": "Gpu",
+      "lease_id": "l-gpu-01",
+      "owner_id": "TPSExperiments",
+      "rate_max_mcu_h": 12880,
+      "release_confirmed_wall_s": null,
+      "reserved_mcu": 16315,
+      "state": "Active",
+      "tail_s": 960,
+      "ttl_s": 3600
+    },
+    {
+      "accelerator": "TpuV5e1",
+      "created_wall_s": 1796999400,
+      "job_label": "Pallas telemetry",
+      "lane": "Tpu",
+      "lease_id": "l-tpu-02",
+      "owner_id": "abliteration-studio",
+      "rate_max_mcu_h": 3554,
+      "release_confirmed_wall_s": null,
+      "reserved_mcu": 4502,
+      "state": "Active",
+      "tail_s": 960,
+      "ttl_s": 3600
+    }
+  ],
+  "admission_reason": "All 12 gates current; reserves healthy",
+  "admission_state": "Allow",
+  "allowances": {
+    "coding_window_label": "5h / 7d (agy 1.5.20)",
+    "colab_active_cap_mcu": 920000,
+    "colab_available_mcu": 710000,
+    "colab_day83_unlocked": false,
+    "colab_floor_mcu": 80000,
+    "flow_music_cap": 29000,
+    "flow_music_used": 15400,
+    "flow_video_cap": 9500,
+    "flow_video_used": 6100,
+    "gcp_active_cap_uusd": 36000000,
+    "gcp_hourly_stop_uusd": 500000,
+    "gcp_hourly_uusd": 320000,
+    "gcp_spent_uusd": 12400000,
+    "jules_deadline_note": "Archive Jules before 2026-12-31",
+    "oldest_tranche_age_days": 42
+  },
+  "bench_receipts": [
+    {
+      "created_wall_s": 1796996400,
+      "delta_nll": 0.01,
+      "experiment": "Turbo v3 MXFP8 L20-23",
+      "kl_divergence": 0.0011,
+      "model_rev": "fcc1d88",
+      "ppl_delta_pct": 0.14,
+      "receipt_id": "r-v3",
+      "tier4_passed": 22,
+      "tier4_total": 22,
+      "verdict": "Pass"
+    }
+  ],
+  "captured_wall_s": 1797000000,
+  "colab_socket_detail": "/proc/net/tcp clean",
+  "colab_socket_evidence": "Pass",
+  "combined_rate_mcu_h": 16434,
+  "daemon_connected": true,
+  "diagnostics_latency_ms_tenths": 14,
+  "doctor": {
+    "all_passed": true,
+    "checked_wall_s": 1797000000,
+    "checks": [],
+    "mac_loopback_ok": true
+  },
+  "gates": [
+    {
+      "age_label": "2d",
+      "detail": "G1 (Teardown) verified against live runtime.",
+      "evidence_summary": "Teardown",
+      "gate_id": "G1",
+      "gate_seq": 1,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G2 (SIGTERM) verified against live runtime.",
+      "evidence_summary": "SIGTERM",
+      "gate_id": "G2",
+      "gate_seq": 2,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G3 (Runtime limit) verified against live runtime.",
+      "evidence_summary": "Runtime limit",
+      "gate_id": "G3",
+      "gate_seq": 3,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G4 (Socket baseline) verified against live runtime.",
+      "evidence_summary": "Socket baseline",
+      "gate_id": "G4",
+      "gate_seq": 4,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G5 (V4 PUT lock) verified against live runtime.",
+      "evidence_summary": "V4 PUT lock",
+      "gate_id": "G5",
+      "gate_seq": 5,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G6 (signBlob 6h5m) verified against live runtime.",
+      "evidence_summary": "signBlob 6h5m",
+      "gate_id": "G6",
+      "gate_seq": 6,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G7 (Live 15m token) verified against live runtime.",
+      "evidence_summary": "Live 15m token",
+      "gate_id": "G7",
+      "gate_seq": 7,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G8 (MCP 7 schemas) verified against live runtime.",
+      "evidence_summary": "MCP 7 schemas",
+      "gate_id": "G8",
+      "gate_seq": 8,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G9 (Container zstd) verified against live runtime.",
+      "evidence_summary": "Container zstd",
+      "gate_id": "G9",
+      "gate_seq": 9,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G10 (sqlite-vec vec0) verified against live runtime.",
+      "evidence_summary": "sqlite-vec vec0",
+      "gate_id": "G10",
+      "gate_seq": 10,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G11 (Rate sample) verified against live runtime.",
+      "evidence_summary": "Rate sample",
+      "gate_id": "G11",
+      "gate_seq": 11,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    },
+    {
+      "age_label": "2d",
+      "detail": "G12 (HUD schema) verified against live runtime.",
+      "evidence_summary": "HUD schema",
+      "gate_id": "G12",
+      "gate_seq": 12,
+      "status": "Pass",
+      "verified_wall_s": 1796827200
+    }
+  ],
+  "ledger_age_s": 2,
+  "mac_binding_status": "Loopback only",
+  "max_combined_rate_mcu_h": 18000,
+  "outbox_pending": [],
+  "owners": [
+    {
+      "colab_limit_mcu": 460000,
+      "colab_used_mcu": 0,
+      "flow_music_limit": 0,
+      "flow_music_used": 0,
+      "flow_video_limit": 0,
+      "flow_video_used": 0,
+      "gcp_limit_uusd": 0,
+      "gcp_used_uusd": 0,
+      "owner_id": "TPSExperiments"
+    }
+  ],
+  "protocol_version": 1,
+  "recent_events": [
+    {
+      "event_id": 812,
+      "severity": "INFO",
+      "summary": "Balance refreshed: 710.000 CU",
+      "wall_s": 1796999988
+    }
+  ],
+  "reconciliation_pending": false,
+  "search_query": "",
+  "search_results": [],
+  "settlement": {
+    "awaiting_balance_refresh": false,
+    "cooldown_remaining_s": null,
+    "label": "Clear"
+  },
+  "snapshot_seq": 42
+}

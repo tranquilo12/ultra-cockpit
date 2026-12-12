@@ -56,7 +56,7 @@ pub fn render_kill_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, th
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         truncate_cells(
-            "Enter: send STOP_REQUESTED (1,200s settle starts on release)   Esc: cancel",
+            "Enter  Request stop     Esc  Cancel",
             inner_w,
             ascii,
         ),
