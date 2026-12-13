@@ -17,9 +17,45 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 | `crates/ultra-tui` | Ratatui pages for jobs, usage and system checks. The TUI filters terminal control characters and verifies the job IDs before a stop command. |
 | `crates/ultra-cli` | `ultra` binary (`clap`), IPC client, explicit `--offline-ro` diagnostic mode, `ultra demo`, and `ultra tui`. |
 
+## Run with local data
+
+The dashboard reads the local SQLite ledger and Mac checks. It does not retrieve usage from Google.
+A new ledger has no Colab balance on record. The plan amount of 1,000 CU is an initial value.
+A zero in the local ledger cannot confirm the balance of an account.
+The Cloud total includes charges and amounts on hold.
+
+Open two terminal tabs in the project directory. Build both programs in the first tab.
+
+```bash
+cargo build --locked --release --bin ultra --bin ultra-daemon
+```
+
+Start the local service in the first tab. Keep this tab open.
+
+```bash
+ULTRA_BIND_HTTP=0 ./target/release/ultra-daemon
+```
+
+This command uses a private Unix socket. It keeps the HTTP ports closed.
+The service creates `~/.local/share/ultra-cockpit/cockpit.db` on first use.
+
+Start the dashboard in the second tab.
+
+```bash
+./target/release/ultra tui
+```
+
+The TUI requests a local record each second. The UTC time on wide screens identifies the record.
+Press `4` for the Mac check results. Press `d` to repeat the checks.
+Press `q` to close the dashboard. Press `Ctrl+C` in the first tab to stop the service.
+For one report, use `./target/release/ultra status` while the service runs.
+
 ## Terminal controls
 
-Home shows the next action. Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
+Home shows Colab jobs, the budget, checks and recent activity.
+A new ledger shows Mac checks in the space for activity.
+Wide terminals show two columns. Narrow terminals show one column with the most important data.
+Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
 
 The four pages need at least 64 columns and 12 rows.
@@ -34,7 +70,10 @@ Enlarge the window to restore the controls. Press `q` to exit.
 | Usage | `1` | Colab balance, reserve, hourly rate limit, monthly use and project costs. |
 | System | `2` | One problem at a time. The total shows how many of the 12 checks passed. |
 
-Run `./target/release/ultra tui --demo 07` for the stop request example.
+Run `./target/release/ultra tui --demo` to see two sample jobs.
+Press `]` to see a stop request. Press `]` again to see the balance check after release.
+Press `[` to return to the previous example.
+Run `./target/release/ultra tui --demo 07` to start at the stop request.
 Press `2` to see the old usage measurement. Press `a` to see all checks.
 Press `i` to see the selected record and its audit number. Press `Esc` to return.
 Demo mode uses local test data. It sends no commands to the daemon.
@@ -53,7 +92,7 @@ Demo mode uses local test data. It sends no commands to the daemon.
 | `K` | Review all jobs that can still cause charges. Press `Enter` to confirm the stop. Press `Esc` to cancel. |
 | `q` | Close the terminal display. |
 
-If the first live read fails, the TUI retries the connection. Press `r` to retry immediately.
+If the first read fails, the TUI shows Mac checks and the service command. It retries the connection. Press `r` to retry immediately.
 The TUI cannot send a stop request while offline. With `--offline-ro`, `r` reads the local ledger only.
 
 Use the matching daemon for live controls. Earlier versions cannot process `StopTargets`.

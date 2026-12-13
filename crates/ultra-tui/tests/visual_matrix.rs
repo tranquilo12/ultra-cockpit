@@ -103,8 +103,12 @@ fn assert_tufte_cell_invariants(
 
 fn assert_operational_state(name: &str, text: &str) {
     let columns: &[&str] = match &name[..2] {
-        "01" => &["Device release time", "No result", "0 of 12 checks passed"],
-        "02" => &["Ready for", "710 compute units", "80 in reserve"],
+        "01" => &[
+            "No balance on record",
+            "No Colab checks",
+            "0 of 12 checks passed",
+        ],
+        "02" => &["Ready for", "710 CU left", "80 CU reserve"],
         "03" => &[
             "New jobs must wait",
             "10 minutes",
@@ -123,11 +127,11 @@ fn assert_operational_state(name: &str, text: &str) {
         "05" => &[
             "Stop the jobs",
             "network connections",
-            "12.88 compute units",
-            "7.004 compute units",
+            "12.88 CU/h",
+            "7.004 CU/h",
             "Status unknown",
         ],
-        "06" => &["Ready for", "112 compute units", "40 in reserve"],
+        "06" => &["Ready for", "112 CU left", "40 CU reserve"],
         "07" => &[
             "G4 GPU",
             "Stop requested",
@@ -377,11 +381,11 @@ fn every_case_in_six_sizes_three_themes_and_both_glyph_sets() {
                     }
                     assert!(txt.matches("PASS").count() <= 1, "{name} {w}");
                     let expected = match &name[..2] {
-                        "01" => "Device release time",
+                        "01" => "No balance",
                         "02" | "06" => "Ready for",
                         "04" => "Colab jobs",
                         "11" => "Search",
-                        "03" => "Measure Colab usage for 10 minutes",
+                        "03" => "New jobs must wait",
                         "05" => "network connections",
                         "07" => "Wait for Colab",
                         "08" => "Get a new Colab balance",
@@ -596,7 +600,7 @@ fn overview_text(state: &AppState, w: u16, h: u16) -> String {
 }
 
 #[test]
-fn focused_views_keep_the_action_and_hide_unrelated_panels() {
+fn dashboard_groups_usage_and_keeps_raw_details_one_key_away() {
     for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
         for (mut state, words, more) in [
             (
@@ -640,12 +644,13 @@ fn focused_views_keep_the_action_and_hide_unrelated_panels() {
             for word in words {
                 assert!(text.contains(word), "{w}x{h} {word}\n{text}");
             }
-            let budget = if text.contains("Stop requested") {
-                12
+            if !state.offline() {
+                for row in ["Cloud", "Video", "Music", "Before the next job"] {
+                    assert!(text.contains(row), "{row}\n{text}");
+                }
             } else {
-                7
-            };
-            assert!(text.lines().filter(|line| !line.trim().is_empty()).count() <= budget);
+                assert!(!text.contains("Recent activity"));
+            }
             for hidden in [
                 "Monthly limits",
                 "ADMISSION",
@@ -1057,4 +1062,119 @@ fn short_terminal_shows_both_full_ids_or_no_confirmation() {
         );
         assert!(!text.contains("Confirm stop"));
     }
+}
+
+#[test]
+fn home_is_a_status_dashboard_in_a_short_wide_terminal() {
+    let mut st = fixture_shutdown_awaiting_provider();
+    st.demo = true;
+    for (w, h) in [(110, 15), (108, 26), (120, 36), (160, 48)] {
+        let text = overview_text(&st, w, h);
+        for label in [
+            "Colab jobs",
+            "Budget",
+            "710 CU",
+            "$12.40",
+            "6,100",
+            "15,400",
+            "11 of 12 checks passed",
+            "Recent activity",
+            "GPU stop",
+            "New jobs paused",
+            "DEMO",
+        ] {
+            assert!(text.contains(label), "{label}\n{text}");
+        }
+        assert!(
+            text.lines()
+                .any(|l| l.contains("Colab jobs") && l.contains("Budget"))
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.contains("checks passed") && l.contains("Recent activity"))
+        );
+    }
+}
+
+#[test]
+fn new_ledger_never_reports_seed_values_as_account_observations() {
+    let mut st = ultra_tui::fixtures::fixture_empty_ledger();
+    for key in ['0', 'i', '1', 'i'] {
+        press(&mut st, KeyCode::Char(key));
+        let text = overview_text(&st, 110, 15);
+        assert!(
+            !text.contains("1000 CU")
+                && !text.contains("1,000 CU")
+                && !text.contains("920 CU above"),
+            "{text}"
+        );
+        if !st.show_diagnostics {
+            assert!(text.contains("No balance"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn initial_database_event_does_not_displace_mac_diagnostics() {
+    let mut state = ultra_tui::fixtures::fixture_empty_ledger();
+    state
+        .snapshot
+        .recent_events
+        .push(ultra_contract::AuditEventView {
+            event_id: 1,
+            wall_s: state.snapshot.captured_wall_s,
+            severity: "INFO".into(),
+            summary: "Initialized cockpit.db".into(),
+        });
+    let network = state
+        .snapshot
+        .doctor
+        .checks
+        .iter_mut()
+        .find(|c| c.check_id == "litellm-loopback")
+        .unwrap_or_else(|| panic!("missing sample network check"));
+    network.ok = false;
+    let text = overview_text(&state, 110, 15);
+    for label in [
+        "LOCAL LEDGER",
+        "No balance on record",
+        "Mac checks",
+        "LiteLLM",
+        "Press 2",
+    ] {
+        assert!(text.contains(label), "{label}\n{text}");
+    }
+}
+
+#[test]
+fn scene_keys_only_change_demo_data_and_respect_modal_input() {
+    let mut local = fixture_shutdown_awaiting_provider();
+    let before = local.snapshot.clone();
+    press(&mut local, KeyCode::Char(']'));
+    assert_eq!(local.snapshot, before);
+    let mut scene = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("missing sample 04"));
+    for id in [7, 8, 3, 5, 6, 9, 1, 2, 4] {
+        assert_eq!(press(&mut scene, KeyCode::Char(']')), UiAction::None);
+        assert_eq!(scene.demo_scene, Some(id));
+        assert!(scene.demo);
+        assert!(matches!(scene.kill_flow, KillFlowState::Normal));
+        for (w, h) in [(64, 12), (80, 24), (96, 12), (110, 15), (120, 36)] {
+            let text = overview_text(&scene, w, h);
+            assert!(
+                text.contains("DEMO") && text.contains("q Quit"),
+                "{id} {w}x{h}\n{text}"
+            );
+            if !scene.offline() {
+                assert!(text.contains("Video") && text.contains("Music"), "{text}");
+            }
+        }
+    }
+    press(&mut scene, KeyCode::Char('K'));
+    press(&mut scene, KeyCode::Char(']'));
+    assert!(matches!(scene.kill_flow, KillFlowState::ConfirmTarget(_)));
+    press(&mut scene, KeyCode::Esc);
+    press(&mut scene, KeyCode::Char('/'));
+    press(&mut scene, KeyCode::Char('['));
+    assert_eq!(scene.search_buffer, "[");
+    assert_eq!(scene.demo_scene, Some(4));
 }

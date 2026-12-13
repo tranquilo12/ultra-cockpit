@@ -92,6 +92,7 @@ pub enum KillFlowState {
 pub struct AppState {
     pub snapshot: CockpitSnapshot,
     pub demo: bool,
+    pub demo_scene: Option<usize>,
     pub disconnected: bool,
     /// The operator explicitly selected the local ledger with --offline-ro.
     pub offline_ro: bool,
@@ -115,6 +116,7 @@ impl AppState {
             wake: WakeReport::from_snapshot(&snapshot),
             snapshot,
             demo: false,
+            demo_scene: None,
             disconnected: false,
             offline_ro: false,
             active_tab: InspectorTab::Overview,
@@ -160,6 +162,9 @@ impl AppState {
                     "Check the rate and reserve floor.",
                 );
             }
+            if !s.allowances.colab_balance_recorded {
+                return (AdmissionBannerState::Hold, "No balance on record.");
+            }
             if s.ledger_age_s > ultra_domain::AdmissionPolicy::default().max_balance_age_s.0 {
                 return (AdmissionBannerState::Hold, "Refresh the stale balance.");
             }
@@ -198,7 +203,11 @@ impl AppState {
 
     /// Replace snapshot while preserving selection by stable identifier AND checking
     /// whether a pending kill confirmation target changed out from under the operator.
-    pub fn apply_snapshot(&mut self, next: CockpitSnapshot) {
+    pub fn apply_snapshot(&mut self, mut next: CockpitSnapshot) {
+        // A manual Mac check can be newer than the daemon's cached report.
+        if self.snapshot.doctor.checked_wall_s > next.doctor.checked_wall_s {
+            next.doctor = self.snapshot.doctor.clone();
+        }
         if let KillFlowState::ConfirmTarget(ref frozen) = self.kill_flow
             && frozen.target_fingerprint != Self::compute_target_fingerprint(&next)
         {

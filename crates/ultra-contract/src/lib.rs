@@ -164,6 +164,9 @@ pub struct SettlementStatusView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowanceSummaryView {
+    /// False for the initial allowance and for older snapshots without evidence.
+    #[serde(default)]
+    pub colab_balance_recorded: bool,
     pub colab_available_mcu: MilliCu,
     pub colab_active_cap_mcu: MilliCu,
     pub colab_floor_mcu: MilliCu,

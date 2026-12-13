@@ -34,6 +34,7 @@
   "allowances": {
     "coding_window_label": "5h / 7d (agy 1.5.20)",
     "colab_active_cap_mcu": 920000,
+    "colab_balance_recorded": true,
     "colab_available_mcu": 710000,
     "colab_day83_unlocked": false,
     "colab_floor_mcu": 80000,

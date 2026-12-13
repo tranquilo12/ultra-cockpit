@@ -88,6 +88,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             InspectorTab::Gates if state.show_all_checks => "j/k Select   i Details",
             InspectorTab::Gates => "a All checks  i Details",
             InspectorTab::Overview if state.offline() => "i Last record",
+            InspectorTab::Overview if w >= 92 => "i Details    w History    / Search  ",
             InspectorTab::Overview => "i Details",
             InspectorTab::Jobs if state.offline() || state.snapshot.active_leases.is_empty() => {
                 "Esc Back"

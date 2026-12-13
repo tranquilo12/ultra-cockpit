@@ -21,11 +21,34 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     if !state.search_input_active {
         p.text(0, x + 2, 10, "Tab Next", t.secondary());
     }
+    if state.demo
+        && !state.offline()
+        && let Some(n) = state.demo_scene
+    {
+        let tag = if p.w() >= 74 {
+            format!("DEMO {n:02}   [ ] Change scene")
+        } else {
+            format!("DEMO {n:02}   [ ]")
+        };
+        p.right(0, p.w(), p.w() - x - 11, tag, t.secondary());
+        return;
+    }
+    if !state.demo && !state.offline() && p.w() >= 76 {
+        let time = super::clock(state.snapshot.captured_wall_s);
+        p.right(
+            0,
+            p.w(),
+            30,
+            format!("LOCAL LEDGER   {time} UTC"),
+            t.secondary(),
+        );
+        return;
+    }
     let tag = match (state.demo, state.offline()) {
         (true, true) => "DEMO   OFFLINE",
         (true, _) => "DEMO",
         (_, true) => "OFFLINE",
-        _ => "ULTRA",
+        _ => "LOCAL LEDGER",
     };
     p.right(0, p.w(), 16, tag, t.secondary());
 }
@@ -115,7 +138,7 @@ pub fn notice(state: &AppState) -> Notice {
             ),
         );
     }
-    if a.colab_available_mcu <= a.colab_floor_mcu {
+    if a.colab_balance_recorded && a.colab_available_mcu <= a.colab_floor_mcu {
         return Notice::new(
             "Keep the Colab reserve intact.",
             format!(
@@ -131,6 +154,9 @@ pub fn notice(state: &AppState) -> Notice {
             reason: checks::reason(g),
             check: true,
         };
+    }
+    if !a.colab_balance_recorded {
+        return Notice::new("Get a new Colab balance.", "No balance on record.");
     }
     if s.ledger_age_s > AdmissionPolicy::default().max_balance_age_s.0 {
         return Notice::new(

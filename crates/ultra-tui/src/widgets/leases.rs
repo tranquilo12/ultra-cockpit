@@ -12,7 +12,7 @@ pub(super) fn device(job: &LeaseView) -> String {
     )
 }
 
-fn status(job: &LeaseView) -> &'static str {
+pub(super) fn status(job: &LeaseView) -> &'static str {
     match job.state {
         LeaseState::Reserved => "Reserved",
         LeaseState::Starting => "Start requested",
@@ -46,12 +46,19 @@ fn stop_age(state: &AppState, job: &LeaseView) -> Option<String> {
     Some(format!("{} ago", elapsed(seconds)))
 }
 
-fn rate(job: &LeaseView) -> String {
+pub(super) fn rate(job: &LeaseView) -> String {
     if job.state.potentially_burning() || job.release_confirmed_wall_s.is_none() {
         cu(job.rate_max_mcu_h)
     } else {
         "0".into()
     }
+}
+
+pub(super) fn status_label(state: &AppState, job: &LeaseView) -> String {
+    stop_age(state, job).map_or_else(
+        || status(job).to_owned(),
+        |age| format!("Stop requested {age}"),
+    )
 }
 
 pub(super) fn home(p: &mut Panel<'_>, state: &AppState) -> u16 {
@@ -63,34 +70,22 @@ pub(super) fn home(p: &mut Panel<'_>, state: &AppState) -> u16 {
             format!("{}  /  {}", job.owner_id, job.job_label),
             t.heading(),
         );
-        let label = stop_age(state, job).map_or_else(
-            || status(job).to_owned(),
-            |age| format!("Stop requested {age}"),
+        p.indent(
+            y + 1,
+            format!("{}    {}", device(job), status_label(state, job)),
+            t.secondary(),
         );
-        p.indent(y + 1, format!("{}    {label}", device(job)), t.secondary());
-        if state.show_diagnostics {
-            p.indent(
-                y + 2,
-                format!("ID  {}    {} CU/h", job.lease_id, rate(job)),
-                t.body(),
-            );
-            p.indent(
-                y + 3,
-                format!("{} CU set aside for this job", cu(job.reserved_mcu)),
-                t.body(),
-            );
-            y += 4;
-        } else {
-            if job.state.potentially_burning() || job.release_confirmed_wall_s.is_none() {
-                p.indent(
-                    y + 2,
-                    format!("Up to {} compute units per hour", rate(job)),
-                    t.body(),
-                );
-                y += 1;
-            }
-            y += 2;
-        }
+        p.indent(
+            y + 2,
+            format!("ID  {}    {} CU/h", job.lease_id, rate(job)),
+            t.body(),
+        );
+        p.indent(
+            y + 3,
+            format!("{} CU set aside for this job", cu(job.reserved_mcu)),
+            t.body(),
+        );
+        y += 4;
         if p.h() >= 14 || state.snapshot.active_leases.len() == 1 {
             y += 1;
         }

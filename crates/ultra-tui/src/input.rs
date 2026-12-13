@@ -111,6 +111,10 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
     state.status_notice = None;
     match key.code {
         KeyCode::Char('q') => UiAction::Quit,
+        KeyCode::Char(c @ ('[' | ']')) if state.demo => {
+            crate::fixtures::change_scene(state, c == ']');
+            UiAction::None
+        }
         KeyCode::Esc if state.show_diagnostics => {
             state.show_diagnostics = false;
             UiAction::None

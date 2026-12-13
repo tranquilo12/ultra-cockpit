@@ -267,6 +267,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn distinguish_a_recorded_balance_from_the_same_initial_grant() {
+        let t0 = 1_796_000_000i64;
+        let writer = LedgerWriter::open_in_memory(t0).unwrap();
+        let mut eng = CockpitEngine::new(writer, AdmissionPolicy::default());
+        let doctor = DoctorReport {
+            checked_wall_s: t0,
+            all_passed: true,
+            mac_loopback_ok: true,
+            checks: vec![],
+        };
+        let before = eng.capture_snapshot(t0, true, doctor.clone()).unwrap();
+        assert!(!before.allowances.colab_balance_recorded);
+        eng.record_balance_refresh(MilliCu::MONTHLY_GRANT, t0, 1)
+            .unwrap();
+        seed_all_gates(&mut eng, t0);
+        let after = eng.capture_snapshot(t0, true, doctor).unwrap();
+        assert!(after.allowances.colab_balance_recorded);
+        assert_eq!(
+            before.allowances.colab_available_mcu,
+            after.allowances.colab_available_mcu
+        );
+    }
+
     /// Astra 6.3 First Acceptance Demonstration:
     /// 1) Reject an unsafe lease (G4 + TPU v6e-1 = 19,884 > 18,000, AND A100 failover + TPU v5e-1 = 18,711 > 18,000).
     /// 2) Recover cleanly from an interrupted shutdown across a simulated macOS sleep gap,

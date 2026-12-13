@@ -98,8 +98,8 @@ enum Commands {
         /// Explicit read-only diagnostic mode directly against cockpit.db when daemon is stopped.
         #[arg(long)]
         offline_ro: bool,
-        /// Launch with a deterministic fixture (e.g. `07_shutdown_awaiting_provider`).
-        #[arg(long)]
+        /// Show sample jobs. Use [ and ] to change scenes. The default is 04.
+        #[arg(long, num_args = 0..=1, default_missing_value = "04", conflicts_with = "offline_ro")]
         demo: Option<String>,
         /// Render deterministic TestBackend buffers to an HTML preview file and exit.
         #[arg(long)]
@@ -242,9 +242,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     snap.settlement.label
                 );
                 println!(
-                    "Colab: {} / {} CU (floor {})  |  GCP: {} / {} (hr {})",
-                    snap.allowances.colab_available_mcu.format_cu_short(),
-                    snap.allowances.colab_active_cap_mcu.format_cu_short(),
+                    "Colab: {} (floor {} CU)  |  GCP incl. holds: {} / {} (hr {})",
+                    if snap.allowances.colab_balance_recorded {
+                        format!(
+                            "{} CU",
+                            snap.allowances.colab_available_mcu.format_cu_short()
+                        )
+                    } else {
+                        "No balance on record".into()
+                    },
                     snap.allowances.colab_floor_mcu.format_cu_short(),
                     snap.allowances.gcp_spent_uusd.format_usd(),
                     snap.allowances.gcp_active_cap_uusd.format_usd(),
@@ -335,13 +341,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let initial_state = if let Some(fix_name) = demo {
-                let mut state = all_eleven_fixtures()
-                    .into_iter()
-                    .find(|(n, _)| *n == fix_name || n.contains(&fix_name))
-                    .map(|(_, s)| s)
-                    .ok_or("Unknown demo. Use 01 through 11.")?;
-                state.demo = true;
-                Some(state)
+                Some(
+                    ultra_tui::fixtures::demo(&fix_name)
+                        .ok_or("Unknown demo. Use 01 through 11.")?,
+                )
             } else if offline_ro {
                 let mut state = AppState::new(fetch_snapshot(&sock, &db, true)?);
                 state.offline_ro = true;
@@ -504,6 +507,9 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     for (name, mut state) in states {
         state.demo = true;
         let id = &name[..2];
+        if id != "12" {
+            state = ultra_tui::fixtures::demo(id).ok_or("Unknown gallery fixture")?;
+        }
         let mut pages = vec![("", state.clone())];
         if id == "07" {
             for (page, tab) in [
@@ -552,6 +558,13 @@ enum Update {
     Stop(bool),
 }
 
+fn check_mac(tx: &std::sync::mpsc::Sender<Update>) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Update::Doctor(run_host_doctor()));
+    });
+}
+
 struct RestoreTerminal;
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
@@ -587,6 +600,7 @@ fn run_interactive_tui(
     let connecting_at = Instant::now() + Duration::from_millis(150);
     let mut fetching = false;
     let mut checking = false;
+    let mut local_report = None;
     let mut refresh = live;
     let mut next_poll = Instant::now() + Duration::from_secs(1);
     let mut armed = None;
@@ -599,7 +613,12 @@ fn run_interactive_tui(
                     first_read = false;
                     match (session.as_mut(), result) {
                         (None, Ok(snap)) => session = Some(AppState::new(*snap)),
-                        (None, Err(_)) => {} // No cached data. Only retry and quit are available.
+                        (None, Err(_)) => {
+                            if !checking && local_report.is_none() {
+                                checking = true;
+                                check_mac(&tx);
+                            }
+                        }
                         (Some(state), Ok(snap)) => {
                             state.apply_snapshot(*snap);
                             state.status_notice = None;
@@ -613,7 +632,11 @@ fn run_interactive_tui(
                 Update::Doctor(report) => {
                     checking = false;
                     if let Some(state) = &mut session {
-                        state.snapshot.doctor = report;
+                        if report.checked_wall_s >= state.snapshot.doctor.checked_wall_s {
+                            state.snapshot.doctor = report;
+                        }
+                    } else {
+                        local_report = Some(report);
                     }
                 }
                 Update::Stop(ok) => {
@@ -651,7 +674,14 @@ fn run_interactive_tui(
         }
         let Some(state) = session.as_mut() else {
             if dirty {
-                terminal.draw(|f| ultra_tui::widgets::draw_no_record(f, &theme, fetching))?;
+                terminal.draw(|f| {
+                    ultra_tui::widgets::draw_no_record(
+                        f,
+                        &theme,
+                        fetching && !checking && local_report.is_none(),
+                        local_report.as_ref(),
+                    )
+                })?;
                 dirty = false;
             }
             if event::poll(Duration::from_millis(if fetching { 10 } else { 200 }))? {
@@ -663,6 +693,10 @@ fn run_interactive_tui(
                             if k.modifiers.contains(event::KeyModifiers::CONTROL) =>
                         {
                             break;
+                        }
+                        KeyCode::Char('d') if !checking => {
+                            checking = true;
+                            check_mac(&tx);
                         }
                         KeyCode::Char('r') if !fetching => {
                             refresh = true;
@@ -749,10 +783,7 @@ fn run_interactive_tui(
             }
             UiAction::RunDoctor if !state.demo && !checking => {
                 checking = true;
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(Update::Doctor(run_host_doctor()));
-                });
+                check_mac(&tx);
             }
             UiAction::DispatchEmergencyStop { lease_ids, reason }
                 if live && !lease_ids.is_empty() =>

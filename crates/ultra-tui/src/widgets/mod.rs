@@ -1,5 +1,6 @@
 mod allowances;
 mod checks;
+mod dashboard;
 mod focus;
 mod footer;
 mod header;
@@ -102,7 +103,12 @@ impl Panel<'_> {
 }
 
 /// Before the first snapshot, there are no trustworthy jobs or balances.
-pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
+pub fn draw_no_record(
+    frame: &mut Frame,
+    theme: &Theme,
+    fetching: bool,
+    doctor: Option<&ultra_contract::DoctorReport>,
+) {
     let mut area = frame.area();
     if layout::fits(area.width, area.height) {
         area = page(area);
@@ -120,11 +126,38 @@ pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
         p.line(1, "q Quit", theme.body());
         return;
     }
-    p.line(0, "ULTRA  /  OFFLINE   Read only", p.focus);
-    p.line(1, "Reconnect to the local service.", theme.heading());
-    p.line(2, "No record available. Job status unknown.", theme.body());
-    p.rule(3);
-    p.line(4, "r Retry    q Quit", theme.body());
+    p.line(
+        0,
+        "ULTRA    Mac status                            OFFLINE",
+        p.focus,
+    );
+    p.line(
+        2,
+        "Local service unavailable. Job status unknown.",
+        theme.heading(),
+    );
+    p.line(
+        3,
+        "Run this command in another terminal in ultra-cockpit.",
+        theme.body(),
+    );
+    p.line(
+        4,
+        "ULTRA_BIND_HTTP=0 ./target/release/ultra-daemon",
+        theme.heading(),
+    );
+    p.rule(5);
+    if let Some(report) = doctor {
+        p.line(6, dashboard::mac_summary(report), theme.heading());
+        dashboard::mac_checks(&mut p, report, 7, 4);
+    } else {
+        p.line(6, "Mac checks in progress", theme.secondary());
+    }
+    p.line(
+        11.min(area.height.saturating_sub(1)),
+        "d Check Mac    r Retry    q Quit",
+        theme.body(),
+    );
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
@@ -170,13 +203,24 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         pane.line(3, "Enlarge the terminal.   q Quit", theme.secondary());
         return;
     }
-    let full = page(area);
+    let dashboard = state.active_tab == InspectorTab::Overview
+        && !state.show_diagnostics
+        && !state.offline()
+        && !matches!(state.kill_flow, KillFlowState::ConfirmTarget(_));
+    let mut full = page(area);
+    if dashboard && area.width >= 96 {
+        full.width = (area.width - 2 * (full.x - area.x)).min(134);
+    }
     pane.area = full;
     if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) && !state.offline() {
         kill_modal::render(&mut pane, state);
         return;
     }
     header::navigation(&mut pane, state);
+    if dashboard {
+        dashboard::render(&mut pane, state);
+        return;
+    }
     let home = state.active_tab == InspectorTab::Overview;
     // Save blank rows first. Keep eight rows for the two-job detail view.
     let mut start = if full.height < 15 { 1 } else { 2 };
@@ -206,7 +250,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     pane.area.height -= start + footer_rows;
     pane.used = 0;
     match state.active_tab {
-        InspectorTab::Overview => focus::render(&mut pane, state, notice.check),
+        InspectorTab::Overview => focus::render(&mut pane, state),
         InspectorTab::Jobs => leases::render(&mut pane, state),
         InspectorTab::Budget => allowances::render(&mut pane, state),
         InspectorTab::Gates => checks::render(&mut pane, state, notice.check),

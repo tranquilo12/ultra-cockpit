@@ -5,6 +5,15 @@ use ultra_domain::MilliCu;
 pub(super) fn balance(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
     let a = &state.snapshot.allowances;
     let t = p.theme;
+    if !a.colab_balance_recorded {
+        p.line(y, "Colab   No balance on record", t.heading());
+        p.line(
+            y + 1,
+            format!("Plan reserve   {} CU", cu(a.colab_floor_mcu)),
+            t.secondary(),
+        );
+        return y + 2;
+    }
     let above = a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0);
     p.line(
         y,
@@ -78,11 +87,15 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         }
         p.line(
             4,
-            format!(
-                "Colab limit   {} CU    Oldest credit   {} days",
-                cu(a.colab_active_cap_mcu),
-                a.oldest_tranche_age_days
-            ),
+            if a.colab_balance_recorded {
+                format!(
+                    "Colab limit   {} CU    Oldest credit   {} days",
+                    cu(a.colab_active_cap_mcu),
+                    a.oldest_tranche_age_days
+                )
+            } else {
+                "Colab   No balance on record".into()
+            },
             t.secondary(),
         );
         p.line(
@@ -124,13 +137,13 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let end = p.w().min(68);
     let rows = [
         (
-            "Monthly use".to_owned(),
+            "Local records".to_owned(),
             "Used".into(),
             "Limit".into(),
             "Left".into(),
         ),
         (
-            "GCP".into(),
+            "GCP incl. holds".into(),
             a.gcp_spent_uusd.format_usd(),
             a.gcp_active_cap_uusd.format_usd(),
             ultra_domain::MicroUsd(a.gcp_active_cap_uusd.0.saturating_sub(a.gcp_spent_uusd.0))

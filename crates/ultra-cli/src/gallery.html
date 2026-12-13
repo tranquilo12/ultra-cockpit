@@ -14,7 +14,7 @@ select,button { font:inherit;color:inherit;background:none;border:0;border-botto
 main { container-type:inline-size; overflow:auto }
 pre { margin:12px 0; font:14px/1.32 var(--font-mono,ui-monospace),monospace; width:max-content; min-width:100%; direction:ltr; unicode-bidi:isolate; font-variant-ligatures:none }
 pre[data-width="160"] { font-size:clamp(11px,1cqw,14px) }
-pre[data-width="108"], pre[data-width="110"] { font-size:clamp(11px,1.45cqw,14px) }
+pre[data-width="108"], pre[data-width="110"] { font-size:clamp(10px,1.45cqw,14px) }
 pre[data-width="120"] { font-size:clamp(11px,1.32cqw,14px) }
 pre[data-width="80"] { font-size:clamp(11px,1.98cqw,14px) }
 pre[data-width="64"] { font-size:clamp(9px,2.50cqw,14px) }
@@ -107,7 +107,7 @@ trial.addEventListener("click",()=>{
   },3000);
 });
 end.addEventListener("click",reset);
-width.value = innerWidth < 570 ? "64" : innerWidth < 760 ? "80" : "108";
+width.value = innerWidth < 570 ? "64" : innerWidth < 700 ? "80" : "110";
 if (matchMedia("(prefers-color-scheme: light)").matches) theme.value="light";
 reset();
 </script>

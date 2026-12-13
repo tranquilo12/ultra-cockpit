@@ -94,6 +94,16 @@ pub fn read_snapshot_from_conn(
         },
     )?;
 
+    // Initialization seeds both a grant and a timestamp. Only a balance
+    // refresh writes the matching audit receipt in the same transaction.
+    let colab_balance_recorded: bool = conn.query_row(
+        "SELECT COALESCE((SELECT 1 FROM audit_events
+          WHERE wall_s = ?1 AND summary GLOB 'Colab balance refreshed: *'
+          ORDER BY event_id DESC LIMIT 1), 0)",
+        [balance_observed_wall_s],
+        |r| r.get(0),
+    )?;
+
     let mut active_leases = Vec::new();
     let mut combined_rate: i64 = 0;
     {
@@ -435,6 +445,11 @@ pub fn read_snapshot_from_conn(
             AdmissionBannerState::Blocked,
             format!("Gate {g} blocks production compute"),
         )
+    } else if !colab_balance_recorded {
+        (
+            AdmissionBannerState::Hold,
+            "No Colab balance on record".to_owned(),
+        )
     } else if ledger_age_s > policy.max_balance_age_s.0 {
         (
             AdmissionBannerState::Hold,
@@ -480,6 +495,7 @@ pub fn read_snapshot_from_conn(
         outbox_pending,
         settlement,
         allowances: AllowanceSummaryView {
+            colab_balance_recorded,
             colab_available_mcu: MilliCu(observed_balance_mcu),
             colab_active_cap_mcu: active_cap,
             colab_floor_mcu: floor_mcu,

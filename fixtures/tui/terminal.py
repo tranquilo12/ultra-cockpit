@@ -1,4 +1,4 @@
-"""Run the release CLI in a private PTY with a test socket. No live daemon."""
+"""Exercise the release CLI with private sockets and a temporary home."""
 import contextlib
 import fcntl
 import json
@@ -31,8 +31,10 @@ def terminal(server, demo=None, dimensions=(120, 36)):
     m, s = pty.openpty()
     size(s, *dimensions)
     cmd = [str(BIN), '--socket', server.getsockname(), '--db', '/dev/null/test', 'tui']
-    if demo:
-        cmd += ['--demo', demo]
+    if demo is not None:
+        cmd += ['--demo']
+        if demo:
+            cmd.append(demo)
     env = dict(os.environ, TERM='xterm-256color')
     env.pop('NO_COLOR', None)
     start = time.perf_counter_ns()
@@ -73,7 +75,47 @@ def supply(server, snap=SNAP):
         conn.sendall((json.dumps(reply) + '\n').encode())
 
 
+def test_local_startup():
+    # Use the documented command pair with the default paths under a temporary home.
+    with tempfile.TemporaryDirectory(dir='/tmp') as home:
+        env = dict(HOME=home, PATH='/usr/bin:/bin', TERM='xterm-256color', ULTRA_BIND_HTTP='0')
+        m, s = pty.openpty()
+        size(s, 110, 15)
+        cli = subprocess.Popen([str(BIN), 'tui'], stdin=s, stdout=s, stderr=s, env=env)
+        daemon = None
+        try:
+            frame(m, b'ultra-daemon')
+            daemon = subprocess.Popen([str(BIN.parent / 'ultra-daemon')], env=env,
+                                      stdout=subprocess.DEVNULL)
+            frame(m, b'LEDGER')
+            report = subprocess.check_output([str(BIN), 'status', '--json'], env=env)
+            data = json.loads(report)
+            assert data['daemon_connected'] and data['doctor']['checks']
+            assert not data['allowances']['colab_balance_recorded']
+            assert b'No balance on record' in subprocess.check_output([str(BIN), 'status'], env=env)
+            os.write(m, b'q')
+            assert cli.wait(timeout=2) == 0
+        finally:
+            if cli.poll() is None:
+                cli.terminate()
+            cli.wait(timeout=2)
+            os.close(m)
+            os.close(s)
+            if daemon is not None:
+                daemon.send_signal(signal.SIGINT)
+                daemon.wait(timeout=4)
+    print('OK: default local startup, automatic connection and empty ledger')
+
+
 def test_controls(server):
+    # The default demo starts with two jobs. The next scene has a pending stop.
+    with terminal(server, '', (110, 15)) as (m, _, _):
+        frame(m, b'Pallas')
+        os.write(m, b']')
+        frame(m, b'stop request recorded')
+        os.write(m, b'[')
+        frame(m, b'Pallas')
+        assert not select.select([server], [], [], .1)[0], 'scene change contacted daemon'
     for demo in ['01_empty_ledger', '04_both_lanes_active']:
         with terminal(server, demo) as (m, _, _):
             frame(m, b'Home')
@@ -150,7 +192,7 @@ def test_pages(server):
         for key, evidence in [
             (b'2', b'network'), (b'a', b'Coding'), (b'i', b'Audit'),
             (b'0', b'TPSExperiments'), (b'\t', b'32.2'),
-            (b'1', b'Monthly'), (b'2', b'Before'), (b'?', b'Shift-Tab'),
+            (b'1', b'credits'), (b'2', b'Before'), (b'?', b'Shift-Tab'),
         ]:
             os.write(m, key)
             frame(m, evidence)
@@ -163,7 +205,7 @@ def test_short_window(server):
     # exercise the same path as launching directly in a short terminal.
     with terminal(server, '07', (110, 15)) as (m, proc, _):
         frame(m, b'TPSExperiments')
-        for key, word in [(b'J', b'32.2'), (b'1', b'Monthly'), (b'2', b'Before')]:
+        for key, word in [(b'J', b'32.2'), (b'1', b'credits'), (b'2', b'Before')]:
             os.write(m, key)
             frame(m, word)
         size(m, 110, 11)
@@ -207,7 +249,7 @@ def bench(server):
             elapsed = frame(m, b'Wait for Colab', start)
             if i >= 3:
                 samples['launch'].append(elapsed)
-            for key, word in [(b'1', b'Monthly'), (b'2', b'Before')] * 5:
+            for key, word in [(b'1', b'credits'), (b'2', b'Before')] * 5:
                 start = time.perf_counter_ns()
                 os.write(m, key)
                 elapsed = frame(m, word, start)
@@ -230,7 +272,7 @@ def bench(server):
                 assert req['request'] == 'GetSnapshot'
                 start = time.perf_counter_ns()
                 os.write(m, b'1')
-                elapsed = frame(m, b'Monthly', start)
+                elapsed = frame(m, b'credits', start)
                 assert elapsed < 250
                 time.sleep(max(0, (250 - elapsed) / 1000))
             if i >= 3:
@@ -246,6 +288,7 @@ def bench(server):
 
 
 if __name__ == '__main__':
+    test_local_startup()
     with tempfile.TemporaryDirectory() as path, socket.socket(socket.AF_UNIX) as listener:
         listener.bind(os.path.join(path, 'mock'))
         listener.listen()
