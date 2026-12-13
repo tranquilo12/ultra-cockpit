@@ -42,6 +42,8 @@ The initial 1,000 CU grant does not appear as a balance on Home or Usage.
 An engine test records the same amount and checks that the report identifies it as a recorded balance.
 The Jobs test selects the second job at 88×22 and opens its details.
 The same ID stays visible at 110×15 and 64×12.
+The terminal test compares all four tabs at 88 columns and at 140 columns with `--width 88`.
+It also checks that this limit has no effect at 80 columns.
 The display tests check the column positions, the decimal points and the totals.
 They also check long names, both sides of the hourly limit and the position of the stop time.
 
@@ -86,7 +88,7 @@ The pairs show the same conditions at 120×36. The new examples use event times 
 The images show terminal cells from `1cd0851` and the current Rust build.
 The new images omit empty rows below the last control.
 The gallery includes 420 main views and 252 detail views across seven sizes and three themes.
-The gallery opens on the Jobs page of screen 04.
+The gallery opens on the Home page of screen 04.
 Select screen 04 or 07 to compare Home, Jobs, Usage, System and all checks with the same data.
 Select **Show details** on screen 03, 04, 07 or 09.
 

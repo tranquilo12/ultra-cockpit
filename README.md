@@ -55,8 +55,14 @@ For one report, use `./target/release/ultra status` while the service runs.
 Home shows Colab jobs, the budget, checks and recent activity.
 A new ledger shows Mac checks in the space for activity.
 Wide terminals show two columns. Narrow terminals show one column with the most important data.
+Each tab uses the same space, up to 112 columns and 24 rows.
+The footer stays in the same position when you change tabs.
 Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
+
+If the terminal reports more columns than you can see, set a width limit.
+For example, run `./target/release/ultra tui --demo 04 --width 88`.
+The limit includes both margins. The view also fits smaller windows.
 
 The four pages need at least 64 columns and 12 rows.
 Short windows use fewer blank lines and a shorter list of keys.

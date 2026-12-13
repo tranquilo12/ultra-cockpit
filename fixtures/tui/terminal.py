@@ -27,10 +27,12 @@ def size(fd, w=120, h=36):
 
 
 @contextlib.contextmanager
-def terminal(server, demo=None, dimensions=(120, 36)):
+def terminal(server, demo=None, dimensions=(120, 36), width=None):
     m, s = pty.openpty()
     size(s, *dimensions)
     cmd = [str(BIN), '--socket', server.getsockname(), '--db', '/dev/null/test', 'tui']
+    if width is not None:
+        cmd += ["--width", str(width)]
     if demo is not None:
         cmd += ['--demo']
         if demo:
@@ -49,12 +51,17 @@ def terminal(server, demo=None, dimensions=(120, 36)):
         os.close(s)
 
 
-def frame(fd, needle, start=0):
+def read_frame(fd, needle):
     raw = b''
     end = time.monotonic() + 2
     while needle not in raw or not raw.endswith(END):
         assert time.monotonic() < end and select.select([fd], [], [], 2)[0], (needle, raw[-240:])
         raw += os.read(fd, 16384)
+    return raw
+
+
+def frame(fd, needle, start=0):
+    read_frame(fd, needle)
     return (time.perf_counter_ns() - start) / 1e6
 
 
@@ -217,6 +224,24 @@ def test_jobs(server):
     print('OK: job totals, selection and details at 88x22, 110x15 and 64x12')
 
 
+def test_tab_width(server):
+    # A clipped client should see the same characters and cursor positions
+    # as a native terminal of the chosen width, including incremental redraws.
+    def cycle(cols, limit):
+        with terminal(server, '04', (cols, 28), width=limit) as (m, _, _):
+            frames = [read_frame(m, b'Pallas')]
+            for evidence in [b'20.817', b'credits', b'Before', b'Pallas']:
+                os.write(m, b'\t')
+                frames.append(read_frame(m, evidence))
+            return frames
+
+    assert cycle(140, 88) == cycle(88, None)
+    assert cycle(80, 88) == cycle(80, None)
+    bad = subprocess.run([str(BIN), 'tui', '--demo', '04', '--width', '63'], capture_output=True)
+    assert bad.returncode == 2 and b'--width' in bad.stderr
+    print('OK: matching terminal output on every tab at 88 columns and after a narrower launch')
+
+
 def test_short_window(server):
     # Start at the reported height. A resize after a larger first draw cannot
     # exercise the same path as launching directly in a short terminal.
@@ -314,6 +339,7 @@ if __name__ == '__main__':
         test_focus(listener)
         test_pages(listener)
         test_jobs(listener)
+        test_tab_width(listener)
         test_short_window(listener)
         if '--bench' in sys.argv:
             bench(listener)

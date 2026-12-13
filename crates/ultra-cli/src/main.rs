@@ -95,6 +95,13 @@ enum Commands {
         /// Use pure ASCII borders and markers instead of Unicode box-drawing glyphs.
         #[arg(long)]
         ascii: bool,
+        /// Limit the visible terminal width in columns, including margins (minimum 64).
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u16).range(i64::from(layout::MIN_WIDTH)..),
+            conflicts_with = "export_html"
+        )]
+        width: Option<u16>,
         /// Explicit read-only diagnostic mode directly against cockpit.db when daemon is stopped.
         #[arg(long)]
         offline_ro: bool,
@@ -327,6 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Tui {
             theme,
             ascii,
+            width,
             offline_ro,
             demo,
             export_html,
@@ -354,7 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            run_interactive_tui(initial_state, tui_theme, &sock, &db)?;
+            run_interactive_tui(initial_state, tui_theme, width, &sock, &db)?;
         }
     }
     Ok(())
@@ -581,6 +589,7 @@ impl Drop for RestoreTerminal {
 fn run_interactive_tui(
     mut session: Option<AppState>,
     theme: Theme,
+    width: Option<u16>,
     sock: &Path,
     db: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -680,6 +689,7 @@ fn run_interactive_tui(
                         &theme,
                         fetching && !checking && local_report.is_none(),
                         local_report.as_ref(),
+                        width,
                     )
                 })?;
                 dirty = false;
@@ -723,7 +733,9 @@ fn run_interactive_tui(
             dirty = true;
         }
         if dirty {
-            let area = terminal.draw(|f| draw(f, state, &theme))?.area;
+            let area = terminal
+                .draw(|f| ultra_tui::widgets::draw_with_width(f, state, &theme, width))?
+                .area;
             controls_visible = layout::fits(area.width, area.height);
             if controls_visible && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
                 armed.get_or_insert_with(Instant::now);

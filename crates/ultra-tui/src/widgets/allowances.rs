@@ -134,7 +134,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         y += 1 + gap;
     }
 
-    let end = p.w().min(68);
+    let end = p.w();
+    let column = (end - 16) / 3;
     let rows = [
         (
             "Local records".to_owned(),
@@ -165,9 +166,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     for (i, (label, used, limit, left)) in rows.into_iter().enumerate() {
         let ink = if i == 0 { t.secondary() } else { t.body() };
         p.text(y, 0, 15, label, ink);
-        p.right(y, end - 30, 15, used, ink);
-        p.right(y, end - 15, 15, limit, ink);
-        p.right(y, end, 15, left, ink);
+        p.right(y, end - 2 * column, column, used, ink);
+        p.right(y, end - column, column, limit, ink);
+        p.right(y, end, column, left, ink);
         y += 1;
     }
     if let Some(o) = owner {

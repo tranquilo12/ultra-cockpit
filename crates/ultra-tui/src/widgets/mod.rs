@@ -25,7 +25,6 @@ struct Panel<'a> {
     area: Rect,
     theme: &'a Theme,
     focus: Style,
-    used: u16,
 }
 impl Panel<'_> {
     fn w(&self) -> u16 {
@@ -39,7 +38,6 @@ impl Panel<'_> {
         if y >= self.h() || width == 0 {
             return;
         }
-        self.used = self.used.max(y + 1);
         let text = truncate_cells(text.as_ref(), width as usize, self.theme.glyphs.ascii_only);
         self.buf.set_stringn(
             self.area.x + x,
@@ -108,18 +106,17 @@ pub fn draw_no_record(
     theme: &Theme,
     fetching: bool,
     doctor: Option<&ultra_contract::DoctorReport>,
+    width: Option<u16>,
 ) {
-    let mut area = frame.area();
+    let mut area = layout::viewport(frame.area(), width);
     if layout::fits(area.width, area.height) {
         area = page(area);
     }
-    area.width = area.width.min(76);
     let mut p = Panel {
         area,
         buf: frame.buffer_mut(),
         theme,
         focus: theme.hold(),
-        used: 0,
     };
     if fetching {
         p.line(0, "ULTRA  /  Checking local service", theme.heading());
@@ -161,7 +158,12 @@ pub fn draw_no_record(
 }
 
 pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let area = frame.area();
+    draw_with_width(frame, state, theme, None);
+}
+
+/// Apply the terminal's visible width before layout, including on every resize.
+pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width: Option<u16>) {
+    let area = layout::viewport(frame.area(), width);
     if area.is_empty() {
         return;
     }
@@ -176,7 +178,6 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         buf: frame.buffer_mut(),
         theme,
         focus,
-        used: 0,
     };
     if !layout::fits(area.width, area.height) {
         let mode = if state.demo {
@@ -203,31 +204,30 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         pane.line(3, "Enlarge the terminal.   q Quit", theme.secondary());
         return;
     }
-    let dashboard = state.active_tab == InspectorTab::Overview
-        && !state.show_diagnostics
-        && !state.offline()
-        && !matches!(state.kill_flow, KillFlowState::ConfirmTarget(_));
-    let mut full = page(area);
-    let available = area.width - 2 * (full.x - area.x);
-    if dashboard && area.width >= 96 {
-        full.width = available.min(134);
-    } else if state.active_tab == InspectorTab::Jobs {
-        full.width = available.min(112);
-    }
+    let full = page(area);
     pane.area = full;
     if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) && !state.offline() {
         kill_modal::render(&mut pane, state);
         return;
     }
+
+    // Reserve the same command rows before drawing any page or detail view.
+    let footer_rows = (full.height - layout::MIN_HEIGHT + 1).min(3);
+    pane.area.height -= footer_rows;
     header::navigation(&mut pane, state);
-    if dashboard {
-        dashboard::render(&mut pane, state);
-        return;
+    if state.active_tab == InspectorTab::Overview && !state.show_diagnostics && !state.offline() {
+        dashboard::render(&mut pane, state, full.height);
+    } else {
+        draw_page(&mut pane, state, full.height);
     }
+    pane.area = Rect::new(full.x, full.bottom() - footer_rows, full.width, footer_rows);
+    footer::render(&mut pane, state);
+}
+
+fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
     let home = state.active_tab == InspectorTab::Overview;
     // Save blank rows first. Keep eight rows for the two-job detail view.
-    let mut start = if full.height < 15 { 1 } else { 2 };
-    let footer_rows = (full.height - layout::MIN_HEIGHT + 1).min(3);
+    let mut start = if height < 15 { 1 } else { 2 };
     let notice = header::notice(state);
     if home
         || (state.admission().0 != AdmissionBannerState::Allow
@@ -242,27 +242,23 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
             || state.missing_release()
             || state.snapshot.reconciliation_pending
         {
-            pane.indent(start, &notice.reason, theme.body());
+            pane.indent(start, &notice.reason, pane.theme.body());
             start += 1;
         }
-        if full.height >= 20 && !(home && notice.check) {
+        if height >= 20 && !(home && notice.check) {
             start += 1;
         }
     }
     pane.area.y += start;
-    pane.area.height -= start + footer_rows;
-    pane.used = 0;
+    pane.area.height -= start;
     match state.active_tab {
-        InspectorTab::Overview => focus::render(&mut pane, state),
-        InspectorTab::Jobs => leases::render(&mut pane, state),
-        InspectorTab::Budget => allowances::render(&mut pane, state),
-        InspectorTab::Gates => checks::render(&mut pane, state, notice.check),
-        InspectorTab::Help => footer::help(&mut pane, state),
-        _ => inspector::render(&mut pane, state),
+        InspectorTab::Overview => focus::render(pane, state),
+        InspectorTab::Jobs => leases::render(pane, state),
+        InspectorTab::Budget => allowances::render(pane, state),
+        InspectorTab::Gates => checks::render(pane, state, notice.check),
+        InspectorTab::Help => footer::help(pane, state),
+        _ => inspector::render(pane, state),
     }
-    let end = (start + pane.used + 1).min(full.height - footer_rows);
-    pane.area = Rect::new(full.x, full.y + end, full.width, footer_rows);
-    footer::render(&mut pane, state);
 }
 
 /// Preserve all three decimal places when needed, including fractional rates.

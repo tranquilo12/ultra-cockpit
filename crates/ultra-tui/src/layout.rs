@@ -29,18 +29,25 @@ pub fn choose_layout_mode(area: Rect) -> LayoutMode {
     }
 }
 
-/// Keep labels and figures within one line of sight on wide terminals.
+/// A remote terminal can expose only the left part of its reported grid.
+pub(crate) fn viewport(mut area: Rect, width: Option<u16>) -> Rect {
+    if let Some(limit) = width {
+        area.width = area.width.min(limit);
+    }
+    area
+}
+
+/// All pages share these bounds. Neither tab selection nor a height-only
+/// resize can change the side margins or the width of a row.
+pub const MAX_PAGE_WIDTH: u16 = 112;
+pub const MAX_PAGE_HEIGHT: u16 = 24;
+
 pub fn page(area: Rect) -> Rect {
-    let margin = match choose_layout_mode(area) {
-        LayoutMode::Compact => 1,
-        LayoutMode::Narrow => 2,
-        LayoutMode::Standard => 3,
-        LayoutMode::Wide => 5,
-    };
+    let margin = if area.width < 80 { 1 } else { 2 };
     Rect::new(
         area.x + margin,
         area.y,
-        area.width.saturating_sub(2 * margin).min(84),
-        area.height,
+        area.width.saturating_sub(2 * margin).min(MAX_PAGE_WIDTH),
+        area.height.min(MAX_PAGE_HEIGHT),
     )
 }

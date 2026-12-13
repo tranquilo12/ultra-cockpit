@@ -1068,7 +1068,14 @@ fn short_terminal_shows_both_full_ids_or_no_confirmation() {
 fn home_is_a_status_dashboard_in_a_short_wide_terminal() {
     let mut st = fixture_shutdown_awaiting_provider();
     st.demo = true;
-    for (w, h) in [(110, 15), (108, 26), (120, 36), (160, 48)] {
+    for (w, h) in [
+        (88, 22),
+        (90, 28),
+        (110, 15),
+        (108, 26),
+        (120, 36),
+        (160, 48),
+    ] {
         let text = overview_text(&st, w, h);
         for label in [
             "Colab jobs",
@@ -1076,7 +1083,7 @@ fn home_is_a_status_dashboard_in_a_short_wide_terminal() {
             "710 CU",
             "$12.40",
             "6,100",
-            "15,400",
+            "15,400 / 29,000",
             "11 of 12 checks passed",
             "Recent activity",
             "GPU stop",
@@ -1317,6 +1324,104 @@ fn job_columns_hold_at_resize_boundaries_with_long_names_and_over_limit_rates() 
             ] {
                 assert!(text.contains(label), "{w}x{h} {label}\n{text}");
             }
+        }
+    }
+}
+
+#[test]
+fn switching_tabs_keeps_the_same_frame_and_global_keys() {
+    for (width, height) in [
+        (140, 28),
+        (90, 28),
+        (88, 22),
+        (64, 12),
+        (64, 16),
+        (80, 24),
+        (108, 26),
+        (110, 15),
+        (120, 36),
+        (160, 48),
+    ] {
+        for sample in ["04", "07"] {
+            let mut state =
+                ultra_tui::fixtures::demo(sample).unwrap_or_else(|| panic!("sample {sample}"));
+            let mut reference = None;
+            for tab in ultra_tui::InspectorTab::PRIMARY {
+                state.select_tab(tab);
+                for details in [false, true] {
+                    state.show_diagnostics = details;
+                    let text = overview_text(&state, width, height);
+                    let mut lines = text.lines();
+                    let header = lines.next().unwrap_or_default();
+                    let (row, commands) = text
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| line.contains("q Quit"))
+                        .unwrap_or_else(|| {
+                            panic!("No quit control on {tab:?} at {width}x{height}\n{text}")
+                        });
+                    let keys = ["r Refresh", "K Stop all", "? Help", "q Quit"]
+                        .map(|key| commands.find(key));
+                    assert!(keys.iter().all(Option::is_some), "{text}");
+                    let rule = if height >= 14 {
+                        text.lines().nth(row - 2).unwrap_or_default()
+                    } else {
+                        ""
+                    };
+                    let frame = (header.to_owned(), row, keys, rule.to_owned());
+                    assert_eq!(
+                        reference.get_or_insert_with(|| frame.clone()),
+                        &frame,
+                        "{width}x{height} {tab:?} details={details}"
+                    );
+                    if height >= 14 {
+                        let left = header.find("Home").unwrap_or_default();
+                        let right = header.trim_end().len();
+                        assert_eq!(rule.trim(), "─".repeat(right - left), "{text}");
+                        assert!(
+                            text.lines()
+                                .all(
+                                    |line| unicode_width::UnicodeWidthStr::width(line.trim_end())
+                                        <= right
+                                ),
+                            "{text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_budget_and_system_summary_use_the_same_right_edge_as_home() {
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    for (w, h) in [
+        (88, 22),
+        (90, 28),
+        (108, 26),
+        (120, 36),
+        (140, 28),
+        (160, 48),
+    ] {
+        for (key, label) in [
+            ('0', "Recorded / limit"),
+            ('J', "CU set aside"),
+            ('1', "Left"),
+            ('2', "12 of 12 checks passed"),
+        ] {
+            press(&mut st, KeyCode::Char(key));
+            let text = overview_text(&st, w, h);
+            let edge = text.lines().next().unwrap_or_default().trim_end().len();
+            let line = text
+                .lines()
+                .find(|l| l.trim_end().ends_with(label))
+                .unwrap_or_else(|| panic!("Missing {label} at {w}x{h}\n{text}"));
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(line.trim_end()),
+                edge,
+                "{w}x{h} {key}\n{text}"
+            );
         }
     }
 }

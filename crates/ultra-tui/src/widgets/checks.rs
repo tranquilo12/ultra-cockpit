@@ -79,7 +79,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
         "Before the next job"
     };
     p.text(0, 0, 20, title, t.heading());
-    p.text(0, 23, p.w() - 23, summary(state), t.secondary());
+    p.right(0, p.w(), p.w() - 23, summary(state), t.secondary());
     let mut y = 1 + gap;
     let selected = state
         .visible_checks()

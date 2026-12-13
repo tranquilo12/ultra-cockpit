@@ -69,7 +69,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             .iter()
             .any(|l| l.state.potentially_burning())
     {
-        "K Stop all    "
+        "K Stop all"
     } else {
         ""
     };
@@ -78,17 +78,20 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     } else {
         "r Refresh"
     };
+    let notice = notice.as_ref().or(state.status_notice.as_ref());
+    let keys = [refresh, stop, "? Help", "q Quit"];
     if last == 0 {
-        if let Some(note) = notice.or_else(|| state.status_notice.clone()) {
+        if let Some(note) = notice {
             p.line(0, note, p.focus);
             return;
         }
+        // Even with one row, reserve the right side for the global commands.
         let hint = match state.active_tab {
             _ if state.show_diagnostics => "Esc Back",
             InspectorTab::Gates if state.show_all_checks => "j/k Select   i Details",
             InspectorTab::Gates => "a All checks  i Details",
             InspectorTab::Overview if state.offline() => "i Last record",
-            InspectorTab::Overview if w >= 92 => "i Details    w History    / Search  ",
+            InspectorTab::Overview if w >= 92 => "i Details    w History    / Search",
             InspectorTab::Overview => "i Details",
             InspectorTab::Jobs if state.offline() || state.snapshot.active_leases.is_empty() => {
                 "Esc Back"
@@ -96,67 +99,60 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             InspectorTab::Budget | InspectorTab::Jobs => "j/k Select   i Details",
             _ => "Esc Back",
         };
-        p.line(
-            0,
-            format!("{hint}  {refresh}  {}  ? Help  q Quit", stop.trim_end()),
-            t.body(),
-        );
-        return;
-    }
-    if state.active_tab == InspectorTab::Jobs
-        && !state.offline()
-        && !state.snapshot.active_leases.is_empty()
-        && notice.is_none()
-        && state.status_notice.is_none()
-    {
-        let local = if state.snapshot.active_leases.len() > 1 {
-            ["j/k Select", "i Details", "p GPU rates", "Esc Back"]
-        } else {
-            ["i Details", "p GPU rates", "", "Esc Back"]
-        };
-        let global = [refresh, stop.trim_end(), "? Help", "q Quit"];
-        let step = (w / 4).min(22);
-        for (i, (action, key)) in local.into_iter().zip(global).enumerate() {
-            let x = i as u16 * step;
-            p.text(first, x, step, action, t.body());
-            p.text(last, x, step, key, t.secondary());
+        p.text(0, 0, w - 38, hint, t.body());
+        for (key, offset) in keys.into_iter().zip([37, 26, 14, 6]) {
+            p.text(0, w - offset, 11, key, t.secondary());
         }
         return;
     }
+
+    let local = match state.active_tab {
+        InspectorTab::Overview if state.show_diagnostics => ["w History", "", "", "Esc Back"],
+        InspectorTab::Overview if state.offline() => ["w History", "i Last record", "", ""],
+        InspectorTab::Overview => ["w History", "i Details", "/ Search", ""],
+        InspectorTab::Jobs if state.offline() => ["", "", "", "Esc Back"],
+        InspectorTab::Jobs => {
+            let count = state.snapshot.active_leases.len();
+            [
+                if count > 1 { "j/k Select" } else { "" },
+                if count > 0 { "i Details" } else { "" },
+                "p GPU rates",
+                "Esc Back",
+            ]
+        }
+        InspectorTab::Budget => ["j/k Project", "i Details", "", "Esc Back"],
+        InspectorTab::Gates => {
+            let select = state.visible_checks().count() > 1;
+            [
+                if select { "j/k Select" } else { "" },
+                if state.show_diagnostics {
+                    ""
+                } else {
+                    "i Details"
+                },
+                if state.show_diagnostics {
+                    ""
+                } else if state.show_all_checks {
+                    "a Issues"
+                } else {
+                    "a All checks"
+                },
+                "Esc Back",
+            ]
+        }
+        InspectorTab::Doctor => ["j/k Select", "d Run checks", "", "Esc Back"],
+        InspectorTab::Preview | InspectorTab::Help => ["", "", "", "Esc Back"],
+        _ => ["j/k Select", "", "", "Esc Back"],
+    };
     if let Some(note) = notice {
         p.line(first, note, p.focus);
-    } else if let Some(note) = &state.status_notice {
-        p.line(first, note, t.body());
-    } else {
-        let local = match state.active_tab {
-            InspectorTab::Budget => "j/k Project    i Details    Esc Back",
-            InspectorTab::Gates
-                if state.show_diagnostics && state.visible_checks().count() <= 1 =>
-            {
-                "Esc Back"
-            }
-            InspectorTab::Gates if state.show_diagnostics => "j/k Select    Esc Back",
-            InspectorTab::Gates if state.show_all_checks => {
-                "j/k Select    i Details    a Issues    Esc Back"
-            }
-            InspectorTab::Gates if state.visible_checks().count() > 1 => {
-                "j/k Select    i Details    a All checks    Esc Back"
-            }
-            InspectorTab::Gates => "a All checks    i Details    Esc Back",
-            InspectorTab::Jobs if state.offline() => "Esc Back",
-            InspectorTab::Jobs => "p GPU rates    Esc Back",
-            InspectorTab::Overview if state.show_diagnostics => "Esc Back    w History",
-            InspectorTab::Overview if state.offline() => "i Last record    w History",
-            InspectorTab::Overview => "i Details    w History    / Search",
-            InspectorTab::Doctor => "j/k Select    d Run checks    Esc Back",
-            InspectorTab::Preview | InspectorTab::Help => "Esc Back",
-            _ => "j/k Select    Esc Back",
-        };
-        p.line(first, local, t.body());
     }
-    p.line(
-        last,
-        format!("{refresh}    {stop}? Help    q Quit"),
-        t.secondary(),
-    );
+    let step = w / 4;
+    for (i, (action, key)) in local.into_iter().zip(keys).enumerate() {
+        let x = i as u16 * step;
+        if notice.is_none() {
+            p.text(first, x, step, action, t.body());
+        }
+        p.text(last, x, step, key, t.secondary());
+    }
 }

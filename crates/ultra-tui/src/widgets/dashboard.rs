@@ -1,6 +1,6 @@
 //! A single snapshot drives every section. The meter scale is the configured
 //! limit. Never compute a usage percentage from a balance or a reservation.
-use super::{Panel, checks, cu, elapsed, footer, header, leases, leases::format_int};
+use super::{Panel, checks, cu, elapsed, header, leases, leases::format_int};
 use crate::AppState;
 use ultra_contract::{AdmissionBannerState, DoctorReport, GateStatus, SocketEvidenceState};
 
@@ -101,7 +101,7 @@ fn jobs(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
         let row = first + i as u16 * step;
         let status = leases::status_label(state, job);
         p.text(row, 0, 13, leases::device(job), t.heading());
-        let status_width = p.w() - if count > 1 { 28 } else { 14 };
+        let status_width = p.w() - if count > 1 { 27 } else { 14 };
         let status = if status.len() > status_width as usize {
             leases::status(job)
         } else {
@@ -212,7 +212,12 @@ fn budget(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
 fn checks_summary(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     let t = p.theme;
     let s = &state.snapshot;
-    section(p, y, "Before the next job", &checks::summary(state));
+    let heading = if p.w() < 45 {
+        "Next job"
+    } else {
+        "Before the next job"
+    };
+    section(p, y, heading, &checks::summary(state));
     let first = y + 1 + u16::from(rows >= 6);
     if !s.gates.is_empty() && s.gates.iter().all(|g| g.status == GateStatus::Pending) {
         p.line(first, "No Colab checks on record.", t.heading());
@@ -256,7 +261,7 @@ fn checks_summary(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     }
     p.line(
         first + 2,
-        format!("{}   Colab network  {network}", mac_summary(&s.doctor)),
+        format!("{}  Colab network {network}", mac_summary(&s.doctor)),
         t.secondary(),
     );
     if first + 3 < y + rows
@@ -327,7 +332,16 @@ fn activity(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
         mac_checks(p, &s.doctor, y + start, rows - start);
         return;
     }
-    section(p, y, "Recent activity", "w History");
+    section(
+        p,
+        y,
+        "Recent activity",
+        if p.w() < 45 {
+            "Age / event"
+        } else {
+            "w History"
+        },
+    );
     if s.recent_events.is_empty() {
         p.line(y + start, "No events on record.", t.secondary());
     }
@@ -339,16 +353,26 @@ fn activity(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     {
         let row = y + start + i as u16;
         let age = elapsed(s.captured_wall_s.saturating_sub(event.wall_s).max(0) as u64);
-        p.right(row, 8, 8, age, t.secondary());
-        p.text(row, 9, 3, "ago", t.secondary());
-        p.text(row, 14, p.w() - 14, &event.summary, t.body());
+        let offset = if p.w() < 45 { 9 } else { 14 };
+        if offset == 9 {
+            p.right(row, 7, 7, age, t.secondary());
+        } else {
+            p.right(row, 8, 8, age, t.secondary());
+            p.text(row, 9, 3, "ago", t.secondary());
+        }
+        p.text(row, offset, p.w() - offset, &event.summary, t.body());
     }
 }
 
 fn wide(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
     let full = p.area;
-    let gap = if full.width >= 112 { 6 } else { 3 };
-    let left = (full.width - gap) / 2;
+    let gap = match full.width {
+        0..=91 => 2,
+        92..=111 => 3,
+        _ => 6,
+    };
+    // The two headings with their counts need at least 42 and 40 cells.
+    let left = ((full.width - gap) / 2).max(42);
     let room = end - top;
     let upper = match room {
         0..=10 => 5,
@@ -433,27 +457,12 @@ fn narrow(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
     }
 }
 
-pub(super) fn render(p: &mut Panel<'_>, state: &AppState) {
-    let h = p.h();
-    let w = p.w();
-    let compact = h < 15 || (h < 18 && w >= 92);
-    let foot = if compact {
-        1
-    } else if h < 18 {
-        2
+pub(super) fn render(p: &mut Panel<'_>, state: &AppState, height: u16) {
+    let next = headline(p, state, if height >= 18 { 2 } else { 1 });
+    let top = next + u16::from(height >= 16 || (height == 15 && next == 2));
+    if p.w() >= 84 {
+        wide(p, state, top, p.h());
     } else {
-        3
-    };
-    let next = headline(p, state, if h >= 18 { 2 } else { 1 });
-    let top = next + u16::from(h >= 16 || (h == 15 && next == 2));
-    let end = (h - foot).min(26);
-    if w >= 92 {
-        wide(p, state, top, end);
-    } else {
-        narrow(p, state, top, end);
+        narrow(p, state, top, p.h());
     }
-    let commands = (p.used + u16::from(h >= 15)).min(h - foot);
-    p.area.y += commands;
-    p.area.height = foot;
-    footer::render(p, state);
 }
