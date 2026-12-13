@@ -467,7 +467,8 @@ pub(super) fn pct_label(ratio: Option<f64>) -> String {
 /// The header and every balance widget share this one predicate.
 pub(super) fn balance_is_current(state: &AppState) -> bool {
     let s = &state.snapshot;
-    s.allowances.colab_balance_recorded
+    !state.offline()
+        && s.allowances.colab_balance_recorded
         && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
         && !s.settlement.awaiting_balance_refresh
         && s.settlement.cooldown_remaining_s.is_none()
@@ -501,6 +502,23 @@ pub(super) fn checks_severity(state: &AppState) -> Option<AdmissionBannerState> 
 /// the label is the balance left (`"710 CU"`). A balance that is not current shows
 /// `"Stale"` with an empty yellow arc, never a green reading. Red at or below the floor,
 /// yellow when a quarter or less of the span above the floor is left, else green.
+pub(super) fn colab_balance_bar_style(
+    a: &ultra_contract::AllowanceSummaryView,
+    theme: &Theme,
+) -> Style {
+    let span = a.colab_active_cap_mcu.0.saturating_sub(a.colab_floor_mcu.0);
+    let free = a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0);
+    if a.colab_available_mcu <= a.colab_floor_mcu {
+        theme.danger()
+    } else if span <= 0 || free as f64 <= span as f64 * 0.25 {
+        theme.hold()
+    } else if theme.is_mono() {
+        theme.heading()
+    } else {
+        theme.good()
+    }
+}
+
 pub(super) fn colab_balance_gauge(
     state: &AppState,
     theme: &Theme,
@@ -508,6 +526,9 @@ pub(super) fn colab_balance_gauge(
     let a = &state.snapshot.allowances;
     if !a.colab_balance_recorded {
         return (0.0, "--".into(), Some(theme.palette.muted));
+    }
+    if state.offline() {
+        return (0.0, "Offline".into(), Some(theme.palette.muted));
     }
     if !balance_is_current(state) {
         return (0.0, "Stale".into(), Some(theme.palette.yellow));

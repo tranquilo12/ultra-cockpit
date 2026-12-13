@@ -690,7 +690,49 @@ fn export_tui_review_sheet(
             state.select_tab(tab);
         }
         if let Some(panel) = zoom {
-            state.zoomed_panel = Some(panel);
+            for _ in 0..4 {
+                if state.zoomed() == Some(panel) {
+                    break;
+                }
+                if state.zoomed().is_none() {
+                    let _ = handle_key_event(
+                        &mut state,
+                        crossterm::event::KeyEvent::new(
+                            KeyCode::Char('j'),
+                            crossterm::event::KeyModifiers::NONE,
+                        ),
+                    );
+                }
+                if state.zoomed().is_none()
+                    && handle_key_event(
+                        &mut state,
+                        crossterm::event::KeyEvent::new(
+                            KeyCode::Char('z'),
+                            crossterm::event::KeyModifiers::NONE,
+                        ),
+                    ) == UiAction::None
+                    && state.zoomed() == Some(panel)
+                {
+                    break;
+                }
+                if state.zoomed().is_some() {
+                    break;
+                }
+            }
+            if state.zoomed() != Some(panel) {
+                for _ in 0..4 {
+                    let _ = handle_key_event(
+                        &mut state,
+                        crossterm::event::KeyEvent::new(
+                            KeyCode::Char('j'),
+                            crossterm::event::KeyModifiers::NONE,
+                        ),
+                    );
+                    if state.zoomed() == Some(panel) {
+                        break;
+                    }
+                }
+            }
         }
         let theme = Theme::from_name(theme_name, ascii);
         let mut term = Terminal::new(TestBackend::new(w, h))?;

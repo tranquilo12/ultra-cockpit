@@ -1,6 +1,6 @@
 use super::{
-    Panel, PanelSpec, VizStyle, balance_is_current, colab_balance_gauge, cu, elapsed,
-    leases::format_int, orbit_viz, pct_label, raw_ratio,
+    Panel, PanelSpec, VizStyle, balance_is_current, colab_balance_bar_style, colab_balance_gauge,
+    cu, elapsed, leases::format_int, orbit_viz, pct_label, raw_ratio,
 };
 use crate::AppState;
 use ratatui::layout::Rect;
@@ -15,6 +15,25 @@ pub(super) fn balance(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
         p.line(
             y + 1,
             format!("Plan reserve   {} CU", cu(a.colab_floor_mcu)),
+            t.secondary(),
+        );
+        return y + 2;
+    }
+    if state.offline() {
+        p.line(
+            y,
+            format!(
+                "Colab   Last record (offline)    Reserve   {} CU",
+                cu(a.colab_floor_mcu)
+            ),
+            t.secondary(),
+        );
+        p.line(
+            y + 1,
+            format!(
+                "Last reading {} ago   The record cannot confirm current charges.",
+                elapsed(state.snapshot.ledger_age_s)
+            ),
             t.secondary(),
         );
         return y + 2;
@@ -190,13 +209,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
         let cap = a.colab_active_cap_mcu.0;
         let avail = a.colab_available_mcu.0.clamp(0, cap);
         let floor_ratio = (a.colab_floor_mcu.0.max(0) as f64 / cap as f64).clamp(0.0, 1.0);
-        let bar_style = if a.colab_available_mcu <= a.colab_floor_mcu {
-            t.danger()
-        } else if !t.is_mono() {
-            t.good()
-        } else {
-            t.heading()
-        };
+        let bar_style = colab_balance_bar_style(a, t);
         p.track_meter(
             y,
             0,
@@ -329,7 +342,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         return;
     }
 
-    let alert = if !a.colab_balance_recorded || !balance_is_current(state) {
+    let alert = if state.offline() {
+        Some(AdmissionBannerState::Blocked)
+    } else if !a.colab_balance_recorded || !balance_is_current(state) {
         Some(AdmissionBannerState::Hold)
     } else if a.colab_available_mcu <= a.colab_floor_mcu {
         Some(AdmissionBannerState::Blocked)
@@ -381,9 +396,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         let right = format!("{} of {}", index + 1, owners.len());
         let badge = format!("[j/k] Select {sep} [Enter/i] Details");
         let legend = if t.glyphs.ascii_only {
-            "-- = no monthly limit"
+            "-- = no allocation"
         } else {
-            "— = no monthly limit"
+            "— = no allocation"
         };
         let proj_rect = Rect::new(p.area.x, p.area.y + top_h + panel_gap, p.w(), rem);
         let proj_inner = p.panel_box(

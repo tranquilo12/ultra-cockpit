@@ -1982,3 +1982,27 @@ fn jobs_gpu_comparison_bars_share_one_ceiling_column() {
         "A100-80G and L4 ceiling markers misaligned: {marker_cols:?}\n{txt}"
     );
 }
+
+#[test]
+fn offline_fresh_balance_never_renders_as_current_funds() {
+    use ultra_tui::{InspectorTab, ThemeName};
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+    let mut st = fixture_both_lanes_active();
+    assert_eq!(st.snapshot.ledger_age_s, 2);
+    st.disconnected = true;
+    st.select_tab(InspectorTab::Budget);
+
+    let txt = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(
+        txt.contains("Last record (offline)") && txt.contains("Offline"),
+        "Offline Usage must mark fresh cached balance as offline\n{txt}"
+    );
+    assert!(
+        !txt.contains("710 CU left") && !txt.contains("630 CU above"),
+        "Offline Usage must never display cached balance as current funds\n{txt}"
+    );
+    assert!(
+        txt.contains("— = no allocation"),
+        "Usage Projects legend must clarify zero allocation\n{txt}"
+    );
+}

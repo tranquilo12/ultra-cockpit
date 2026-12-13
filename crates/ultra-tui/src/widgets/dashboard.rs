@@ -6,8 +6,8 @@
 
 use super::{
     Panel, PanelSpec, VizStyle, balance_is_current, checks, checks_severity, clock,
-    colab_balance_gauge, cu, elapsed, header, leases, leases::format_int, orbit_viz, pct_label,
-    raw_ratio,
+    colab_balance_bar_style, colab_balance_gauge, cu, elapsed, header, leases, leases::format_int,
+    orbit_viz, pct_label, raw_ratio,
 };
 use crate::{AppState, InspectorTab};
 use ratatui::layout::Rect;
@@ -90,6 +90,9 @@ fn balance_label(state: &AppState, show_cushion: bool, sep: &str) -> String {
     let a = &state.snapshot.allowances;
     if !a.colab_balance_recorded {
         return "No balance on record".into();
+    }
+    if state.offline() {
+        return "Last record (offline)".into();
     }
     if !balance_is_current(state) {
         return "Prior balance (refresh needed)".into();
@@ -361,6 +364,13 @@ fn render_jobs_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
                 let right_w = 12u16;
                 let bar_w = p.w().saturating_sub(bar_x + right_w + 2);
                 if bar_w >= 8 {
+                    let ref_style = if ratio > 1.0 {
+                        t.danger()
+                    } else if t.is_mono() {
+                        t.body()
+                    } else {
+                        t.secondary()
+                    };
                     p.track_meter(
                         ry,
                         bar_x,
@@ -368,7 +378,7 @@ fn render_jobs_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
                         rate.0,
                         limit,
                         None,
-                        p.usage_style(ratio),
+                        ref_style,
                         state.viz_style,
                     );
                 }
@@ -625,13 +635,7 @@ fn render_budget_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool, allow_a
         let cap = a.colab_active_cap_mcu.0;
         let avail = a.colab_available_mcu.0.clamp(0, cap);
         let floor_ratio = (a.colab_floor_mcu.0.max(0) as f64 / cap as f64).clamp(0.0, 1.0);
-        let bar_style = if a.colab_available_mcu <= a.colab_floor_mcu {
-            t.danger()
-        } else if !t.is_mono() {
-            t.good()
-        } else {
-            t.heading()
-        };
+        let bar_style = colab_balance_bar_style(a, t);
         p.track_meter(
             y,
             0,
@@ -785,30 +789,29 @@ fn render_budget_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool, allow_a
         y += 1;
         p.line(y, "Top projects   Used / limit", t.heading());
         y += 1;
+        let dash = if t.glyphs.ascii_only { "--" } else { "—" };
         for owner in s.owners.iter().take((h - y) as usize) {
-            p.text(y, 0, p.w().saturating_sub(36), &owner.owner_id, t.body());
-            p.right(
-                y,
-                p.w().saturating_sub(18),
-                17,
+            p.text(y, 0, p.w().saturating_sub(38), &owner.owner_id, t.body());
+            let colab_col = if owner.colab_used_mcu.0 == 0 && owner.colab_limit_mcu.0 == 0 {
+                format!("Colab {dash}")
+            } else {
                 format!(
                     "Colab {} / {} CU",
                     cu(owner.colab_used_mcu),
                     cu(owner.colab_limit_mcu)
-                ),
-                t.secondary(),
-            );
-            p.right(
-                y,
-                p.w(),
-                17,
+                )
+            };
+            let gcp_col = if owner.gcp_used_uusd.0 == 0 && owner.gcp_limit_uusd.0 == 0 {
+                format!("GCP {dash}")
+            } else {
                 format!(
                     "GCP {} / {}",
                     owner.gcp_used_uusd.format_usd(),
                     owner.gcp_limit_uusd.format_usd()
-                ),
-                t.secondary(),
-            );
+                )
+            };
+            p.right(y, p.w().saturating_sub(20), 17, colab_col, t.secondary());
+            p.right(y, p.w(), 18, gcp_col, t.secondary());
             y += 1;
         }
     }
@@ -838,10 +841,15 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
             _ => t.heading(),
         };
         let net_status = checks::network_status(s.colab_socket_evidence);
+        let fully_clear = state.admission().0 == AdmissionBannerState::Allow && s.active_leases.len() < 2;
         let label = if passed == 12
             && s.colab_socket_evidence == ultra_contract::SocketEvidenceState::Pass
         {
-            "All clear".to_owned()
+            if fully_clear {
+                "All clear".to_owned()
+            } else {
+                "Checks passed".to_owned()
+            }
         } else if s.colab_socket_evidence != ultra_contract::SocketEvidenceState::Pass {
             showed_network_in_bar = true;
             format!("Colab network: {net_status}")
@@ -853,6 +861,7 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
         let label_style = match sev {
             Some(AdmissionBannerState::Blocked) => t.danger(),
             Some(AdmissionBannerState::Hold) => t.hold(),
+            _ if !fully_clear => t.secondary(),
             _ if !t.is_mono() => t.good(),
             _ => t.secondary(),
         };
