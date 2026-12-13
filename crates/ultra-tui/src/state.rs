@@ -97,6 +97,8 @@ pub struct AppState {
     /// The operator explicitly selected the local ledger with --offline-ro.
     pub offline_ro: bool,
     pub active_tab: InspectorTab,
+    // Keep the destination, not its position. A refresh can replace Mac checks with history.
+    home_focus: Option<InspectorTab>,
     /// Stable identifier of the selected row in the active inspector tab.
     pub selected_id: Option<String>,
     pub search_input_active: bool,
@@ -120,6 +122,7 @@ impl AppState {
             disconnected: false,
             offline_ro: false,
             active_tab: InspectorTab::Overview,
+            home_focus: None,
             selected_id: None,
             search_input_active: false,
             search_buffer: String::new(),
@@ -225,6 +228,13 @@ impl AppState {
             self.wake = Some(report);
         }
         self.snapshot = next;
+        if self.offline()
+            || self
+                .home_focus
+                .is_some_and(|tab| !self.home_panels().contains(&tab))
+        {
+            self.home_focus = None;
+        }
         self.ensure_valid_selection();
     }
 
@@ -282,6 +292,53 @@ impl AppState {
             .gates
             .iter()
             .filter(|g| self.show_all_checks || g.status != ultra_contract::GateStatus::Pass)
+    }
+
+    pub(crate) fn home_panels(&self) -> [InspectorTab; 4] {
+        use InspectorTab::{Budget, Doctor, Gates, History, Jobs};
+        let s = &self.snapshot;
+        // A new ledger already has a setup event, even before the first job.
+        let setup = !s.doctor.checks.is_empty()
+            && (s.recent_events.is_empty()
+                || (!s.allowances.colab_balance_recorded
+                    && s.active_leases.is_empty()
+                    && s.gates
+                        .iter()
+                        .all(|g| g.status == ultra_contract::GateStatus::Pending)));
+        [Jobs, Budget, Gates, if setup { Doctor } else { History }]
+    }
+
+    pub(crate) fn on_dashboard(&self) -> bool {
+        self.active_tab == InspectorTab::Overview && !self.show_diagnostics && !self.offline()
+    }
+
+    pub(crate) fn focused_panel(&self) -> Option<InspectorTab> {
+        self.home_focus
+            .filter(|tab| self.on_dashboard() && self.home_panels().contains(tab))
+    }
+
+    pub(crate) fn cycle_panel(&mut self, forward: bool) {
+        let panels = self.home_panels();
+        let n = panels.len();
+        let index = panels.iter().position(|tab| Some(*tab) == self.home_focus);
+        let next = if forward {
+            index.map_or(0, |i| (i + 1) % n)
+        } else {
+            (index.unwrap_or(0) + n - 1) % n
+        };
+        self.home_focus = Some(panels[next]);
+    }
+
+    pub(crate) fn clear_panel(&mut self) {
+        self.home_focus = None;
+    }
+
+    pub(crate) fn toggle_details(&mut self) {
+        if self.active_tab != InspectorTab::Jobs
+            || (!self.offline() && !self.snapshot.active_leases.is_empty())
+        {
+            self.show_diagnostics = !self.show_diagnostics;
+        }
     }
 
     pub fn cycle_page(&mut self, forward: bool) {
@@ -449,6 +506,9 @@ impl AppState {
     }
 
     pub fn select_tab(&mut self, tab: InspectorTab) {
+        if tab == InspectorTab::Overview {
+            self.clear_panel();
+        }
         if self.active_tab != tab {
             self.prior = Some((
                 self.active_tab,

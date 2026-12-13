@@ -60,6 +60,11 @@ The footer stays in the same position when you change tabs.
 Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
 
+On Home, press `j` or `k` to select a panel. The up and down arrows also select panels.
+Press `Enter` to open the selected panel. Press `Esc` to return to the same panel.
+Press `Esc` again to clear the selection. The key in brackets opens a panel directly.
+For example, `1` opens Usage. The Home panel shows Mac checks when the new ledger has no job history.
+
 If the terminal reports more columns than you can see, set a width limit.
 For example, run `./target/release/ultra tui --demo 04 --width 88`.
 The limit includes both margins. The view also fits smaller windows.
@@ -93,8 +98,9 @@ Demo mode uses local test data. It sends no commands to the daemon.
 | Key | Function |
 |---|---|
 | `?` | Show the keyboard controls. |
-| `j`, `k` | Select the next or previous job, project or check. |
-| `i`, `Esc` | Open details or return to the previous view. |
+| `j`, `k` | Select the next or previous panel, job, project or check. |
+| `Enter` | Open the selected Home panel. On Jobs, Usage or System, show or hide details. |
+| `i`, `Esc` | Show details or return to the previous view. |
 | `a` | Switch between issues and all checks on System. |
 | `3`, `4` | Open benchmarks or local diagnostics. |
 | `/`, `5` | Search titles or open the last search. |

@@ -124,6 +124,21 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             state.ensure_valid_selection();
             UiAction::None
         }
+        KeyCode::Esc if state.focused_panel().is_some() => {
+            state.clear_panel();
+            UiAction::None
+        }
+        KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            if let Some(tab) = state.focused_panel() {
+                state.select_tab(tab);
+            } else if matches!(
+                state.active_tab,
+                InspectorTab::Jobs | InspectorTab::Budget | InspectorTab::Gates
+            ) {
+                state.toggle_details();
+            }
+            UiAction::None
+        }
         KeyCode::Esc => {
             state.back();
             UiAction::None
@@ -188,19 +203,12 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             state.select_tab(InspectorTab::Search);
             UiAction::None
         }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if state.active_tab == InspectorTab::Overview {
-                state.select_tab(InspectorTab::Gates);
+        KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
+            let forward = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+            if state.on_dashboard() {
+                state.cycle_panel(forward);
             } else {
-                state.move_selection(-1);
-            }
-            UiAction::None
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if state.active_tab == InspectorTab::Overview {
-                state.select_tab(InspectorTab::Gates);
-            } else {
-                state.move_selection(1);
+                state.move_selection(if forward { 1 } else { -1 });
             }
             UiAction::None
         }
@@ -213,11 +221,7 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             UiAction::RunDoctor
         }
         KeyCode::Char('i') if InspectorTab::PRIMARY.contains(&state.active_tab) => {
-            if state.active_tab != InspectorTab::Jobs
-                || (!state.offline() && !state.snapshot.active_leases.is_empty())
-            {
-                state.show_diagnostics = !state.show_diagnostics;
-            }
+            state.toggle_details();
             UiAction::None
         }
         KeyCode::Char('K') => {

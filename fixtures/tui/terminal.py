@@ -242,6 +242,22 @@ def test_tab_width(server):
     print('OK: matching terminal output on every tab at 88 columns and after a narrower launch')
 
 
+def test_home_panels(server):
+    with terminal(server, '04', (88, 22)) as (m, _, _):
+        frame(m, b'Pallas')
+        for key, evidence in [
+            (b'j', b'Enter'), (b'\r', b'20.817'), (b'j', b'Pallas'),
+            (b'\r', b'l-tpu-02'), (b'\x1b', b'CU means'),
+            (b'\x1b', b'Enter'), (b'j', b'Usage'), (b'\r', b'Projects'),
+            (b'j', b'abliteration'), (b'\r', b'0 / 320 CU'),
+            (b'\x1b', b'Projects'), (b'\x1b', b'Enter'),
+        ]:
+            os.write(m, key)
+            frame(m, evidence)
+        assert not select.select([server], [], [], .1)[0], 'Panel navigation contacted daemon'
+    print('OK: Home panel focus, job and project details, Esc return and demo isolation')
+
+
 def test_short_window(server):
     # Start at the reported height. A resize after a larger first draw cannot
     # exercise the same path as launching directly in a short terminal.
@@ -340,6 +356,7 @@ if __name__ == '__main__':
         test_pages(listener)
         test_jobs(listener)
         test_tab_width(listener)
+        test_home_panels(listener)
         test_short_window(listener)
         if '--bench' in sys.argv:
             bench(listener)

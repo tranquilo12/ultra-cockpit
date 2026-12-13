@@ -253,6 +253,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         }
         p.text(y, 2, w - 2 - right, &row.label, style);
         p.right(y, w, right, &row.value, style);
+        if current {
+            p.highlight(y, 1);
+        }
         y += 1;
         if current {
             for note in &row.notes {

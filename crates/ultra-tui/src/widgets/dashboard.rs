@@ -1,17 +1,61 @@
 //! A single snapshot drives every section. The meter scale is the configured
 //! limit. Never compute a usage percentage from a balance or a reservation.
 use super::{Panel, checks, cu, elapsed, header, leases, leases::format_int};
-use crate::AppState;
-use ultra_contract::{AdmissionBannerState, DoctorReport, GateStatus, SocketEvidenceState};
+use crate::{AppState, InspectorTab};
+use ultra_contract::{AdmissionBannerState, DoctorReport, GateStatus};
 
-fn section(p: &mut Panel<'_>, y: u16, title: &str, suffix: &str) {
+fn section(
+    p: &mut Panel<'_>,
+    state: &AppState,
+    y: u16,
+    tab: InspectorTab,
+    title: &str,
+    suffix: &str,
+) {
+    let key = match tab {
+        InspectorTab::Jobs => "[J]",
+        InspectorTab::Budget => "[1]",
+        InspectorTab::Gates => "[2]",
+        InspectorTab::Doctor => "[4]",
+        InspectorTab::History => "[w]",
+        _ => return,
+    };
     let t = p.theme;
-    let x = title.len() as u16 + 1;
+    let selected = state.focused_panel() == Some(tab);
+    let x = title.len() as u16 + 5;
     let end = p.w().saturating_sub(suffix.len() as u16);
-    p.text(y, 0, x, title, t.heading());
+    p.text(
+        y,
+        0,
+        3,
+        key,
+        if selected {
+            t.active_tab(true)
+        } else if state.admission().0 != AdmissionBannerState::Allow {
+            t.secondary()
+        } else {
+            p.focus
+        },
+    );
+    p.text(
+        y,
+        4,
+        x - 4,
+        title,
+        if selected { p.focus } else { t.heading() },
+    );
     let len = end.saturating_sub(x + 1);
-    p.text(y, x, len, t.glyphs.h_rule.repeat(len as usize), t.rule());
+    p.text(
+        y,
+        x,
+        len,
+        t.glyphs.h_rule.repeat(len as usize),
+        if selected { p.focus } else { t.rule() },
+    );
     p.right(y, p.w(), p.w() - x, suffix, t.secondary());
+    if selected {
+        p.highlight(y, 1);
+    }
 }
 
 pub(super) fn mac_summary(doctor: &DoctorReport) -> String {
@@ -28,14 +72,12 @@ fn headline(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
     let busy = state.snapshot.active_leases.len() >= 2;
     let title = match state.admission().0 {
         AdmissionBannerState::Allow if busy => "Devices busy",
-        AdmissionBannerState::Allow => "Ready",
+        AdmissionBannerState::Allow => "All clear",
         AdmissionBannerState::Hold => "New jobs paused",
         AdmissionBannerState::Blocked => "New jobs must wait",
     };
     let action = if msg.check && !state.snapshot.allowances.colab_balance_recorded {
         "No balance yet. Check Colab setup."
-    } else if msg.check {
-        "One or more checks need attention."
     } else if state.admission().0 == AdmissionBannerState::Allow && busy {
         "Wait for a free device before the next job."
     } else {
@@ -83,7 +125,14 @@ fn jobs(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     } else {
         "Max rate"
     };
-    section(p, y, "Colab jobs", &format!("{rate_label}  {rates}"));
+    section(
+        p,
+        state,
+        y,
+        InspectorTab::Jobs,
+        "Colab jobs",
+        &format!("{rate_label} {rates}"),
+    );
     let count = s.active_leases.len();
     let first = y + 1 + u16::from(rows >= 7);
     if count == 0 {
@@ -95,6 +144,22 @@ fn jobs(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
         );
 
         return;
+    }
+    if rows >= 7
+        && s.max_combined_rate_mcu_h.0 > 0
+        && !state.missing_release()
+        && !s.reconciliation_pending
+        && s.active_leases
+            .iter()
+            .any(|job| job.state.potentially_burning())
+    {
+        let limit = s.max_combined_rate_mcu_h.0;
+        let rate = s.combined_rate_mcu_h.0;
+        let delta = limit.saturating_sub(rate);
+        let margin = leases::rate_margin(delta);
+        let ink = if delta < 0 { p.focus } else { t.secondary() };
+        p.meter(y + 1, 0, p.w() - 24, rate, limit, ink);
+        p.right(y + 1, p.w(), 23, margin, ink);
     }
     let step = if rows >= 7 { 3 } else { 2 };
     for (i, job) in s.active_leases.iter().take(2).enumerate() {
@@ -157,7 +222,14 @@ fn balance_label(state: &AppState) -> String {
 fn budget(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     let t = p.theme;
     let a = &state.snapshot.allowances;
-    section(p, y, "Budget", "Recorded / limit");
+    section(
+        p,
+        state,
+        y,
+        InspectorTab::Budget,
+        "Budget",
+        "Recorded / limit",
+    );
     let first = y + 1 + u16::from(rows >= 7);
     let balance = balance_label(state);
     p.text(first, 0, 10, "Colab", t.heading());
@@ -212,13 +284,22 @@ fn budget(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
 fn checks_summary(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     let t = p.theme;
     let s = &state.snapshot;
-    let heading = if p.w() < 45 {
+    let heading = if p.w() < 49 {
         "Next job"
     } else {
         "Before the next job"
     };
-    section(p, y, heading, &checks::summary(state));
+    section(
+        p,
+        state,
+        y,
+        InspectorTab::Gates,
+        heading,
+        &checks::summary(state),
+    );
     let first = y + 1 + u16::from(rows >= 6);
+    let network = checks::network_status(s.colab_socket_evidence);
+    let mut show_summary = first + 2 < y + rows;
     if !s.gates.is_empty() && s.gates.iter().all(|g| g.status == GateStatus::Pending) {
         p.line(first, "No Colab checks on record.", t.heading());
         p.line(
@@ -227,45 +308,63 @@ fn checks_summary(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
             t.secondary(),
         );
     } else if let Some(g) = s.gates.iter().find(|g| g.status != GateStatus::Pass) {
-        p.line(first, checks::action(g), t.heading());
+        if header::notice(state).check && s.allowances.colab_balance_recorded {
+            p.line(
+                first,
+                format!("{}   {}", checks::name(g), checks::result(g)),
+                t.heading(),
+            );
+        } else {
+            p.line(first, checks::action(g), t.heading());
+        }
         p.line(first + 1, checks::reason(g), t.secondary());
     } else if !state.complete_checks() {
         p.line(first, "Some check results are missing.", t.body());
     } else if !s.allowances.colab_balance_recorded {
         p.line(first, "Record the Colab balance.", t.body());
     } else {
-        let message = if s.combined_rate_mcu_h > s.max_combined_rate_mcu_h {
-            "The jobs exceed the hourly limit."
-        } else if s.active_leases.len() >= 2 {
-            "No free device for a third job."
-        } else if s.settlement.awaiting_balance_refresh {
-            "The last balance predates the release."
+        let age = format!("{} ago", elapsed(s.ledger_age_s));
+        if s.combined_rate_mcu_h > s.max_combined_rate_mcu_h
+            || s.settlement.awaiting_balance_refresh
+        {
+            let note = if s.settlement.awaiting_balance_refresh {
+                "The last balance predates the release."
+            } else {
+                "The jobs exceed the hourly limit."
+            };
+            p.line(first, note, t.body());
+            p.line(
+                first + 1,
+                format!("Last balance check   {age}"),
+                t.secondary(),
+            );
         } else {
-            "All required checks passed."
-        };
-        p.line(first, message, t.body());
+            let mac = mac_summary(&s.doctor);
+            let facts = [
+                ("Balance check", age.as_str()),
+                ("Mac checks", mac.trim_start_matches("Mac ")),
+                ("Colab network", network),
+            ];
+            for (i, (key, value)) in facts.into_iter().enumerate() {
+                let row = first + i as u16;
+                if row >= y + rows {
+                    break;
+                }
+                p.line(row, key, t.body());
+                p.right(row, p.w(), 24, value, t.secondary());
+            }
+            show_summary = false;
+        }
+    }
+    if show_summary {
         p.line(
-            first + 1,
-            format!("Last balance check   {} ago", elapsed(s.ledger_age_s)),
+            first + 2,
+            format!("{}  Colab network {network}", mac_summary(&s.doctor)),
             t.secondary(),
         );
     }
-    let network = match s.colab_socket_evidence {
-        SocketEvidenceState::Pass => "Checked",
-        SocketEvidenceState::Stale => "Out of date",
-        SocketEvidenceState::Unknown => "Unknown",
-        SocketEvidenceState::Violation => "Failed",
-    };
-    if first + 2 >= y + rows {
-        return;
-    }
-    p.line(
-        first + 2,
-        format!("{}  Colab network {network}", mac_summary(&s.doctor)),
-        t.secondary(),
-    );
     if first + 3 < y + rows
-        && !show_mac_checks(state)
+        && state.home_panels()[3] != InspectorTab::Doctor
         && let Some(c) = s.doctor.checks.iter().find(|c| !c.ok)
     {
         p.line(first + 3, mac_issue(c), t.body());
@@ -305,7 +404,13 @@ pub(super) fn mac_checks(p: &mut Panel<'_>, report: &DoctorReport, y: u16, rows:
         }
         let passed = checks.filter(|c| c.ok).count();
         p.text(row, 0, 20, label, t.body());
-        p.text(row, 22, 18, format!("{passed} of {count} passed"), t.body());
+        p.right(
+            row,
+            p.w(),
+            18,
+            format!("{passed} of {count} passed"),
+            t.body(),
+        );
         row += 1;
         if row == y + rows {
             return;
@@ -313,34 +418,29 @@ pub(super) fn mac_checks(p: &mut Panel<'_>, report: &DoctorReport, y: u16, rows:
     }
 }
 
-fn show_mac_checks(state: &AppState) -> bool {
-    let s = &state.snapshot;
-    // The database creates its first audit event before it has any job data.
-    !s.doctor.checks.is_empty()
-        && (s.recent_events.is_empty()
-            || (!s.allowances.colab_balance_recorded
-                && s.active_leases.is_empty()
-                && s.gates.iter().all(|g| g.status == GateStatus::Pending)))
-}
-
 fn activity(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
     let t = p.theme;
     let s = &state.snapshot;
     let start = 1 + u16::from(rows >= 6);
-    if show_mac_checks(state) {
-        section(p, y, "Mac checks", "4 Details");
+    if state.home_panels()[3] == InspectorTab::Doctor {
+        section(
+            p,
+            state,
+            y,
+            InspectorTab::Doctor,
+            "Mac checks",
+            &mac_summary(&s.doctor),
+        );
         mac_checks(p, &s.doctor, y + start, rows - start);
         return;
     }
     section(
         p,
+        state,
         y,
+        InspectorTab::History,
         "Recent activity",
-        if p.w() < 45 {
-            "Age / event"
-        } else {
-            "w History"
-        },
+        "Age / event",
     );
     if s.recent_events.is_empty() {
         p.line(y + start, "No events on record.", t.secondary());
@@ -366,13 +466,7 @@ fn activity(p: &mut Panel<'_>, state: &AppState, y: u16, rows: u16) {
 
 fn wide(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
     let full = p.area;
-    let gap = match full.width {
-        0..=91 => 2,
-        92..=111 => 3,
-        _ => 6,
-    };
-    // The two headings with their counts need at least 42 and 40 cells.
-    let left = ((full.width - gap) / 2).max(42);
+    let (jobs_area, budget_area) = p.columns(top, end.saturating_sub(1));
     let room = end - top;
     let upper = match room {
         0..=10 => 5,
@@ -381,11 +475,10 @@ fn wide(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
         _ => 7,
     };
     let lower = top + upper + u16::from(room >= 10) + u16::from(room >= 17);
-    p.area.width = left;
+    p.area = jobs_area;
     jobs(p, state, top, upper);
     checks_summary(p, state, lower, end - lower);
-    p.area.x += left + gap;
-    p.area.width = full.width - left - gap;
+    p.area = budget_area;
     budget(p, state, top, upper);
     activity(p, state, lower, end - lower);
     p.area = full;
@@ -438,6 +531,9 @@ fn narrow(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
             y += 1;
         }
     }
+    if state.focused_panel() == Some(InspectorTab::Jobs) {
+        p.highlight(top, y - top);
+    }
     let balance = balance_label(state);
     p.line(y, format!("Colab    {balance}"), t.heading());
     p.line(
@@ -450,6 +546,9 @@ fn narrow(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
         ),
         t.body(),
     );
+    if state.focused_panel() == Some(InspectorTab::Budget) {
+        p.highlight(y, 2);
+    }
     y += 2;
     checks_summary(p, state, y, (end - y).min(4));
     if y + 6 <= end {

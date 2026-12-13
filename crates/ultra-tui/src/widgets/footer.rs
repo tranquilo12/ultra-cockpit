@@ -20,8 +20,8 @@ pub fn help(p: &mut Panel<'_>, state: &AppState) {
     }
     for (keys, label) in [
         ("0   J   1   2", "Home, Jobs, Usage or System"),
-        ("j / k", "Select the next or previous row"),
-        ("i / Esc", "Show details or return"),
+        ("j / k", "Select a Home panel or a row"),
+        ("Enter / i / Esc", "Open a panel, show details or return"),
         ("/   5", "Search titles in this record"),
         ("p   w", "Compare GPU rates or read history"),
         ("3   4", "Benchmarks or local checks"),
@@ -80,6 +80,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     };
     let notice = notice.as_ref().or(state.status_notice.as_ref());
     let keys = [refresh, stop, "? Help", "q Quit"];
+    let panel = state
+        .focused_panel()
+        .map(|tab| format!("Enter {}", tab.label()));
     if last == 0 {
         if let Some(note) = notice {
             p.line(0, note, p.focus);
@@ -87,6 +90,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         }
         // Even with one row, reserve the right side for the global commands.
         let hint = match state.active_tab {
+            InspectorTab::Overview if panel.is_some() => panel.as_deref().unwrap_or_default(),
             _ if state.show_diagnostics => "Esc Back",
             InspectorTab::Gates if state.show_all_checks => "j/k Select   i Details",
             InspectorTab::Gates => "a All checks  i Details",
@@ -101,7 +105,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         };
         p.text(0, 0, w - 38, hint, t.body());
         for (key, offset) in keys.into_iter().zip([37, 26, 14, 6]) {
-            p.text(0, w - offset, 11, key, t.secondary());
+            p.shortcut(0, w - offset, 11, key);
         }
         return;
     }
@@ -109,7 +113,10 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let local = match state.active_tab {
         InspectorTab::Overview if state.show_diagnostics => ["w History", "", "", "Esc Back"],
         InspectorTab::Overview if state.offline() => ["w History", "i Last record", "", ""],
-        InspectorTab::Overview => ["w History", "i Details", "/ Search", ""],
+        InspectorTab::Overview => match panel.as_deref() {
+            Some(open) => ["j/k Panels", "i Details", open, "Esc Clear"],
+            None => ["j/k Panels", "i Details", "w History", "/ Search"],
+        },
         InspectorTab::Jobs if state.offline() => ["", "", "", "Esc Back"],
         InspectorTab::Jobs => {
             let count = state.snapshot.active_leases.len();
@@ -140,7 +147,12 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
                 "Esc Back",
             ]
         }
-        InspectorTab::Doctor => ["j/k Select", "d Run checks", "", "Esc Back"],
+        InspectorTab::Doctor => [
+            "j/k Select",
+            if state.demo { "" } else { "d Run checks" },
+            "",
+            "Esc Back",
+        ],
         InspectorTab::Preview | InspectorTab::Help => ["", "", "", "Esc Back"],
         _ => ["j/k Select", "", "", "Esc Back"],
     };
@@ -151,8 +163,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     for (i, (action, key)) in local.into_iter().zip(keys).enumerate() {
         let x = i as u16 * step;
         if notice.is_none() {
-            p.text(first, x, step, action, t.body());
+            p.shortcut(first, x, step, action);
         }
-        p.text(last, x, step, key, t.secondary());
+        p.shortcut(last, x, step, key);
     }
 }

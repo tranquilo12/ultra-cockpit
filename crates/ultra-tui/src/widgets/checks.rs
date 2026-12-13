@@ -1,9 +1,9 @@
 //! Keep recorded tests separate from the current network observation.
-use super::{Panel, sample_age};
+use super::{Panel, dashboard, elapsed, sample_age};
 use crate::AppState;
 use ultra_contract::{GateRecordView, GateStatus, SocketEvidenceState};
 
-fn name(g: &GateRecordView) -> &str {
+pub(super) fn name(g: &GateRecordView) -> &str {
     match g.gate_id.as_str() {
         "G1" => "Device release time",
         "G2" => "Process shutdown",
@@ -21,7 +21,7 @@ fn name(g: &GateRecordView) -> &str {
     }
 }
 
-fn result(g: &GateRecordView) -> &'static str {
+pub(super) fn result(g: &GateRecordView) -> &'static str {
     match g.status {
         GateStatus::Pass => "Passed",
         GateStatus::Pending => "No result",
@@ -57,16 +57,29 @@ pub(super) fn network(state: &AppState) -> &'static str {
     }
 }
 
+pub(super) fn network_status(evidence: SocketEvidenceState) -> &'static str {
+    match evidence {
+        SocketEvidenceState::Pass => "Checked",
+        SocketEvidenceState::Stale => "Out of date",
+        SocketEvidenceState::Unknown => "Unknown",
+        SocketEvidenceState::Violation => "Failed",
+    }
+}
+
+fn passed(state: &AppState) -> usize {
+    state
+        .snapshot
+        .gates
+        .iter()
+        .filter(|g| g.status == GateStatus::Pass)
+        .count()
+}
+
 pub(super) fn summary(state: &AppState) -> String {
-    let gates = &state.snapshot.gates;
     if !state.complete_checks() {
         return "Incomplete set of checks".into();
     }
-    let passed = gates
-        .iter()
-        .filter(|g| g.status == GateStatus::Pass)
-        .count();
-    format!("{passed} of 12 checks passed")
+    format!("{} of 12 checks passed", passed(state))
 }
 
 pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
@@ -79,6 +92,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
         "Before the next job"
     };
     p.text(0, 0, 20, title, t.heading());
+    if state.complete_checks() {
+        p.meter(0, p.w() - 36, 12, passed(state) as i64, 12, t.body());
+    }
     p.right(0, p.w(), p.w() - 23, summary(state), t.secondary());
     let mut y = 1 + gap;
     let selected = state
@@ -132,6 +148,10 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
         return;
     }
     if !state.show_all_checks {
+        if !state.complete_checks() && selected.is_none() {
+            p.indent(y, "Some check results are missing.", p.focus);
+            y += 1 + gap;
+        }
         if let Some(g) = selected {
             if state.offline() {
                 p.line(
@@ -189,6 +209,9 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
             if g.status != GateStatus::Pending {
                 p.text(y, 47, p.w() - 47, sample_age(&g.age_label), t.secondary());
             }
+            if current {
+                p.highlight(y, 1);
+            }
             y += 1;
         }
     }
@@ -205,5 +228,70 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
             },
             t.secondary(),
         );
+        y += 2;
     }
+    if !state.offline() && !state.show_all_checks && y + 4 <= p.h() {
+        service_summary(p, state, y);
+    }
+}
+
+fn service_summary(p: &mut Panel<'_>, state: &AppState, y: u16) {
+    let t = p.theme;
+    let s = &state.snapshot;
+    let full = p.area;
+    p.rule(y);
+    let start = y + 1;
+    let mac = if p.w() >= 84 && !s.doctor.checks.is_empty() {
+        let (service, mac) = p.columns(start, p.h().min(start + 6));
+        p.area = service;
+        Some(mac)
+    } else {
+        None
+    };
+    p.line(start, "Local service", t.heading());
+    p.right(
+        start,
+        p.w(),
+        24,
+        format!("Record #{}", s.snapshot_seq),
+        t.secondary(),
+    );
+    p.line(start + 1, "Colab balance", t.body());
+    let age = if s.allowances.colab_balance_recorded {
+        format!("Checked {} ago", elapsed(s.ledger_age_s))
+    } else {
+        "No balance on record".into()
+    };
+    p.right(start + 1, p.w(), p.w() - 15, age, t.secondary());
+    p.line(start + 2, "Last read", t.body());
+    let tenths = s.diagnostics_latency_ms_tenths;
+    p.right(
+        start + 2,
+        p.w(),
+        20,
+        format!("{}.{} ms", tenths / 10, tenths % 10),
+        t.secondary(),
+    );
+    let heading = if let Some(area) = mac {
+        p.area = area;
+        start
+    } else {
+        start + 4
+    };
+    if !s.doctor.checks.is_empty() && heading + 2 <= p.h() {
+        p.line(heading, "Mac checks", t.heading());
+        p.right(
+            heading,
+            p.w(),
+            28,
+            if state.demo {
+                "[4] Details"
+            } else {
+                "[4] Details   [d] Run checks"
+            },
+            t.secondary(),
+        );
+        dashboard::mac_checks(p, &s.doctor, heading + 1, p.h() - heading - 1);
+    }
+    p.area = full;
 }

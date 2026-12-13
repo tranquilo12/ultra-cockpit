@@ -81,10 +81,10 @@ fn assert_tufte_cell_invariants(
                     cell.bg
                 );
             }
-            // 4. During active emergencies, normal accent (72 dark / 23 light) must be suppressed.
+            // 4. During active emergencies, suppress the regular navigation accent.
             if emergency {
                 assert!(
-                    cell.fg != Color::Indexed(72) && cell.fg != Color::Indexed(23),
+                    !matches!(cell.fg, Color::Indexed(72 | 23 | 111 | 25)),
                     "{fixture_name}: normal accent leaked during emergency at ({x},{y})"
                 );
             }
@@ -1423,5 +1423,142 @@ fn the_budget_and_system_summary_use_the_same_right_edge_as_home() {
                 "{w}x{h} {key}\n{text}"
             );
         }
+    }
+}
+
+#[test]
+fn home_panel_navigation_opens_the_actual_page_and_returns_to_the_same_panel() {
+    use ultra_tui::InspectorTab::{Budget, Doctor, Gates, History, Jobs, Overview};
+    for (scene, fourth) in [("04", History), ("01", Doctor)] {
+        let mut st = ultra_tui::fixtures::demo(scene)
+            .unwrap_or_else(|| panic!("missing demo or navigation"));
+        let original = st.snapshot.clone();
+        let initial = overview_text(&st, 88, 22);
+        for page in [Jobs, Budget, Gates, fourth, Jobs] {
+            assert_eq!(press(&mut st, KeyCode::Down), UiAction::None);
+            assert_eq!(st.active_tab, Overview);
+            for (w, h) in [(64, 12), (88, 22), (120, 36)] {
+                let text = overview_text(&st, w, h);
+                assert!(text.contains(&format!("Enter {}", page.label())), "{text}");
+            }
+            let focused = overview_text(&st, 88, 22);
+            assert_eq!(press(&mut st, KeyCode::Enter), UiAction::None);
+            assert_eq!(st.active_tab, page);
+            press(&mut st, KeyCode::Esc);
+            assert_eq!(overview_text(&st, 88, 22), focused);
+        }
+        press(&mut st, KeyCode::Char('k'));
+        press(&mut st, KeyCode::Enter);
+        assert_eq!(st.active_tab, fourth);
+        press(&mut st, KeyCode::Esc);
+        press(&mut st, KeyCode::Esc);
+        assert_eq!(overview_text(&st, 88, 22), initial);
+        assert_eq!(st.snapshot, original);
+    }
+}
+
+#[test]
+fn home_never_opens_a_replacement_panel_after_a_refresh_or_disconnect() {
+    use ultra_tui::InspectorTab::Overview;
+    let mut st =
+        ultra_tui::fixtures::demo("01").unwrap_or_else(|| panic!("missing demo or navigation"));
+    press(&mut st, KeyCode::Up);
+    assert!(overview_text(&st, 88, 22).contains("Enter Doctor"));
+    st.apply_snapshot(fixture_both_lanes_active().snapshot);
+    press(&mut st, KeyCode::Enter);
+    assert_eq!(st.active_tab, Overview);
+    press(&mut st, KeyCode::Char('j'));
+    assert!(overview_text(&st, 88, 22).contains("Enter Jobs"));
+    st.disconnected = true;
+    assert!(!overview_text(&st, 88, 22).contains("Enter Jobs"));
+    press(&mut st, KeyCode::Enter);
+    assert_eq!(st.active_tab, Overview);
+}
+
+#[test]
+fn the_active_tab_and_selected_job_have_unambiguous_focus() {
+    let mut st =
+        ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("missing demo or navigation"));
+    for profile in ThemeProfile::ALL {
+        let theme = Theme::new(profile, false);
+        for tab in ultra_tui::InspectorTab::PRIMARY {
+            st.select_tab(tab);
+            let buf = render_buf(&st, 88, 22, &theme);
+            let text = buffer_text(&buf);
+            let nav = text
+                .lines()
+                .next()
+                .unwrap_or_else(|| panic!("missing demo or navigation"));
+            for page in ultra_tui::InspectorTab::PRIMARY {
+                let x = nav
+                    .find(page.label())
+                    .unwrap_or_else(|| panic!("missing {page:?}")) as u16;
+                assert_eq!(
+                    buf[(x, 0)].modifier.contains(Modifier::REVERSED),
+                    page == tab
+                );
+            }
+        }
+    }
+    st.select_tab(ultra_tui::InspectorTab::Jobs);
+    for selection in ["DSpark", "Pallas"] {
+        let buf = render_buf(&st, 88, 22, &Theme::new(ThemeProfile::Dark, false));
+        let text = buffer_text(&buf);
+        let y = text
+            .lines()
+            .position(|l| l.contains(selection))
+            .unwrap_or_else(|| panic!("missing {selection}")) as u16;
+        assert_ne!(buf[(4, y)].bg, Color::Reset);
+        for x in 2..86 {
+            assert_eq!(buf[(x, y)].bg, buf[(4, y)].bg);
+        }
+        press(&mut st, KeyCode::Down);
+    }
+}
+
+#[test]
+fn usage_scrolls_to_the_selected_project_and_returns_from_details() {
+    let mut st = fixture_both_lanes_active();
+    press(&mut st, KeyCode::Char('1'));
+    let top = overview_text(&st, 88, 22);
+    assert!(top.contains("TPSExperiments") && top.contains("abliteration-studio"));
+    let count = st.snapshot.owners.len();
+    for i in 0..count {
+        let title = &st.snapshot.owners[i].owner_id;
+        let list = overview_text(&st, 88, 22);
+        assert!(list.contains(&format!("▸  {title}")), "{title}\n{list}");
+        assert_eq!(press(&mut st, KeyCode::Enter), UiAction::None);
+        assert!(overview_text(&st, 88, 22).contains("Use and limits"));
+        press(&mut st, KeyCode::Esc);
+        assert_eq!(overview_text(&st, 88, 22), list);
+        press(&mut st, KeyCode::Down);
+    }
+}
+
+#[test]
+fn system_shows_recorded_data_and_drops_service_readings_on_disconnect() {
+    let mut st = fixture_shutdown_awaiting_provider();
+    press(&mut st, KeyCode::Char('2'));
+    let text = overview_text(&st, 88, 22);
+    for fact in [
+        "11 of 12 checks passed",
+        "10 minutes",
+        "8 days ago",
+        "Local service",
+        "Credential folders",
+        "Local tools",
+        "1.4 ms",
+    ] {
+        assert!(text.contains(fact), "{fact}\n{text}");
+    }
+    st.disconnected = true;
+    let offline = overview_text(&st, 88, 22);
+    for fact in [
+        "Local service",
+        "Credential folders",
+        "1.4 ms",
+        "710 CU left",
+    ] {
+        assert!(!offline.contains(fact), "{fact}\n{offline}");
     }
 }

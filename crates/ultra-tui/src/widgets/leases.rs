@@ -58,6 +58,14 @@ pub(super) fn rate(job: &LeaseView) -> String {
     cu(maximum_rate(job))
 }
 
+pub(super) fn rate_margin(delta: i64) -> String {
+    match delta {
+        0 => "At limit".to_owned(),
+        1.. => format!("{} CU/h below limit", cu(MilliCu(delta))),
+        _ => format!("{} CU/h over limit", cu(MilliCu(delta.saturating_abs()))),
+    }
+}
+
 pub(super) fn status_label(state: &AppState, job: &LeaseView) -> String {
     stop_age(state, job).map_or_else(
         || status(job).to_owned(),
@@ -165,6 +173,9 @@ impl Columns {
         p.text(y, self.status, 15, status(job), ink);
         p.right(y, self.rate_end, 9, maximum_rate(job).format_cu(), ink);
         p.right(y, p.w(), 12, job.reserved_mcu.format_cu(), ink);
+        if selected {
+            p.highlight(y, 1 + u16::from(self.project.is_none()));
+        }
     }
 
     fn summary(&self, p: &mut Panel<'_>, mut y: u16, state: &AppState, end: u16) -> u16 {
@@ -188,11 +199,7 @@ impl Columns {
         }
         let limit = s.max_combined_rate_mcu_h;
         let delta = limit.0.saturating_sub(rate);
-        let margin = match delta {
-            0 => "At limit".to_owned(),
-            1.. => format!("{} CU/h below limit", cu(MilliCu(delta))),
-            _ => format!("{} CU/h over limit", cu(MilliCu(delta.saturating_abs()))),
-        };
+        let margin = rate_margin(delta);
         let ink = if delta < 0 { p.focus } else { t.secondary() };
         p.text(y, 2, 12, "Hourly limit", t.secondary());
         let margin_end = self.rate_end - 10;

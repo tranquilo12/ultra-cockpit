@@ -114,7 +114,7 @@ impl Theme {
         }
     }
 
-    /// Single muted focal accent (pine/teal tuned separately for dark vs light terminals).
+    /// Reserve blue for navigation and readings when no alert needs attention.
     /// Suppressed to neutral bold when `emergency_active` is true!
     pub fn accent(&self, emergency_active: bool) -> Style {
         if emergency_active {
@@ -122,11 +122,11 @@ impl Theme {
         }
         match self.profile {
             ThemeProfile::Dark => Style::default()
-                .fg(Color::Indexed(72)) // readable muted pine-teal on dark bg
+                .fg(Color::Indexed(111))
                 .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
             ThemeProfile::Light => Style::default()
-                .fg(Color::Indexed(23)) // deep pine #005f5f on light paper
+                .fg(Color::Indexed(25))
                 .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
             ThemeProfile::Mono => Style::default()
@@ -172,17 +172,19 @@ impl Theme {
         }
     }
 
-    /// Selected row highlight (high-contrast clean reversal without gaudy background fills).
+    /// Apply after writing the row so labels, numbers and gaps stay together.
     pub fn selected_row(&self) -> Style {
-        Style::default()
-            .fg(Color::Reset)
-            .bg(Color::Reset)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        match self.profile {
+            ThemeProfile::Dark => Style::default().bg(Color::Indexed(235)),
+            ThemeProfile::Light => Style::default().bg(Color::Indexed(254)),
+            ThemeProfile::Mono => Style::default().add_modifier(Modifier::BOLD),
+        }
     }
 
     /// Active tab indicator.
     pub fn active_tab(&self, emergency_active: bool) -> Style {
         self.accent(emergency_active)
-            .add_modifier(Modifier::UNDERLINED)
+            .remove_modifier(Modifier::UNDERLINED)
+            .add_modifier(Modifier::REVERSED)
     }
 }

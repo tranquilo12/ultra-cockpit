@@ -78,6 +78,55 @@ impl Panel<'_> {
             self.theme.rule(),
         );
     }
+    // Both Home and System align their panes to this divider.
+    fn columns(&mut self, start: u16, end: u16) -> (Rect, Rect) {
+        debug_assert!(self.w() >= 84);
+        let gap = if self.w() >= 100 { 5 } else { 3 };
+        let left = ((self.w() - gap) / 2).max(41);
+        for row in start..end {
+            self.text(
+                row,
+                left + gap / 2,
+                1,
+                self.theme.glyphs.v_rule,
+                self.theme.rule(),
+            );
+        }
+        let right = left + gap;
+        (
+            Rect {
+                width: left,
+                ..self.area
+            },
+            Rect {
+                x: self.area.x + right,
+                width: self.w() - right,
+                ..self.area
+            },
+        )
+    }
+
+    fn highlight(&mut self, y: u16, rows: u16) {
+        let height = rows.min(self.h().saturating_sub(y));
+        if height > 0 {
+            let band = Rect::new(self.area.x, self.area.y + y, self.w(), height);
+            self.buf.set_style(band, self.theme.selected_row());
+        }
+    }
+    fn shortcut(&mut self, y: u16, x: u16, width: u16, label: &str) {
+        let Some((key, action)) = label.split_once(' ') else {
+            return;
+        };
+        let offset = key.len() as u16 + 1;
+        self.text(y, x, width, key, self.theme.heading());
+        self.text(
+            y,
+            x + offset,
+            width.saturating_sub(offset),
+            action,
+            self.theme.secondary(),
+        );
+    }
     fn meter(&mut self, y: u16, x: u16, width: u16, n: i64, max: i64, style: Style) {
         let cells = if max > 0 {
             (i128::from(n.clamp(0, max)) * i128::from(width) / i128::from(max)) as u16
@@ -87,7 +136,7 @@ impl Panel<'_> {
         let ink = if self.theme.glyphs.ascii_only {
             "="
         } else {
-            "━"
+            "▮"
         };
         self.text(y, x, cells, ink.repeat(cells as usize), style);
         self.text(
@@ -215,7 +264,7 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
     let footer_rows = (full.height - layout::MIN_HEIGHT + 1).min(3);
     pane.area.height -= footer_rows;
     header::navigation(&mut pane, state);
-    if state.active_tab == InspectorTab::Overview && !state.show_diagnostics && !state.offline() {
+    if state.on_dashboard() {
         dashboard::render(&mut pane, state, full.height);
     } else {
         draw_page(&mut pane, state, full.height);

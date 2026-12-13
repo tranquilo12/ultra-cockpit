@@ -135,13 +135,14 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     }
 
     let end = p.w();
-    let column = (end - 16) / 3;
+    let column = ((end - 16) / 3).min(15);
     let rows = [
         (
             "Local records".to_owned(),
             "Used".into(),
             "Limit".into(),
             "Left".into(),
+            None,
         ),
         (
             "GCP incl. holds".into(),
@@ -149,23 +150,32 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             a.gcp_active_cap_uusd.format_usd(),
             ultra_domain::MicroUsd(a.gcp_active_cap_uusd.0.saturating_sub(a.gcp_spent_uusd.0))
                 .format_usd(),
+            Some((a.gcp_spent_uusd.0, a.gcp_active_cap_uusd.0)),
         ),
         (
             "Video credits".into(),
             format_int(a.flow_video_used.0),
             format_int(a.flow_video_cap.0),
             format_int(a.flow_video_cap.0.saturating_sub(a.flow_video_used.0)),
+            Some((a.flow_video_used.0, a.flow_video_cap.0)),
         ),
         (
             "Music credits".into(),
             format_int(a.flow_music_used.0),
             format_int(a.flow_music_cap.0),
             format_int(a.flow_music_cap.0.saturating_sub(a.flow_music_used.0)),
+            Some((a.flow_music_used.0, a.flow_music_cap.0)),
         ),
     ];
-    for (i, (label, used, limit, left)) in rows.into_iter().enumerate() {
+    for (i, (label, used, limit, left, amounts)) in rows.into_iter().enumerate() {
         let ink = if i == 0 { t.secondary() } else { t.body() };
         p.text(y, 0, 15, label, ink);
+        if end >= 74
+            && let Some((n, max)) = amounts
+            && max > 0
+        {
+            p.meter(y, 18, end - 3 * column - 19, n, max, ink);
+        }
         p.right(y, end - 2 * column, column, used, ink);
         p.right(y, end - column, column, limit, ink);
         p.right(y, end, column, left, ink);
@@ -173,6 +183,10 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     }
     if let Some(o) = owner {
         y += gap;
+        if p.h() >= y + 4 && end >= 72 {
+            projects(p, state, y);
+            return;
+        }
         p.text(y, 0, 2, t.glyphs.sel_mark, p.focus);
         p.text(y, 3, 32, &o.owner_id, t.heading());
         p.right(
@@ -192,5 +206,60 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             ),
             t.secondary(),
         );
+        p.highlight(y, 2);
+    }
+}
+
+// Keep the selected project in view when the terminal shrinks or the ledger changes.
+fn projects(p: &mut Panel<'_>, state: &AppState, y: u16) {
+    let t = p.theme;
+    let owners = &state.snapshot.owners;
+    let Some(index) = owners
+        .iter()
+        .position(|o| Some(&o.owner_id) == state.selected_id.as_ref())
+    else {
+        return;
+    };
+    let room = (p.h() - y - 1) as usize;
+    let first = (index + 1).saturating_sub(room);
+    p.line(y, "Projects    Used / limit", t.heading());
+    p.right(
+        y,
+        p.w(),
+        24,
+        format!("{} of {}", index + 1, owners.len()),
+        t.secondary(),
+    );
+    let column = ((p.w() - 32) / 2).clamp(23, 31);
+    for (i, owner) in owners.iter().enumerate().skip(first).take(room) {
+        let row = y + 1 + (i - first) as u16;
+        let ink = if i == index { t.heading() } else { t.body() };
+        p.text(row, 3, p.w() - column * 2 - 4, &owner.owner_id, ink);
+        p.right(
+            row,
+            p.w() - column,
+            column - 1,
+            format!(
+                "Colab {} / {} CU",
+                cu(owner.colab_used_mcu),
+                cu(owner.colab_limit_mcu)
+            ),
+            t.body(),
+        );
+        p.right(
+            row,
+            p.w(),
+            column - 1,
+            format!(
+                "GCP {} / {}",
+                owner.gcp_used_uusd.format_usd(),
+                owner.gcp_limit_uusd.format_usd()
+            ),
+            t.body(),
+        );
+        if i == index {
+            p.text(row, 0, 2, t.glyphs.sel_mark, p.focus);
+            p.highlight(row, 1);
+        }
     }
 }

@@ -15,6 +15,13 @@ The total stays open until the reader and owner tests are complete.
 The dashboard uses both methods. Each job stays near its device and rate.
 The budget shows amounts and limits together. The checks and activity explain the current condition.
 
+[Orbit](https://github.com/ziuus/orbit-tui) uses keyboard selection to open a panel on the full page.
+Ultra keeps `Tab` for page changes. On Home, `j` and `k` select a panel.
+The footer shows the destination. Press `Enter` to open it. Press `Esc` to return.
+The active tab has a solid background. A highlight connects the selected row with its values.
+The bars compare maximum rates or recorded amounts with their limits.
+System also shows how many of the 12 checks passed.
+
 Run `./target/release/ultra tui --demo` for two jobs. Press `]` to see a stop request.
 Press `]` again to see the balance check. Press `[` to go back.
 Each example uses a fixed set of data. The keys change the example without a service request.
@@ -42,6 +49,10 @@ The initial 1,000 CU grant does not appear as a balance on Home or Usage.
 An engine test records the same amount and checks that the report identifies it as a recorded balance.
 The Jobs test selects the second job at 88×22 and opens its details.
 The same ID stays visible at 110×15 and 64×12.
+The panel test opens Jobs and Usage from Home. It selects the second job and the second project.
+The test checks both detail views and the return to Home without a daemon request.
+At 88×22, the display test selects each of the 13 projects and checks its name and detail view.
+Another test checks the loss of the service connection. System removes the current service readings.
 The terminal test compares all four tabs at 88 columns and at 140 columns with `--width 88`.
 It also checks that this limit has no effect at 80 columns.
 The display tests check the column positions, the decimal points and the totals.
@@ -62,12 +73,14 @@ They exclude physical screen display time.
 
 | Test | Trials | 95th percentile (ms) | Limit (ms) |
 |---|---:|---:|---:|
-| First demo frame | 100 | 14.056 | 50 |
-| Tab change | 1,000 | 0.296 | 16 |
-| Tab change during a 250 ms wait | 100 | 0.313 | 50 |
-| Resize from 80×24 | 100 | 0.462 | 50 |
+| First demo frame | 100 | 43.377 | 50 |
+| Tab change | 1,000 | 2.457 | 16 |
+| Tab change during a 250 ms wait | 100 | 4.327 | 50 |
+| Resize from 80×24 | 100 | 12.146 | 50 |
 
 The first frame test used demo `07`. It excludes the time for a live service to reply.
+All four measurements took more time than in the previous report. All four stayed within the limits.
+The tests did not isolate the effect of the interface changes from other activity on the Mac.
 The test socket held a refresh open for 250 ms. The tab changed before the reply in all 100 trials.
 The fixed demo sent no bytes or daemon commands in 60 seconds.
 An earlier run missed a resize immediately after launch.

@@ -5,54 +5,94 @@ use ultra_domain::{AdmissionPolicy, LeaseState};
 
 pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     let t = p.theme;
+    let w = p.w();
+    let gap = if w >= 94 { 5 } else { 3 };
     let mut x = 0;
+    let mut active = None;
     for tab in InspectorTab::PRIMARY {
         let label = tab.label();
-        let active = state.active_tab == tab;
-        let style = if active {
-            t.heading()
-                .add_modifier(ratatui::style::Modifier::UNDERLINED)
-        } else {
-            t.secondary()
-        };
-        p.text(0, x, 10, label, style);
-        x += label.len() as u16 + if p.w() >= 74 { 5 } else { 3 };
+        let len = label.len() as u16;
+        p.text(0, x, len, label, t.secondary());
+        if state.active_tab == tab {
+            active = Some((x, len));
+        }
+        x += len + gap;
     }
     if !state.search_input_active {
-        p.text(0, x + 2, 10, "Tab Next", t.secondary());
+        p.shortcut(0, x + 1, 8, "Tab Next");
     }
-    if state.demo
-        && !state.offline()
-        && let Some(n) = state.demo_scene
-    {
-        let tag = if p.w() >= 79 {
-            format!("DEMO {n:02}   [ ] Change scene")
-        } else if p.w() >= 68 {
-            format!("DEMO {n:02}   [ ] Scene")
-        } else {
-            format!("DEMO {n:02}   [ ]")
-        };
-        p.right(0, p.w(), p.w() - x - 11, tag, t.secondary());
-        return;
-    }
-    if !state.demo && !state.offline() && p.w() >= 76 {
-        let time = super::clock(state.snapshot.captured_wall_s);
-        p.right(
-            0,
-            p.w(),
-            30,
-            format!("LOCAL LEDGER   {time} UTC"),
-            t.secondary(),
-        );
-        return;
-    }
-    let tag = match (state.demo, state.offline()) {
-        (true, true) => "DEMO   OFFLINE",
-        (true, _) => "DEMO",
-        (_, true) => "OFFLINE",
-        _ => "LOCAL LEDGER",
+    let mode = match (state.demo, state.offline(), state.demo_scene) {
+        (true, true, _) => "DEMO   OFFLINE".into(),
+        (false, true, _) => "OFFLINE".into(),
+        (true, false, Some(n)) if w >= 94 => format!("DEMO {n:02}   [ ] Change scene"),
+        (true, false, Some(n)) if w >= 68 => format!("DEMO {n:02}   [ ] Scene"),
+        (true, false, Some(n)) => format!("DEMO {n:02}   [ ]"),
+        (true, _, _) => "DEMO".into(),
+        (false, false, _) if w >= 76 => {
+            format!(
+                "LOCAL LEDGER   {} UTC",
+                super::clock(state.snapshot.captured_wall_s)
+            )
+        }
+        _ => "LOCAL LEDGER".into(),
     };
-    p.right(0, p.w(), 16, tag, t.secondary());
+    let end = w - mode.len() as u16;
+    p.text(
+        0,
+        end,
+        w - end,
+        mode,
+        if state.offline() {
+            p.focus
+        } else {
+            t.secondary()
+        },
+    );
+    // Keep a compact readout on every page. A missing or old balance is not current.
+    let s = &state.snapshot;
+    let room = end.saturating_sub(x + 13);
+    if !state.offline() && room >= 6 {
+        let count = s
+            .active_leases
+            .iter()
+            .filter(|job| job.state.potentially_burning())
+            .count();
+        let mut summary = if s.reconciliation_pending
+            || state.missing_release()
+            || s.active_leases
+                .iter()
+                .any(|job| job.state == LeaseState::Unknown)
+        {
+            "Check jobs".to_owned()
+        } else if count == 1 {
+            "1 job".to_owned()
+        } else {
+            format!("{count} jobs")
+        };
+        if s.allowances.colab_balance_recorded
+            && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
+            && !s.settlement.awaiting_balance_refresh
+            && s.settlement.cooldown_remaining_s.is_none()
+        {
+            let balance = format!("   {} CU left", cu(s.allowances.colab_available_mcu));
+            if summary.len() + balance.len() <= room as usize {
+                summary.push_str(&balance);
+            }
+        }
+        if summary.len() <= room as usize {
+            p.right(0, end - 2, room, summary, t.heading());
+        }
+    }
+    if let Some((left, len)) = active {
+        // The page margin supplies one cell of padding on the first tab.
+        let slot = ratatui::layout::Rect::new(p.area.x + left - 1, p.area.y, len + 2, 1);
+        p.buf.set_style(
+            slot,
+            t.active_tab(
+                state.admission().0 != AdmissionBannerState::Allow || state.is_emergency_active(),
+            ),
+        );
+    }
 }
 
 pub struct Notice {
