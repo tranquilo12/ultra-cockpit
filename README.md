@@ -55,7 +55,7 @@ For one report, use `./target/release/ultra status` while the service runs.
 Home shows Colab jobs, the budget, checks and recent activity.
 A new ledger shows Mac checks in the space for activity.
 Wide terminals show two columns. Narrow terminals show one column with the most important data.
-Each tab uses the same space, up to 112 columns and 24 rows.
+Each tab uses the same space, up to 144 columns and 44 rows.
 The footer stays in the same position when you change tabs.
 Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
@@ -64,6 +64,10 @@ On Home, press `j` or `k` to select a panel. The up and down arrows also select 
 Press `Enter` to open the selected panel. Press `Esc` to return to the same panel.
 Press `Esc` again to clear the selection. The key in brackets opens a panel directly.
 For example, `1` opens Usage. The Home panel shows Mac checks when the new ledger has no job history.
+
+Press `T` to change the color theme. The themes are Tokyo Night, Catppuccin, Rose Pine, Dayfox and Mono.
+To select a theme at start, use `--theme`, for example `--theme dayfox`.
+The values `dark` and `light` select Tokyo Night and Dayfox. If `NO_COLOR` is set, the TUI uses Mono.
 
 If the terminal reports more columns than you can see, set a width limit.
 For example, run `./target/release/ultra tui --demo 04 --width 88`.

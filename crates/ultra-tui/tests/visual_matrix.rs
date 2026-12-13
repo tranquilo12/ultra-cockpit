@@ -1659,6 +1659,14 @@ fn chart_and_zoom_keys_change_only_local_view_state() {
     press(&mut st, KeyCode::Char('z'));
     press(&mut st, KeyCode::Char('z'));
     assert_eq!(st.zoomed(), None);
+    // The zoom follows j/k, so Enter opens the panel that fills the screen.
+    press(&mut st, KeyCode::Char('z'));
+    press(&mut st, KeyCode::Char('j'));
+    assert_eq!(st.zoomed(), Some(ultra_tui::InspectorTab::Budget));
+    press(&mut st, KeyCode::Enter);
+    assert_eq!(st.active_tab, ultra_tui::InspectorTab::Budget);
+    assert_eq!(st.zoomed_panel, None);
+    press(&mut st, KeyCode::Char('0'));
     // Leaving Home or losing the connection drops the zoom.
     press(&mut st, KeyCode::Char('z'));
     press(&mut st, KeyCode::Char('1'));

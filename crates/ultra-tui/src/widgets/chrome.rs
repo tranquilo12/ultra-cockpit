@@ -124,7 +124,13 @@ pub fn render_panel(buf: &mut Buffer, area: Rect, spec: &PanelSpec<'_>, theme: &
 
     let ascii = theme.glyphs.ascii_only;
     let g = if ascii { &ASCII } else { &ROUNDED };
-    let border = theme.panel_border(spec.focused, spec.alert);
+    // An emergency without its own alert color still suppresses the focus accent.
+    let calm = spec.alert.is_none_or(|a| a == AdmissionBannerState::Allow);
+    let border = if spec.focused && spec.emergency && calm {
+        theme.heading()
+    } else {
+        theme.panel_border(spec.focused, spec.alert)
+    };
     let (left, right, top, bottom) = (area.left(), area.right() - 1, area.top(), area.bottom() - 1);
 
     for x in left + 1..right {
@@ -286,6 +292,15 @@ mod tests {
         render_panel(&mut buf, area, &spec, &dark);
         assert_eq!(buf[(0, 0)].fg, dark.palette.red);
         assert!(buf.content.iter().all(|c| c.fg != dark.palette.accent));
+
+        // A stop request in flight is an emergency while admission still says Allow.
+        for alert in [None, Some(AdmissionBannerState::Allow)] {
+            let spec = PanelSpec { alert, ..spec };
+            let area = buf.area;
+            render_panel(&mut buf, area, &spec, &dark);
+            assert!(buf.content.iter().all(|c| c.fg != dark.palette.accent));
+            assert_eq!(buf[(0, 0)].fg, dark.palette.text);
+        }
 
         let mono = Theme::new(ThemeProfile::Mono, false);
         let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));

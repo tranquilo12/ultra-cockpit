@@ -346,6 +346,10 @@ impl AppState {
             (index.unwrap_or(0) + n - 1) % n
         };
         self.home_focus = Some(panels[next]);
+        // A zoomed view follows the focus, so Enter opens the panel on screen.
+        if self.zoomed_panel.is_some() {
+            self.zoomed_panel = self.home_focus;
+        }
     }
 
     pub(crate) fn clear_panel(&mut self) {
