@@ -1780,6 +1780,10 @@ fn viz_style_key_changes_rendered_meters_and_graphs() {
         "ArcBraille mode should render Braille arcs and meters\n{arc_txt}"
     );
     assert!(arc_txt.contains("Arc"), "{arc_txt}");
+    assert!(
+        arc_txt.contains('━'),
+        "Arc mode should render Orbit's thin track meters\n{arc_txt}"
+    );
 
     press(&mut st, KeyCode::Char('g'));
     assert_eq!(st.viz_style, VizStyle::Blocks);
@@ -1794,9 +1798,10 @@ fn viz_style_key_changes_rendered_meters_and_graphs() {
     assert_eq!(st.viz_style, VizStyle::Tracks);
     let tracks_txt = buffer_text(&render_buf(&st, 120, 36, &theme));
     assert!(
-        tracks_txt.contains('━'),
-        "Tracks mode should render thin track meters\n{tracks_txt}"
+        tracks_txt.contains('⡀') && !tracks_txt.contains('━'),
+        "Dots mode should render Braille-dot meters\n{tracks_txt}"
     );
+    assert!(tracks_txt.contains("Dots"), "{tracks_txt}");
     assert_ne!(blocks_txt, tracks_txt);
     assert_ne!(arc_txt, tracks_txt);
 }

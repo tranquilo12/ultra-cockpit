@@ -112,12 +112,9 @@ impl Panel<'_> {
         self.area = saved;
     }
 
+    /// Green below 70 %, amber up to the limit, red only over the limit.
     fn usage_style(&self, ratio: f64) -> Style {
-        if self.theme.is_mono() {
-            self.theme.heading()
-        } else {
-            Style::default().fg(self.theme.usage_ramp(ratio))
-        }
+        self.theme.ratio_style(ratio)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -160,6 +157,7 @@ impl Panel<'_> {
             self.buf.set_style(band, self.theme.selected_row());
         }
     }
+    /// `key action`: bold key, body-ink action (legible on the raised bars).
     fn shortcut(&mut self, y: u16, x: u16, width: u16, label: &str) {
         let Some((key, action)) = label.split_once(' ') else {
             return;
@@ -171,7 +169,7 @@ impl Panel<'_> {
             x + offset,
             width.saturating_sub(offset),
             action,
-            self.theme.secondary(),
+            self.theme.body(),
         );
     }
 }
@@ -312,11 +310,12 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
     }
     let theme = &theme.with_override(state.theme_override);
     paint_backdrop(frame.buffer_mut(), area, theme);
-    let focus = if state.is_emergency_active() || state.admission().0 != AdmissionBannerState::Allow
-    {
-        theme.hold()
-    } else {
-        theme.accent(false)
+    // Blocked and emergencies are red, a hold is yellow: the two never share a color.
+    let focus = match state.admission().0 {
+        _ if state.is_emergency_active() => theme.danger(),
+        AdmissionBannerState::Blocked => theme.danger(),
+        AdmissionBannerState::Hold => theme.hold(),
+        AdmissionBannerState::Allow => theme.accent(false),
     };
     let mut pane = Panel {
         area,
@@ -373,28 +372,50 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
     footer::render(&mut pane, state);
 }
 
+/// One verdict row for a page other than Home: the admission result, then the action.
+/// The verdict word is dropped when both do not fit, so the action is never clipped.
+fn verdict_line(pane: &Panel<'_>, state: &AppState, action: &str) -> String {
+    let title = match state.admission().0 {
+        AdmissionBannerState::Allow => return action.to_owned(),
+        AdmissionBannerState::Hold => "New jobs paused",
+        AdmissionBannerState::Blocked => "New jobs must wait",
+    };
+    let line = format!("{title} {} {action}", pane.theme.glyphs.sep_dot);
+    if line.width() + 3 <= usize::from(pane.w()) {
+        line
+    } else {
+        action.to_owned()
+    }
+}
+
 fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
     let home = state.active_tab == InspectorTab::Overview;
     // Start directly below the Orbit row-0 bar so panels align cleanly on row 1.
     let mut start = 1u16;
     let notice = header::notice(state);
-    if home
-        || (state.admission().0 != AdmissionBannerState::Allow
-            && !(notice.check && state.active_tab == InspectorTab::Gates))
-    {
-        pane.action(start, &notice.action);
+    // System already explains an open check in its own panel. It still gets the verdict,
+    // but as exactly one row, so the check panel keeps its height.
+    let check_page = notice.check && state.active_tab == InspectorTab::Gates;
+    if home || state.admission().0 != AdmissionBannerState::Allow {
+        if home {
+            pane.action(start, &notice.action);
+        } else {
+            let line = verdict_line(pane, state, &notice.action);
+            pane.action(start, &line);
+        }
         start += 1;
-        if home
+        // The System check page gets one row only: no reason row and no spacer.
+        let explain = home
             || state.offline()
             || state.snapshot.colab_socket_evidence
                 == ultra_contract::SocketEvidenceState::Violation
             || state.missing_release()
-            || state.snapshot.reconciliation_pending
-        {
+            || state.snapshot.reconciliation_pending;
+        if explain && !check_page {
             pane.indent(start, &notice.reason, pane.theme.body());
             start += 1;
         }
-        if height >= 20 && !(home && notice.check) {
+        if height >= 20 && !(home && notice.check) && !check_page {
             start += 1;
         }
     }
@@ -447,4 +468,119 @@ fn elapsed(seconds: u64) -> String {
 fn clock(t: i64) -> String {
     let s = t.rem_euclid(86400);
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ThemeName, ThemeProfile, fixtures};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+    fn frame(state: &AppState, w: u16, h: u16, theme: &Theme) -> Buffer {
+        let mut term =
+            Terminal::new(TestBackend::new(w, h)).unwrap_or_else(|e| panic!("backend: {e}"));
+        term.draw(|f| draw(f, state, theme))
+            .unwrap_or_else(|e| panic!("draw: {e}"));
+        term.backend().buffer().clone()
+    }
+
+    fn rows(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// Fill color of the active (reversed) tab on row 0.
+    fn tab_fill(buf: &Buffer) -> Option<ratatui::style::Color> {
+        (0..buf.area.width)
+            .map(|x| &buf[(x, 0)])
+            .find(|c| c.modifier.contains(Modifier::REVERSED))
+            .map(|c| c.fg)
+    }
+
+    #[test]
+    fn blocked_is_red_and_hold_is_yellow_on_tabs_and_markers() {
+        let theme = Theme::new(ThemeProfile::Dark, false);
+        let p = theme.palette;
+        let blocked = fixtures::demo("03").unwrap_or_else(|| panic!("missing demo 03"));
+        assert_eq!(blocked.admission().0, AdmissionBannerState::Blocked);
+        assert_eq!(tab_fill(&frame(&blocked, 88, 22, &theme)), Some(p.red));
+        // Sample 11 shows the search page, which has no primary tab.
+        let mut seen = std::collections::BTreeSet::new();
+        for name in ["01", "02", "04", "05", "06", "07", "08", "09"] {
+            let st = fixtures::demo(name).unwrap_or_else(|| panic!("missing demo"));
+            let want = match st.admission().0 {
+                _ if st.is_emergency_active() => p.red,
+                AdmissionBannerState::Blocked => p.red,
+                AdmissionBannerState::Hold => p.yellow,
+                AdmissionBannerState::Allow => p.accent,
+            };
+            assert_eq!(tab_fill(&frame(&st, 88, 22, &theme)), Some(want), "{name}");
+            seen.insert(format!("{want:?}"));
+        }
+        // The samples cover more than one verdict color.
+        assert!(seen.len() >= 2, "{seen:?}");
+    }
+
+    #[test]
+    fn mono_row_zero_reverses_only_the_active_tab() {
+        let theme = Theme::new(ThemeProfile::Mono, false);
+        for name in ["03", "05", "07", "09"] {
+            let st = fixtures::demo(name).unwrap_or_else(|| panic!("missing demo {name}"));
+            let buf = frame(&st, 88, 22, &theme);
+            let flags: Vec<bool> = (0..buf.area.width)
+                .map(|x| buf[(x, 0)].modifier.contains(Modifier::REVERSED))
+                .collect();
+            let runs = flags.windows(2).filter(|w| !w[0] && w[1]).count()
+                + usize::from(flags.first() == Some(&true));
+            assert_eq!(runs, 1, "{name} {}", rows(&buf)[0]);
+        }
+    }
+
+    #[test]
+    fn system_keeps_the_blocked_verdict_on_one_row() {
+        let theme = Theme::new(ThemeProfile::Dark, false);
+        let mut st = fixtures::demo("03").unwrap_or_else(|| panic!("missing demo 03"));
+        st.select_tab(InspectorTab::Gates);
+        for (w, h) in [(64, 12), (80, 24), (108, 26), (120, 36)] {
+            let buf = frame(&st, w, h, &theme);
+            let r = rows(&buf);
+            assert!(
+                r[1].contains("New jobs must wait") || r[1].contains("Measure Colab usage"),
+                "{w}x{h}\n{}",
+                r.join("\n")
+            );
+            // The verdict row uses the red focus ink.
+            let x = r[1]
+                .chars()
+                .position(|c| c == '▸')
+                .unwrap_or_else(|| panic!("missing marker")) as u16;
+            assert_eq!(buf[(buf.area.x + x, 1)].fg, theme.palette.red);
+        }
+        let wide = rows(&frame(&st, 120, 36, &theme));
+        assert!(wide[1].contains("New jobs must wait · Measure Colab usage for 10 minutes."));
+    }
+
+    #[test]
+    fn narrow_footer_keeps_theme_and_viz_keys_with_their_values() {
+        for name in [
+            ThemeName::TokyoNight,
+            ThemeName::Catppuccin,
+            ThemeName::Dayfox,
+        ] {
+            let theme = Theme::from_name(name, false);
+            for viz in VizStyle::ALL {
+                let mut st = fixtures::demo("04").unwrap_or_else(|| panic!("missing demo 04"));
+                st.viz_style = viz;
+                let r = rows(&frame(&st, 88, 22, &theme));
+                let last = r.last().unwrap_or_else(|| panic!("missing footer"));
+                assert!(
+                    last.contains(&format!("T {}", name.label()))
+                        && last.contains(&format!("g {}", viz.label()))
+                        && last.contains("q Quit"),
+                    "{last}"
+                );
+            }
+        }
+    }
 }

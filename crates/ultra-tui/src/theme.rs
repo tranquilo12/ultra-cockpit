@@ -160,13 +160,15 @@ const fn palette(c: [u32; 10]) -> Palette {
     }
 }
 
+/// `muted` is brightened (dark) or darkened (Dayfox) from the upstream palettes so
+/// secondary labels on the raised `surface` reach WCAG AA (4.5:1).
 #[rustfmt::skip]
 impl Palette {
     //                                    bg        surface   border    text      muted     accent    secondary green     yellow    red
-    pub const TOKYO_NIGHT: Self = palette([0x1a1b26, 0x24283b, 0x3b4261, 0xc0caf5, 0x7884b0, 0x7aa2f7, 0xbb9af7, 0x9ece6a, 0xe0af68, 0xf7768e]);
-    pub const CATPPUCCIN: Self = palette([0x24273a, 0x363a4f, 0x494d64, 0xcad3f5, 0x8087a2, 0x8aadf4, 0xc6a0f6, 0xa6da95, 0xeed49f, 0xed8796]);
-    pub const ROSE_PINE: Self = palette([0x232136, 0x2a273f, 0x44415a, 0xe0def4, 0x908caa, 0xea9a97, 0xc4a7e7, 0x9ccfd8, 0xf6c177, 0xeb6f92]);
-    pub const DAYFOX: Self = palette([0xf6f2ee, 0xe7dfd6, 0xc9bfb2, 0x3d2b5a, 0x645c6e, 0x2848a9, 0x6e33ce, 0x396847, 0xac5402, 0xa5222f]);
+    pub const TOKYO_NIGHT: Self = palette([0x1a1b26, 0x24283b, 0x3b4261, 0xc0caf5, 0x8c97c6, 0x7aa2f7, 0xbb9af7, 0x9ece6a, 0xe0af68, 0xf7768e]);
+    pub const CATPPUCCIN: Self = palette([0x24273a, 0x363a4f, 0x494d64, 0xcad3f5, 0xa5adcb, 0x8aadf4, 0xc6a0f6, 0xa6da95, 0xeed49f, 0xed8796]);
+    pub const ROSE_PINE: Self = palette([0x232136, 0x2a273f, 0x44415a, 0xe0def4, 0x9f9bb8, 0xea9a97, 0xc4a7e7, 0x9ccfd8, 0xf6c177, 0xeb6f92]);
+    pub const DAYFOX: Self = palette([0xf6f2ee, 0xe7dfd6, 0xc9bfb2, 0x3d2b5a, 0x554d60, 0x2848a9, 0x6e33ce, 0x396847, 0xac5402, 0xa5222f]);
     pub const MONO: Self = Self {
         bg: Color::Reset,
         surface: Color::Reset,
@@ -330,9 +332,12 @@ impl Theme {
         self.ink(self.palette.border)
     }
 
-    /// Unfilled part of a meter or gauge (palette `surface`, like Orbit).
+    /// Unfilled part of a meter or gauge: a quarter of the way from `border` to `muted`.
+    ///
+    /// Plain `surface` (Orbit's choice) measured 1.1–1.3:1 against `bg` and vanished in
+    /// screenshots. This mix stays quieter than any text but reaches at least 2.2:1.
     pub fn track(&self) -> Style {
-        self.ink(self.palette.surface)
+        self.ink(blend(self.palette.border, self.palette.muted, 0.25))
     }
 
     /// Positive / healthy reading.
@@ -455,6 +460,41 @@ impl Theme {
             .add_modifier(Modifier::BOLD | Modifier::REVERSED)
     }
 
+    /// Active tab colored by the admission verdict: red when blocked or during an
+    /// emergency, yellow on hold, accent when new jobs can start.
+    ///
+    /// Same encoding as [`Theme::active_tab`]: `fg = fill`, `bg = theme.bg`, `REVERSED`.
+    pub fn active_tab_for(&self, admission: AdmissionBannerState, emergency: bool) -> Style {
+        if self.is_mono() {
+            return self.heading().add_modifier(Modifier::REVERSED);
+        }
+        let fill = if admission == AdmissionBannerState::Blocked || emergency {
+            self.palette.red
+        } else if admission == AdmissionBannerState::Hold {
+            self.palette.yellow
+        } else {
+            self.palette.accent
+        };
+        Style::default()
+            .fg(fill)
+            .bg(self.palette.bg)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    }
+
+    /// Meter ink for a used fraction: green below 70 %, amber from 70 % to 100 %, and red
+    /// only above 100 % (over the limit). Bold body ink on `Mono`.
+    pub fn ratio_style(&self, ratio: f64) -> Style {
+        if ratio.is_finite() && ratio > 1.0 {
+            self.danger()
+        } else if ratio.is_finite() && ratio >= 0.70 {
+            self.hold()
+        } else if self.is_mono() {
+            self.body()
+        } else {
+            self.good()
+        }
+    }
+
     /// Whole-canvas fill style, `None` on `Mono` (terminal default stays visible).
     pub fn canvas(&self) -> Option<Style> {
         (!self.is_mono()).then(|| Style::default().fg(self.palette.text).bg(self.palette.bg))
@@ -531,6 +571,12 @@ mod tests {
             t.selected_row(),
             t.active_tab(false),
             t.active_tab(true),
+            t.active_tab_for(AdmissionBannerState::Allow, false),
+            t.active_tab_for(AdmissionBannerState::Hold, false),
+            t.active_tab_for(AdmissionBannerState::Blocked, true),
+            t.ratio_style(0.2),
+            t.ratio_style(0.9),
+            t.ratio_style(1.5),
             t.surface_bar(),
             t.panel_border(true, Some(AdmissionBannerState::Blocked)),
             t.panel_title(true, false),
@@ -555,6 +601,10 @@ mod tests {
                 t.rule(),
                 t.hold(),
                 t.danger(),
+                t.track(),
+                t.ratio_style(0.5),
+                t.ratio_style(0.91),
+                t.ratio_style(1.2),
             ] {
                 assert_eq!(s.bg, None, "{name:?}");
                 assert!(!s.add_modifier.contains(Modifier::DIM));
@@ -587,5 +637,67 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::REVERSED)
         );
+    }
+
+    fn luminance(c: Color) -> f64 {
+        let Color::Rgb(r, g, b) = c else {
+            panic!("not RGB: {c:?}")
+        };
+        let ch = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.039_28 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn tracks_are_visible_and_secondary_labels_meet_aa_on_bars() {
+        for name in ThemeName::ALL.into_iter().filter(|n| *n != ThemeName::Mono) {
+            let t = Theme::from_name(name, false);
+            let p = t.palette;
+            let track = t.track().fg.unwrap_or(Color::Reset);
+            let tc = contrast(track, p.bg);
+            assert!(tc >= 2.0, "{name:?} track {tc:.2}:1");
+            // The track stays quieter than secondary text.
+            assert!(contrast(p.muted, p.bg) > tc, "{name:?}");
+            let mc = contrast(p.muted, p.surface);
+            assert!(mc >= 4.5, "{name:?} muted on surface {mc:.2}:1");
+        }
+        assert_eq!(
+            Theme::new(ThemeProfile::Mono, false).track().fg,
+            Some(Color::Reset)
+        );
+    }
+
+    #[test]
+    fn active_tab_and_meters_follow_the_verdict() {
+        let t = Theme::new(ThemeProfile::Dark, false);
+        let p = t.palette;
+        let fill = |a, e| t.active_tab_for(a, e).fg;
+        assert_eq!(fill(AdmissionBannerState::Allow, false), Some(p.accent));
+        assert_eq!(fill(AdmissionBannerState::Hold, false), Some(p.yellow));
+        assert_eq!(fill(AdmissionBannerState::Blocked, false), Some(p.red));
+        assert_eq!(fill(AdmissionBannerState::Allow, true), Some(p.red));
+        for a in [AdmissionBannerState::Allow, AdmissionBannerState::Hold] {
+            let s = t.active_tab_for(a, false);
+            assert!(s.add_modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+            assert_eq!(s.bg, Some(p.bg));
+        }
+        assert_eq!(t.ratio_style(0.0).fg, Some(p.green));
+        assert_eq!(t.ratio_style(0.69).fg, Some(p.green));
+        assert_eq!(t.ratio_style(0.70).fg, Some(p.yellow));
+        assert_eq!(t.ratio_style(0.91).fg, Some(p.yellow));
+        assert_eq!(t.ratio_style(1.0).fg, Some(p.yellow));
+        assert_eq!(t.ratio_style(1.01).fg, Some(p.red));
+        assert_eq!(t.ratio_style(f64::NAN).fg, Some(p.green));
     }
 }

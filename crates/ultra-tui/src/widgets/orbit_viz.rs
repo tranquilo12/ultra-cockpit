@@ -1,5 +1,8 @@
 //! Orbit visualizations: Braille arc gauges, thin track meters and sub-cell history graphs.
 //!
+//! The default style (`ArcBraille`) follows Orbit: Braille for arcs and history graphs,
+//! thin `━`/`─` tracks for one-row meters. Dense Braille meters are an opt-in style.
+//!
 //! Every primitive:
 //! - clips to the buffer and accepts empty or off-screen areas;
 //! - treats NaN and out-of-range ratios as 0 or clamps them;
@@ -19,12 +22,13 @@ use crate::{Theme, theme::blend, truncate_cells};
 /// Operator-selectable look for meters and graphs (`g` key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VizStyle {
-    /// Braille arcs for gauges, Braille dots for meters and graphs.
+    /// Braille arcs for gauges and Braille graphs, thin `━`/`─` tracks for meters.
     #[default]
     ArcBraille,
     /// Eighth-block bars and block-column graphs.
     Blocks,
-    /// Thin `━`/`─` tracks and Braille graphs.
+    /// Braille-dot meters (`⣿`/`⡀`) and Braille graphs. The variant keeps its old name so
+    /// the public API stays the same; the operator sees the label `Dots`.
     Tracks,
 }
 
@@ -43,7 +47,7 @@ impl VizStyle {
         match self {
             Self::ArcBraille => "Arc",
             Self::Blocks => "Blocks",
-            Self::Tracks => "Tracks",
+            Self::Tracks => "Dots",
         }
     }
 }
@@ -84,7 +88,9 @@ fn ink(theme: &Theme, color: Color) -> Style {
 ///
 /// Uses a 16×4 Braille ring when the area allows, 12×3 when narrow, and falls back to a
 /// label row plus a horizontal track when `height < 3`, `width < 12`, or `--ascii`.
-/// Arc dots follow `theme.usage_ramp`; `accent_override` paints the fill one color.
+/// Arc dots blend green to yellow along the sweep. The value takes
+/// `theme.ratio_style(ratio)`, so a reading inside its limit is never red.
+/// `accent_override` paints the fill and the value one color.
 pub fn render_arc_gauge(
     buf: &mut Buffer,
     area: Rect,
@@ -99,7 +105,8 @@ pub fn render_arc_gauge(
         return;
     }
     let ratio = unit(ratio);
-    let tip = accent_override.unwrap_or_else(|| theme.usage_ramp(ratio));
+    let tip =
+        accent_override.unwrap_or_else(|| theme.ratio_style(ratio).fg.unwrap_or(Color::Reset));
     let (w, h) = if area.width >= 16 && area.height >= 4 {
         (16, 4)
     } else if area.width >= 12 && area.height >= 3 {
@@ -143,12 +150,22 @@ pub fn render_arc_gauge(
                 }
             }
             let (x, y) = (x0 + cx, area.y + cy);
-            if fill != 0 {
-                let color =
-                    accent_override.unwrap_or_else(|| theme.usage_ramp(ang_sum / n / 180.0));
-                put(buf, x, y, &braille(fill), ink(theme, color));
-            } else if rest != 0 && !theme.is_mono() {
-                put(buf, x, y, &braille(rest), track);
+            // A cell on the fill boundary keeps every ring dot, so the ring has no notch.
+            // The cell takes the color of the larger part.
+            let filled = fill != 0 && fill.count_ones() >= rest.count_ones();
+            if fill | rest != 0 {
+                let style = if filled {
+                    let color =
+                        // `usage_ramp` reaches yellow at 0.5: the arc never turns red.
+                        accent_override
+                            .unwrap_or_else(|| theme.usage_ramp(ang_sum / n / 360.0));
+                    ink(theme, color)
+                } else if theme.is_mono() {
+                    theme.body()
+                } else {
+                    track
+                };
+                put(buf, x, y, &braille(fill | rest), style);
             }
             empty[usize::from(cy)][usize::from(cx)] = fill == 0 && rest == 0;
         }
@@ -173,9 +190,16 @@ pub fn render_arc_gauge(
     } else {
         Style::default().fg(tip).add_modifier(Modifier::BOLD)
     };
+    // Orbit puts the label above the value. The 12×3 ring has only a 4-cell hollow on
+    // its middle row, so there the wider bottom row holds the label instead.
+    let (label_row, value_row) = if h >= 4 {
+        (h - 2, h - 1)
+    } else {
+        (h - 1, h - 2)
+    };
     let rows = [
-        (h - 2, value, value_style),
-        (h - 1, label, theme.secondary()),
+        (label_row, label, theme.secondary()),
+        (value_row, value, value_style),
     ];
     for (cy, text, style) in rows {
         let (s, e) = hollow(cy);
@@ -236,7 +260,7 @@ fn gauge_fallback(
             None,
             bar,
             theme.track(),
-            VizStyle::Tracks,
+            VizStyle::ArcBraille,
             ascii,
         );
         return;
@@ -262,7 +286,7 @@ fn gauge_fallback(
             None,
             bar,
             theme.track(),
-            VizStyle::Tracks,
+            VizStyle::ArcBraille,
             ascii,
         );
     }
@@ -270,8 +294,9 @@ fn gauge_fallback(
 
 /// One-row meter on the first row of `area`.
 ///
-/// - `Tracks`: `━` fill, `─` track. `ArcBraille`: `⣿` fill with eighth-step Braille tip,
-///   `⡀` track. `Blocks`: eighth-block fill, `─` track. `ascii_only`: `=` fill, `-` track.
+/// - `ArcBraille` (default): thin `━` fill, `─` track, as in Orbit. `Tracks` (`Dots`):
+///   `⣿` fill with eighth-step Braille tip, `⡀` track. `Blocks`: eighth-block fill, `─`
+///   track. `ascii_only`: `=` fill, `-` track.
 /// - `marker_ratio` draws a `│` (`|`) tick, such as a reserve floor or rate ceiling, in
 ///   `bar_style` plus bold.
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +318,7 @@ pub fn render_track_meter(
     let ratio = unit(ratio);
     let whole = |r: f64| ((r * f64::from(width)).round() as u16).min(width);
     match (ascii_only, viz) {
-        (true, _) | (false, VizStyle::Tracks) => {
+        (true, _) | (false, VizStyle::ArcBraille) => {
             let (fill, rest) = if ascii_only {
                 ("=", "-")
             } else {
@@ -312,7 +337,7 @@ pub fn render_track_meter(
         (false, viz) => {
             let (glyphs, empty) = match viz {
                 VizStyle::Blocks => (&H_EIGHTHS, "─"),
-                _ => (&BRAILLE_EIGHTHS, "⡀"),
+                VizStyle::Tracks | VizStyle::ArcBraille => (&BRAILLE_EIGHTHS, "⡀"),
             };
             let lit = (ratio * f64::from(width) * 8.0).round() as usize;
             for i in 0..width {
@@ -490,6 +515,7 @@ mod tests {
             assert_eq!(v, expected);
         }
         assert_eq!(VizStyle::ArcBraille.label(), "Arc");
+        assert_eq!(VizStyle::Tracks.label(), "Dots");
     }
 
     #[test]
@@ -511,16 +537,84 @@ mod tests {
             .filter(|c| c.fg != Color::Reset)
             .map(|c| c.fg)
             .collect();
-        assert!(lit.contains(&theme.palette.surface), "track present");
-        assert!(
-            lit.contains(&theme.usage_ramp(0.0)) || lit.iter().any(|c| *c != theme.palette.surface)
-        );
+        let track = theme.track().fg.unwrap_or(Color::Reset);
+        assert!(lit.contains(&track), "track present");
+        assert!(lit.iter().any(|c| *c != track), "fill present");
+        // Orbit order: the label sits above the value in the hollow.
+        let rows: Vec<_> = t.lines().collect();
+        assert!(rows[2].contains("Rate") && rows[3].contains("12.9"), "{t}");
 
         let mut narrow = Buffer::empty(Rect::new(0, 0, 13, 3));
         let area = narrow.area;
         render_arc_gauge(&mut narrow, area, "CU", 1.0, "99", None, &theme);
         let t = text(&narrow);
         assert!(t.contains("99"), "{t}");
+    }
+
+    /// Every dot of the ring, whatever the ratio: the union of fill and remainder.
+    fn ring_bits(buf: &Buffer) -> Vec<u32> {
+        buf.content
+            .iter()
+            .map(|c| {
+                c.symbol()
+                    .chars()
+                    .next()
+                    .map(|ch| ch as u32)
+                    .filter(|ch| (0x2800..=0x28ff).contains(ch))
+                    .map_or(0, |ch| ch - 0x2800)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arc_boundary_cells_keep_every_ring_dot_in_color_and_mono() {
+        for profile in [ThemeProfile::Dark, ThemeProfile::Mono] {
+            let theme = Theme::new(profile, false);
+            let full = {
+                let mut b = Buffer::empty(Rect::new(0, 0, 16, 4));
+                let area = b.area;
+                render_arc_gauge(&mut b, area, "", 1.0, "", None, &theme);
+                ring_bits(&b)
+            };
+            for ratio in [0.0, 0.13, 0.37, 0.5, 0.61, 0.9] {
+                let mut b = Buffer::empty(Rect::new(0, 0, 16, 4));
+                let area = b.area;
+                render_arc_gauge(&mut b, area, "", ratio, "", None, &theme);
+                // No notch: the ring is the same at every ratio.
+                assert_eq!(ring_bits(&b), full, "{profile:?} {ratio}\n{}", text(&b));
+                if profile == ThemeProfile::Mono {
+                    assert_mono(&b);
+                    if ratio > 0.0 {
+                        // Fill and remainder still differ, by weight instead of color.
+                        let bold = |c: &&ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
+                        let ring = b.content.iter().filter(|c| c.symbol() != " ");
+                        let (on, off): (Vec<_>, Vec<_>) = ring.partition(bold);
+                        assert!(!on.is_empty() && !off.is_empty(), "{ratio}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reading_inside_its_limit_never_paints_the_arc_red() {
+        let theme = Theme::new(ThemeProfile::Dark, false);
+        let p = theme.palette;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 16, 4));
+        let area = buf.area;
+        render_arc_gauge(&mut buf, area, "Rate", 0.91, "91%", None, &theme);
+        assert!(buf.content.iter().all(|c| c.fg != p.red), "{}", text(&buf));
+        let row: String = (0..16).map(|x| buf[(x, 3)].symbol()).collect();
+        let x = row
+            .find("91%")
+            .unwrap_or_else(|| panic!("value\n{}", text(&buf)));
+        let x = row[..x].chars().count() as u16;
+        assert_eq!(buf[(x, 3)].fg, p.yellow);
+        let mut low = Buffer::empty(Rect::new(0, 0, 16, 4));
+        render_arc_gauge(&mut low, area, "Rate", 0.3, "30%", None, &theme);
+        let row: String = (0..16).map(|x| low[(x, 3)].symbol()).collect();
+        let x = row[..row.find("30%").unwrap_or_default()].chars().count() as u16;
+        assert_eq!(low[(x, 3)].fg, p.green);
     }
 
     #[test]
@@ -605,7 +699,7 @@ mod tests {
             Some(0.8),
             style,
             style,
-            VizStyle::Tracks,
+            VizStyle::ArcBraille,
             false,
         );
         assert_eq!(text(&buf).trim_end(), "━━━━━───│─");
@@ -617,7 +711,7 @@ mod tests {
             None,
             style,
             style,
-            VizStyle::ArcBraille,
+            VizStyle::Tracks,
             false,
         );
         assert_eq!(text(&buf).trim_end(), "⣿⣿⣿⣿⣿⡇⡀⡀⡀⡀");
@@ -653,7 +747,7 @@ mod tests {
             Some(f64::NAN),
             style,
             style,
-            VizStyle::Tracks,
+            VizStyle::ArcBraille,
             false,
         );
         assert_eq!(text(&buf).trim_end(), "──────────");
@@ -665,7 +759,7 @@ mod tests {
             Some(-3.0),
             style,
             style,
-            VizStyle::Tracks,
+            VizStyle::ArcBraille,
             false,
         );
         assert_eq!(text(&buf).trim_end(), "│━━━━━━━━━");

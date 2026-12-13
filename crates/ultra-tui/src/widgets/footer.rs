@@ -16,7 +16,7 @@ pub fn help(p: &mut Panel<'_>, state: &AppState) {
         ("j / k", "Select a Home panel or a row"),
         ("Enter / i / Esc", "Open a panel, show details or return"),
         ("z", "Toggle full-screen panel zoom on Home"),
-        ("g", "Cycle meter & graph style (Arc / Blocks / Tracks)"),
+        ("g", "Cycle meter & graph style (Arc / Blocks / Dots)"),
         ("T", "Change the color theme"),
         ("/   5", "Search titles in this record"),
         ("p   w", "Compare GPU rates or read history"),
@@ -228,49 +228,46 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         p.shortcut(last, x, step, key);
     }
 
-    // Right-hand Orbit status badge: `[panel]  <theme> · <viz>`.
+    // Right-hand Orbit status: `[panel]  <theme> · <viz>` with `T Theme  g Viz` before
+    // it. When both do not fit, the keys carry the values: `T Tokyo Night  g Arc`.
+    let zoom_label = if state.focused_panel().is_none() {
+        ""
+    } else if state.zoomed().is_some() {
+        "z Restore"
+    } else {
+        "z Zoom"
+    };
+    let keys_end = 3 * step + 9;
+    let sep = t.glyphs.sep_dot;
+    let (theme_name, viz) = (t.name.label(), state.viz_style.label());
     let focus_tag = state
         .focused_panel()
         .unwrap_or(state.active_tab)
         .label()
         .to_lowercase();
-    let badge = if w >= 96 {
-        format!(
-            "[{focus_tag}]  {} {} {}",
-            t.name.label(),
-            t.glyphs.sep_dot,
-            state.viz_style.label()
-        )
-    } else if w >= 76 {
-        format!(
-            "{} {} {}",
-            t.name.label(),
-            t.glyphs.sep_dot,
-            state.viz_style.label()
-        )
-    } else {
-        String::new()
-    };
-    let badge_w = badge.width() as u16;
-    let badge_start = if badge_w > 0 {
-        p.right(last, w, badge_w, &badge, t.secondary());
-        w.saturating_sub(badge_w)
-    } else {
-        w
-    };
+    let wide = format!("[{focus_tag}]  {theme_name} {sep} {viz}");
+    let pair = [format!("T {theme_name}"), format!("g {viz}")];
+    let pair_w = (pair[0].width() + 2 + pair[1].width()) as u16;
+    // `T Theme` (7) and `g Viz` (5), each with a 2-cell gap.
+    let extras_w = 7 + 2 + 5 + 2;
 
-    // Fit Orbit view shortcuts (`T Theme`, `g Viz`, `z Zoom`) in the middle space on row `last`.
-    let mut cur_x = 3 * step + 9;
-    let zoom_label = if state.focused_panel().is_some() {
-        if state.zoomed().is_some() {
-            "z Restore"
+    let (badge_start, extras): (u16, &[&str]) =
+        if w >= 96 && keys_end + extras_w + wide.width() as u16 <= w {
+            p.right(last, w, wide.width() as u16, &wide, t.body());
+            (w - wide.width() as u16, &["T Theme", "g Viz", zoom_label])
+        } else if keys_end + pair_w <= w {
+            let x = w - pair_w;
+            p.shortcut(last, x, pair[0].width() as u16, &pair[0]);
+            let gx = x + pair[0].width() as u16 + 2;
+            p.shortcut(last, gx, pair[1].width() as u16, &pair[1]);
+            (x, &[zoom_label])
         } else {
-            "z Zoom"
-        }
-    } else {
-        ""
-    };
-    for extra in ["T Theme", "g Viz", zoom_label] {
+            (w, &["T Theme", "g Viz", zoom_label])
+        };
+
+    // Fit the remaining view shortcuts in the middle space on row `last`.
+    let mut cur_x = keys_end;
+    for extra in extras {
         if extra.is_empty() {
             continue;
         }

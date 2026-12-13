@@ -65,7 +65,18 @@ fn keeps_regular_weight(sym: &str) -> bool {
     }) && !sym.is_empty()
 }
 
+/// True for one Braille Patterns glyph (`U+2800..=U+28FF`).
+fn is_braille(sym: &str) -> bool {
+    let mut chars = sym.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if ('\u{2800}'..='\u{28FF}').contains(&c))
+}
+
 /// Convert a rendered `ratatui::Buffer` into an HTML `<pre>` block preserving exact cell styles.
+///
+/// A monospace font often has no Braille glyphs. The browser then uses a fallback font
+/// whose Braille advance is wider than one cell, and each row drifts right. Each Braille
+/// glyph therefore goes in its own `inline-block` box of exactly `1ch`, so a row keeps
+/// the same width as the terminal grid.
 pub fn buffer_to_html_preview(title: &str, buf: &Buffer, profile: ThemeProfile) -> String {
     let area = buf.area;
     let base_bg = color_to_css(Color::Reset, profile, true);
@@ -108,6 +119,16 @@ pub fn buffer_to_html_preview(title: &str, buf: &Buffer, profile: ThemeProfile) 
             }
             if cell.modifier.contains(Modifier::UNDERLINED) {
                 style.push_str("text-decoration:underline;")
+            }
+            if is_braille(sym) {
+                if !last.is_empty() {
+                    html.push_str("</span>");
+                    last.clear();
+                }
+                html.push_str(&format!(
+                    r#"<span style="display:inline-block;width:1ch;text-align:center;line-height:1;{style}">{sym}</span>"#
+                ));
+                continue;
             }
             if style != last {
                 if !last.is_empty() {
@@ -163,9 +184,44 @@ mod tests {
         buf.set_string(0, 0, "╭─╮╰╯⣿▊A", style);
         let html = buffer_to_html_preview("panel", &buf, ThemeProfile::Dark);
         assert!(html.contains("color:#7aa2f7;"), "{html}");
-        assert!(html.contains("╭─╮╰╯⣿▊"), "{html}");
+        assert!(html.contains("╭─╮╰╯</span>"), "{html}");
+        assert!(
+            html.contains(">⣿</span><span style=\"color:#7aa2f7;\">▊"),
+            "{html}"
+        );
         // Only the trailing letter is bold.
         assert_eq!(html.matches("font-weight:700;").count(), 1, "{html}");
         assert!(html.contains("font-weight:700;\">A"), "{html}");
+    }
+
+    #[test]
+    fn braille_glyphs_take_exactly_one_cell_in_the_browser() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
+        let ink = Style::default()
+            .fg(Color::Rgb(0x9e, 0xce, 0x6a))
+            .add_modifier(Modifier::BOLD);
+        buf.set_string(0, 0, "a⣿⡀", ink);
+        buf.set_string(3, 0, "⠁b", Style::default());
+        let html = buffer_to_html_preview("arc", &buf, ThemeProfile::Dark);
+        let cell = "display:inline-block;width:1ch;text-align:center;line-height:1;";
+        // Every Braille glyph has its own fixed-width box, colored ones and plain ones.
+        assert_eq!(html.matches(cell).count(), 3, "{html}");
+        assert!(
+            html.contains(&format!(r#"<span style="{cell}color:#9ece6a;">⣿</span>"#)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(r#"<span style="{cell}">⠁</span>b"#)),
+            "{html}"
+        );
+        // Braille stays regular weight; only the letter `a` is bold.
+        assert_eq!(html.matches("font-weight:700;").count(), 1, "{html}");
+        // The open run closes before a Braille box, so no span nests in another.
+        assert_eq!(
+            html.matches("<span").count(),
+            html.matches("</span>").count()
+        );
+        let mono = buffer_to_html_preview("arc", &buf, ThemeProfile::Mono);
+        assert_eq!(mono.matches(cell).count(), 3, "{mono}");
     }
 }

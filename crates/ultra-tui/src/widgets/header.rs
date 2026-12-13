@@ -4,6 +4,16 @@ use ultra_contract::{AdmissionBannerState, GateStatus, SocketEvidenceState};
 use ultra_domain::{AdmissionPolicy, LeaseState};
 use unicode_width::UnicodeWidthStr;
 
+/// Page key shown before each tab label on wide bars (`0 Home  J Jobs  1 Usage  2 System`).
+fn tab_key(tab: InspectorTab) -> &'static str {
+    match tab {
+        InspectorTab::Overview => "0",
+        InspectorTab::Jobs => "J",
+        InspectorTab::Budget => "1",
+        _ => "2",
+    }
+}
+
 pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     let t = p.theme;
     let w = p.w();
@@ -25,25 +35,6 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     };
     p.text(0, 6, 1, p.dot(), dot_style);
 
-    let gap = if w >= 104 { 3 } else { 2 };
-    let mut x = 9u16;
-    let mut active = None;
-    for tab in InspectorTab::PRIMARY {
-        let label = tab.label();
-        let len = label.len() as u16;
-        p.text(0, x, len, label, t.secondary());
-        if state.active_tab == tab {
-            active = Some((x, len));
-        }
-        x += len + gap;
-    }
-    let left_end = if !state.search_input_active {
-        p.shortcut(0, x, 8, "Tab Next");
-        x + 8
-    } else {
-        x
-    };
-
     let mode = match (state.demo, state.offline(), state.demo_scene) {
         (true, true, _) => "DEMO  OFFLINE".into(),
         (false, true, _) => "OFFLINE".into(),
@@ -61,12 +52,61 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     };
     let mode_w = mode.width() as u16;
     let end = w.saturating_sub(mode_w);
+    let summary = (!state.offline()).then(|| summary(state, t.glyphs.sep_dot));
+
+    // Tabs: `label` alone, or `key label` when the bar is wide and the summary still fits.
+    let gap = if w >= 104 { 3 } else { 2 };
+    let tab_end = |keyed: bool| -> u16 {
+        let labels: u16 = InspectorTab::PRIMARY
+            .iter()
+            .map(|tab| tab.label().len() as u16 + gap + if keyed { 2 } else { 0 })
+            .sum();
+        9 + labels + if state.search_input_active { 0 } else { 8 }
+    };
+    // Key hints never cost the summary: they appear only when the same text still fits.
+    let room_for = |keyed: bool| usize::from(end.saturating_sub(tab_end(keyed) + 4));
+    let keyed = w >= 104
+        && summary.as_ref().is_none_or(|s| {
+            let plain = room_for(false);
+            let shown = [&s.long, &s.short]
+                .into_iter()
+                .map(|text| text.width())
+                .find(|n| *n <= plain);
+            shown.is_none_or(|n| n <= room_for(true))
+        });
+
+    let mut x = 9u16;
+    let mut active = None;
+    for tab in InspectorTab::PRIMARY {
+        let label = tab.label();
+        let len = label.len() as u16;
+        let left = x;
+        if keyed {
+            p.text(0, x, 1, tab_key(tab), t.secondary());
+            x += 2;
+        }
+        p.text(0, x, len, label, t.body());
+        if state.active_tab == tab {
+            active = Some((left, x + len - left));
+        }
+        x += len + gap;
+    }
+    let left_end = if !state.search_input_active {
+        p.shortcut(0, x, 8, "Tab Next");
+        x + 8
+    } else {
+        x
+    };
+
     p.text(
         0,
         end,
         w.saturating_sub(end),
         &mode,
-        if state.offline() {
+        if state.offline() && t.is_mono() {
+            // `REVERSED` on row 0 marks only the active tab.
+            t.hold()
+        } else if state.offline() {
             p.focus
         } else {
             t.secondary()
@@ -74,54 +114,68 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     );
 
     // Keep a compact readout on every page. A missing or old balance is not current.
-    let s = &state.snapshot;
     let room = end.saturating_sub(left_end + 4);
-    if !state.offline() && room >= 6 {
-        let count = s
-            .active_leases
-            .iter()
-            .filter(|job| job.state.potentially_burning())
-            .count();
-        let mut summary = if s.reconciliation_pending
-            || state.missing_release()
-            || s.active_leases
-                .iter()
-                .any(|job| job.state == LeaseState::Unknown)
-        {
-            "Check jobs".to_owned()
-        } else if count == 1 {
-            "1 job".to_owned()
+    if let Some(summary) = summary
+        && room >= 6
+    {
+        let text = if summary.long.width() <= room as usize {
+            summary.long
         } else {
-            format!("{count} jobs")
+            summary.short
         };
-        if s.allowances.colab_balance_recorded
-            && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
-            && !s.settlement.awaiting_balance_refresh
-            && s.settlement.cooldown_remaining_s.is_none()
-        {
-            let balance = format!(
-                " {} {} CU left",
-                t.glyphs.sep_dot,
-                cu(s.allowances.colab_available_mcu)
-            );
-            if summary.width() + balance.width() <= room as usize {
-                summary.push_str(&balance);
-            }
-        }
-        if summary.width() <= room as usize {
-            p.right(0, end.saturating_sub(2), room, &summary, t.heading());
+        if text.width() <= room as usize {
+            p.right(0, end.saturating_sub(2), room, &text, t.heading());
         }
     }
 
+    // Blocked or emergency: red. Hold: yellow. Allow: accent. `REVERSED` marks the tab.
     if let Some((left, len)) = active {
         let slot = ratatui::layout::Rect::new(p.area.x + left - 1, p.area.y, len + 2, 1);
         p.buf.set_style(
             slot,
-            t.active_tab(
-                state.admission().0 != AdmissionBannerState::Allow || state.is_emergency_active(),
-            ),
+            t.active_tab_for(state.admission().0, state.is_emergency_active()),
         );
     }
+}
+
+struct Summary {
+    short: String,
+    long: String,
+}
+
+/// `2 jobs`, and with a current balance `2 jobs · 710 CU left`.
+fn summary(state: &AppState, sep: &str) -> Summary {
+    let s = &state.snapshot;
+    let count = s
+        .active_leases
+        .iter()
+        .filter(|job| job.state.potentially_burning())
+        .count();
+    let short = if s.reconciliation_pending
+        || state.missing_release()
+        || s.active_leases
+            .iter()
+            .any(|job| job.state == LeaseState::Unknown)
+    {
+        "Check jobs".to_owned()
+    } else if count == 1 {
+        "1 job".to_owned()
+    } else {
+        format!("{count} jobs")
+    };
+    let mut long = short.clone();
+    if s.allowances.colab_balance_recorded
+        && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
+        && !s.settlement.awaiting_balance_refresh
+        && s.settlement.cooldown_remaining_s.is_none()
+    {
+        long.push_str(&format!(
+            " {} {} CU left",
+            sep,
+            cu(s.allowances.colab_available_mcu)
+        ));
+    }
+    Summary { short, long }
 }
 
 pub struct Notice {
