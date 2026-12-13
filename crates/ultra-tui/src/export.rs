@@ -4,6 +4,8 @@
 //! underline, reversed) into a self-contained Edward Tufte HTML card so operators and
 //! automated QA can visually inspect exact `ratatui` frames in dark and light themes.
 
+use std::borrow::Cow;
+
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 
@@ -23,13 +25,15 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn color_to_css(color: Color, profile: ThemeProfile, is_bg: bool) -> &'static str {
-    match color {
+fn color_to_css(color: Color, profile: ThemeProfile, is_bg: bool) -> Cow<'static, str> {
+    let css = match color {
+        Color::Rgb(r, g, b) => return Cow::Owned(format!("#{r:02x}{g:02x}{b:02x}")),
+        // Reset matches each profile's default palette (Tokyo Night / Dayfox).
         Color::Reset => match (profile, is_bg) {
-            (ThemeProfile::Dark, false) => "#e6e4df",
-            (ThemeProfile::Dark, true) => "#141618",
-            (ThemeProfile::Light, false) => "#1f2328",
-            (ThemeProfile::Light, true) => "#faf8f4",
+            (ThemeProfile::Dark, false) => "#c0caf5",
+            (ThemeProfile::Dark, true) => "#1a1b26",
+            (ThemeProfile::Light, false) => "#3d2b5a",
+            (ThemeProfile::Light, true) => "#f6f2ee",
             (ThemeProfile::Mono, false) => "#e6e4df",
             (ThemeProfile::Mono, true) => "#141618",
         },
@@ -44,13 +48,21 @@ fn color_to_css(color: Color, profile: ThemeProfile, is_bg: bool) -> &'static st
         Color::Indexed(130) => "#9a5b13",
         Color::Indexed(203) => "#e06c64",
         Color::Indexed(124) => "#a82424",
-        _ => match (profile, is_bg) {
-            (ThemeProfile::Light, false) => "#1f2328",
-            (ThemeProfile::Light, true) => "#faf8f4",
-            (_, false) => "#e6e4df",
-            (_, true) => "#141618",
-        },
-    }
+        _ => return color_to_css(Color::Reset, profile, is_bg),
+    };
+    Cow::Borrowed(css)
+}
+
+/// Line, block and Braille glyphs carry their own weight. A bold fallback font can
+/// double their width and break the cell grid.
+fn keeps_regular_weight(sym: &str) -> bool {
+    sym.chars().all(|c| {
+        matches!(c as u32,
+            0x2500..=0x257F // Box Drawing
+            | 0x2580..=0x259F // Block Elements
+            | 0x2800..=0x28FF // Braille Patterns
+        )
+    }) && !sym.is_empty()
 }
 
 /// Convert a rendered `ratatui::Buffer` into an HTML `<pre>` block preserving exact cell styles.
@@ -91,7 +103,7 @@ pub fn buffer_to_html_preview(title: &str, buf: &Buffer, profile: ThemeProfile) 
                 style.push_str(&format!("background:{bg};"))
             }
             // The line weight is part of the glyph. A bold fallback can double its width.
-            if cell.modifier.contains(Modifier::BOLD) && !matches!(sym, "━" | "│" | "─") {
+            if cell.modifier.contains(Modifier::BOLD) && !keeps_regular_weight(sym) {
                 style.push_str("font-weight:700;")
             }
             if cell.modifier.contains(Modifier::UNDERLINED) {
@@ -139,5 +151,21 @@ mod tests {
         buf.set_string(0, 0, "文<&AB", Style::default());
         let html = buffer_to_html_preview("x", &buf, ThemeProfile::Mono);
         assert!(html.contains("文&lt;&amp;AB"));
+    }
+
+    #[test]
+    fn rgb_cells_export_as_hex_and_panel_glyphs_stay_regular_weight() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        let style = Style::default()
+            .fg(Color::Rgb(0x7a, 0xa2, 0xf7))
+            .bg(Color::Rgb(0x1a, 0x1b, 0x26))
+            .add_modifier(Modifier::BOLD);
+        buf.set_string(0, 0, "╭─╮╰╯⣿▊A", style);
+        let html = buffer_to_html_preview("panel", &buf, ThemeProfile::Dark);
+        assert!(html.contains("color:#7aa2f7;"), "{html}");
+        assert!(html.contains("╭─╮╰╯⣿▊"), "{html}");
+        // Only the trailing letter is bold.
+        assert_eq!(html.matches("font-weight:700;").count(), 1, "{html}");
+        assert!(html.contains("font-weight:700;\">A"), "{html}");
     }
 }

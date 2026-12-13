@@ -30,7 +30,9 @@ fn section(
         3,
         key,
         if selected {
-            t.active_tab(true)
+            t.active_tab(
+                state.is_emergency_active() || state.admission().0 != AdmissionBannerState::Allow,
+            )
         } else if state.admission().0 != AdmissionBannerState::Allow {
             t.secondary()
         } else {

@@ -2,6 +2,9 @@
 
 use ultra_contract::{AdmissionBannerState, CockpitSnapshot, KillOutcome, SocketEvidenceState};
 
+use crate::theme::ThemeName;
+use crate::widgets::VizStyle;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
     Overview,
@@ -110,6 +113,12 @@ pub struct AppState {
     pub kill_flow: KillFlowState,
     pub show_diagnostics: bool,
     pub status_notice: Option<String>,
+    /// Palette chosen at runtime with `T`. `None` keeps the launch theme.
+    pub theme_override: Option<ThemeName>,
+    /// Meter and graph look chosen with `g`.
+    pub viz_style: VizStyle,
+    /// Home panel shown full screen with `z`. Read it through `zoomed()`.
+    pub zoomed_panel: Option<InspectorTab>,
 }
 
 impl AppState {
@@ -132,6 +141,9 @@ impl AppState {
             kill_flow: KillFlowState::Normal,
             show_diagnostics: false,
             status_notice: None,
+            theme_override: None,
+            viz_style: VizStyle::default(),
+            zoomed_panel: None,
         };
         s.ensure_valid_selection();
         s
@@ -235,6 +247,13 @@ impl AppState {
         {
             self.home_focus = None;
         }
+        if self.offline()
+            || self
+                .zoomed_panel
+                .is_some_and(|tab| !self.home_panels().contains(&tab))
+        {
+            self.zoomed_panel = None;
+        }
         self.ensure_valid_selection();
     }
 
@@ -331,6 +350,22 @@ impl AppState {
 
     pub(crate) fn clear_panel(&mut self) {
         self.home_focus = None;
+        self.zoomed_panel = None;
+    }
+
+    /// The Home panel shown full screen, only while Home is visible and lists it.
+    pub fn zoomed(&self) -> Option<InspectorTab> {
+        self.zoomed_panel
+            .filter(|tab| self.on_dashboard() && self.home_panels().contains(tab))
+    }
+
+    /// `z` on Home: zoom the focused panel, or restore the grid when zoomed.
+    pub(crate) fn toggle_zoom(&mut self) {
+        self.zoomed_panel = if self.zoomed().is_some() {
+            None
+        } else {
+            self.focused_panel()
+        };
     }
 
     pub(crate) fn toggle_details(&mut self) {
@@ -506,6 +541,7 @@ impl AppState {
     }
 
     pub fn select_tab(&mut self, tab: InspectorTab) {
+        self.zoomed_panel = None;
         if tab == InspectorTab::Overview {
             self.clear_panel();
         }

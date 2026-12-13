@@ -27,6 +27,7 @@ pub fn help(p: &mut Panel<'_>, state: &AppState) {
         ("3   4", "Benchmarks or local checks"),
         ("d   r", "Run local checks or refresh data"),
         ("K", stop),
+        ("z   g   T", "Zoom a Home panel, chart style or theme"),
     ] {
         p.text(y, 0, 16, keys, t.heading());
         p.text(y, 17, p.w() - 17, label, t.body());

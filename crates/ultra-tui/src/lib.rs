@@ -17,5 +17,8 @@ pub use input::{UiAction, handle_key_event};
 pub use layout::{LayoutMode, choose_layout_mode};
 pub use sanitize::{sanitize_terminal_text, truncate_cells};
 pub use state::{AppState, FrozenKillTarget, InspectorTab, KillFlowState};
-pub use theme::{GlyphSet, Theme, ThemeProfile};
-pub use widgets::draw;
+pub use theme::{GlyphSet, Palette, Theme, ThemeName, ThemeProfile};
+pub use widgets::{
+    PanelSpec, VizStyle, draw, paint_backdrop, render_arc_gauge, render_braille_history,
+    render_history, render_panel, render_track_meter,
+};

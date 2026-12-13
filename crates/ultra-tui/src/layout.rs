@@ -39,8 +39,8 @@ pub(crate) fn viewport(mut area: Rect, width: Option<u16>) -> Rect {
 
 /// All pages share these bounds. Neither tab selection nor a height-only
 /// resize can change the side margins or the width of a row.
-pub const MAX_PAGE_WIDTH: u16 = 112;
-pub const MAX_PAGE_HEIGHT: u16 = 24;
+pub const MAX_PAGE_WIDTH: u16 = 144;
+pub const MAX_PAGE_HEIGHT: u16 = 44;
 
 pub fn page(area: Rect) -> Rect {
     let margin = if area.width < 80 { 1 } else { 2 };

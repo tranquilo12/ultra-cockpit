@@ -124,6 +124,10 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             state.ensure_valid_selection();
             UiAction::None
         }
+        KeyCode::Esc if state.zoomed().is_some() => {
+            state.zoomed_panel = None;
+            UiAction::None
+        }
         KeyCode::Esc if state.focused_panel().is_some() => {
             state.clear_panel();
             UiAction::None
@@ -210,6 +214,21 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> UiAction {
             } else {
                 state.move_selection(if forward { 1 } else { -1 });
             }
+            UiAction::None
+        }
+        KeyCode::Char('z') if state.on_dashboard() => {
+            state.toggle_zoom();
+            UiAction::None
+        }
+        KeyCode::Char('g') => {
+            state.viz_style = state.viz_style.cycle();
+            state.status_notice = Some(format!("Charts: {}", state.viz_style.label()));
+            UiAction::None
+        }
+        KeyCode::Char('T') => {
+            let next = state.theme_override.unwrap_or_default().next();
+            state.theme_override = Some(next);
+            state.status_notice = Some(format!("Theme: {}", next.label()));
             UiAction::None
         }
         KeyCode::Char('r') => {

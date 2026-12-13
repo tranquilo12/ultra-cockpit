@@ -89,7 +89,8 @@ enum Commands {
     Demo,
     /// Launch the interactive Edward Tufte Ratatui TUI (or export deterministic HTML preview).
     Tui {
-        /// Theme profile: dark, light, or mono (NO_COLOR forces mono).
+        /// Theme: tokyo-night (dark), catppuccin, rose-pine, dayfox (light), or mono.
+        /// NO_COLOR forces mono. Press T in the TUI to cycle.
         #[arg(long)]
         theme: Option<String>,
         /// Use pure ASCII borders and markers instead of Unicode box-drawing glyphs.
@@ -339,8 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             demo,
             export_html,
         } => {
-            let profile = ThemeProfile::from_name_and_env(theme.as_deref());
-            let tui_theme = Theme::new(profile, ascii);
+            let tui_theme = Theme::with_name_str(theme.as_deref(), ascii);
 
             if let Some(html_path) = export_html {
                 export_tui_visual_sheet(&html_path, ascii)?;
@@ -784,6 +784,8 @@ fn run_interactive_tui(
                 continue;
             }
         }
+        // `T` cycles from the launch palette, not from the default.
+        state.theme_override.get_or_insert(theme.name);
         match handle_key_event(state, key) {
             UiAction::Quit => break,
             UiAction::RefreshSnapshot => {

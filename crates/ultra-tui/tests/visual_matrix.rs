@@ -87,6 +87,14 @@ fn assert_tufte_cell_invariants(
                     !matches!(cell.fg, Color::Indexed(72 | 23 | 111 | 25)),
                     "{fixture_name}: normal accent leaked during emergency at ({x},{y})"
                 );
+                // The same rule for the RGB palettes: the accent is neither ink nor fill.
+                if profile != ThemeProfile::Mono {
+                    let accent = Theme::new(profile, false).palette.accent;
+                    assert!(
+                        cell.fg != accent && cell.bg != accent,
+                        "{fixture_name} ({profile:?}): RGB accent leaked during emergency at ({x},{y})"
+                    );
+                }
             }
             if cell.symbol().trim() != "" {
                 non_space_cells += 1;
@@ -1560,5 +1568,146 @@ fn system_shows_recorded_data_and_drops_service_readings_on_disconnect() {
         "710 CU left",
     ] {
         assert!(!offline.contains(fact), "{fact}\n{offline}");
+    }
+}
+
+#[test]
+fn color_themes_paint_every_visible_cell_and_mono_paints_none() {
+    use ultra_tui::ThemeName;
+    for (name, state) in all_eleven_fixtures() {
+        for (w, h) in [(64, 12), (80, 24), (120, 36), (160, 48), (40, 8)] {
+            for theme_name in ThemeName::ALL {
+                let theme = Theme::from_name(theme_name, false);
+                let buf = render_buf(&state, w, h, &theme);
+                // A wide glyph covers the next cell, which ratatui resets and terminals skip.
+                let mut hidden = 0;
+                for (i, cell) in buf.content.iter().enumerate() {
+                    if i % usize::from(w) == 0 {
+                        hidden = 0;
+                    }
+                    if hidden > 0 {
+                        hidden -= 1;
+                        continue;
+                    }
+                    hidden = unicode_width::UnicodeWidthStr::width(cell.symbol()).saturating_sub(1);
+                    if theme_name == ThemeName::Mono {
+                        assert_eq!(cell.bg, Color::Reset, "{name} {w}x{h} cell {i}");
+                    } else {
+                        assert_ne!(
+                            cell.bg,
+                            Color::Reset,
+                            "{name} {theme_name:?} {w}x{h} cell {i}"
+                        );
+                        assert_ne!(
+                            cell.fg,
+                            Color::Reset,
+                            "{name} {theme_name:?} {w}x{h} cell {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_key_cycles_palettes_without_contacting_the_daemon() {
+    use ultra_tui::ThemeName;
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    let base = Theme::new(ThemeProfile::Dark, false);
+    let original = st.snapshot.clone();
+    assert_eq!(render_buf(&st, 88, 22, &base)[(0, 0)].bg, base.palette.bg);
+    for expected in [
+        ThemeName::Catppuccin,
+        ThemeName::RosePine,
+        ThemeName::Dayfox,
+    ] {
+        assert_eq!(press(&mut st, KeyCode::Char('T')), UiAction::None);
+        assert_eq!(st.theme_override, Some(expected));
+        let buf = render_buf(&st, 88, 22, &base);
+        assert_eq!(buf[(0, 0)].bg, Theme::from_name(expected, false).palette.bg);
+        assert!(buffer_text(&buf).contains(expected.label()), "theme notice");
+    }
+    assert_eq!(press(&mut st, KeyCode::Char('T')), UiAction::None);
+    assert_eq!(st.theme_override, Some(ThemeName::Mono));
+    let mono = render_buf(&st, 88, 22, &base);
+    assert_tufte_cell_invariants("04", &mono, ThemeProfile::Mono, st.is_emergency_active());
+    assert_eq!(st.snapshot, original);
+}
+
+#[test]
+fn chart_and_zoom_keys_change_only_local_view_state() {
+    use ultra_tui::InspectorTab::{Jobs, Overview};
+    use ultra_tui::VizStyle;
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    assert_eq!(st.viz_style, VizStyle::ArcBraille);
+    for expected in [VizStyle::Blocks, VizStyle::Tracks, VizStyle::ArcBraille] {
+        assert_eq!(press(&mut st, KeyCode::Char('g')), UiAction::None);
+        assert_eq!(st.viz_style, expected);
+    }
+    // Without a focused panel, z does nothing.
+    press(&mut st, KeyCode::Char('z'));
+    assert_eq!(st.zoomed(), None);
+    press(&mut st, KeyCode::Char('j'));
+    press(&mut st, KeyCode::Char('z'));
+    assert_eq!(st.zoomed(), Some(Jobs));
+    assert_eq!(st.active_tab, Overview);
+    // Esc restores the grid first and keeps the panel focus.
+    press(&mut st, KeyCode::Esc);
+    assert_eq!(st.zoomed(), None);
+    assert!(overview_text(&st, 88, 22).contains("Enter Jobs"));
+    press(&mut st, KeyCode::Char('z'));
+    press(&mut st, KeyCode::Char('z'));
+    assert_eq!(st.zoomed(), None);
+    // Leaving Home or losing the connection drops the zoom.
+    press(&mut st, KeyCode::Char('z'));
+    press(&mut st, KeyCode::Char('1'));
+    assert_eq!(st.zoomed_panel, None);
+    press(&mut st, KeyCode::Char('0'));
+    press(&mut st, KeyCode::Char('j'));
+    press(&mut st, KeyCode::Char('z'));
+    st.disconnected = true;
+    assert_eq!(st.zoomed(), None);
+    // Enter still opens the focused page.
+    st.disconnected = false;
+    press(&mut st, KeyCode::Esc);
+    press(&mut st, KeyCode::Enter);
+    assert_eq!(st.active_tab, Jobs);
+}
+
+#[test]
+fn view_keys_are_text_in_search_and_ignored_in_stop_confirmation() {
+    use ultra_tui::VizStyle;
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    press(&mut st, KeyCode::Char('/'));
+    for c in ['g', 'T', 'z'] {
+        press(&mut st, KeyCode::Char(c));
+    }
+    assert_eq!(st.search_buffer, "gTz");
+    assert_eq!(
+        (st.viz_style, st.theme_override),
+        (VizStyle::ArcBraille, None)
+    );
+    press(&mut st, KeyCode::Esc);
+    press(&mut st, KeyCode::Char('K'));
+    assert!(matches!(st.kill_flow, KillFlowState::ConfirmTarget(_)));
+    for c in ['g', 'T', 'z'] {
+        assert_eq!(press(&mut st, KeyCode::Char(c)), UiAction::None);
+    }
+    assert!(matches!(st.kill_flow, KillFlowState::ConfirmTarget(_)));
+    assert_eq!(
+        (st.viz_style, st.theme_override),
+        (VizStyle::ArcBraille, None)
+    );
+}
+
+#[test]
+fn ascii_frames_stay_ascii_in_every_palette() {
+    use ultra_tui::ThemeName;
+    for (name, state) in all_eleven_fixtures() {
+        for theme_name in ThemeName::ALL {
+            let buf = render_buf(&state, 120, 36, &Theme::from_name(theme_name, true));
+            assert!(buffer_text(&buf).is_ascii(), "{name} {theme_name:?}");
+        }
     }
 }

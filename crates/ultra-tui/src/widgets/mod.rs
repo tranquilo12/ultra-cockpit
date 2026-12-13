@@ -1,5 +1,6 @@
 mod allowances;
 mod checks;
+pub mod chrome;
 mod dashboard;
 mod focus;
 mod footer;
@@ -7,6 +8,12 @@ mod header;
 mod inspector;
 mod kill_modal;
 mod leases;
+pub mod orbit_viz;
+
+pub use chrome::{PanelSpec, paint_backdrop, render_panel};
+pub use orbit_viz::{
+    VizStyle, render_arc_gauge, render_braille_history, render_history, render_track_meter,
+};
 
 use crate::{
     AppState, InspectorTab, KillFlowState, Theme,
@@ -158,6 +165,8 @@ pub fn draw_no_record(
     width: Option<u16>,
 ) {
     let mut area = layout::viewport(frame.area(), width);
+    // Paint only the visible viewport: a clipped client must match a native terminal.
+    paint_backdrop(frame.buffer_mut(), area, theme);
     if layout::fits(area.width, area.height) {
         area = page(area);
     }
@@ -216,6 +225,8 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
     if area.is_empty() {
         return;
     }
+    let theme = &theme.with_override(state.theme_override);
+    paint_backdrop(frame.buffer_mut(), area, theme);
     let focus = if state.is_emergency_active() || state.admission().0 != AdmissionBannerState::Allow
     {
         theme.hold()
