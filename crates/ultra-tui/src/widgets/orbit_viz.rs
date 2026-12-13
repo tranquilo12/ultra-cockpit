@@ -75,6 +75,15 @@ fn braille(bits: u8) -> String {
         .to_string()
 }
 
+/// Light Mono stipple of a ring cell: dots 1, 4 and 7 (`0x49`), else its lowest dot.
+/// The result is a non-empty subset of `bits` whenever `bits` is non-empty.
+fn stipple(bits: u8) -> u8 {
+    match bits & 0x49 {
+        0 => bits.isolate_lowest_one(),
+        sparse => sparse,
+    }
+}
+
 /// Foreground style for a computed color. `Mono` gets bold default ink instead.
 fn ink(theme: &Theme, color: Color) -> Style {
     if theme.is_mono() {
@@ -165,7 +174,14 @@ pub fn render_arc_gauge(
                 } else {
                     track
                 };
-                put(buf, x, y, &braille(fill | rest), style);
+                // Mono has no color, and HTML exports never bold Braille. A sparse stipple
+                // keeps the unfilled track lighter than the dense fill in both outputs.
+                let bits = if theme.is_mono() && !filled {
+                    stipple(fill | rest)
+                } else {
+                    fill | rest
+                };
+                put(buf, x, y, &braille(bits), style);
             }
             empty[usize::from(cy)][usize::from(cx)] = fill == 0 && rest == 0;
         }
@@ -580,8 +596,21 @@ mod tests {
                 let mut b = Buffer::empty(Rect::new(0, 0, 16, 4));
                 let area = b.area;
                 render_arc_gauge(&mut b, area, "", ratio, "", None, &theme);
-                // No notch: the ring is the same at every ratio.
-                assert_eq!(ring_bits(&b), full, "{profile:?} {ratio}\n{}", text(&b));
+                let bits = ring_bits(&b);
+                if profile == ThemeProfile::Mono {
+                    // No notch: every ring cell keeps at least one of its own dots, and the
+                    // filled (bold) cells keep all of them.
+                    for ((cell, got), want) in b.content.iter().zip(&bits).zip(&full) {
+                        assert_eq!(got & !want, 0, "{ratio}\n{}", text(&b));
+                        assert_eq!(*got != 0, *want != 0, "{ratio}\n{}", text(&b));
+                        if cell.modifier.contains(Modifier::BOLD) {
+                            assert_eq!(got, want, "{ratio}\n{}", text(&b));
+                        }
+                    }
+                } else {
+                    // No notch: the ring is the same at every ratio.
+                    assert_eq!(bits, full, "{profile:?} {ratio}\n{}", text(&b));
+                }
                 if profile == ThemeProfile::Mono {
                     assert_mono(&b);
                     if ratio > 0.0 {
@@ -594,6 +623,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mono_arc_fill_is_denser_than_its_unfilled_track() {
+        let theme = Theme::new(ThemeProfile::Mono, false);
+        for ratio in [0.25, 0.5, 0.77] {
+            let mut b = Buffer::empty(Rect::new(0, 0, 16, 4));
+            let area = b.area;
+            render_arc_gauge(&mut b, area, "", ratio, "", None, &theme);
+            assert_mono(&b);
+            let bits = ring_bits(&b);
+            let (mut on, mut off) = (Vec::new(), Vec::new());
+            for (cell, n) in b.content.iter().zip(&bits) {
+                if *n == 0 {
+                    continue;
+                }
+                let dots = f64::from(n.count_ones());
+                if cell.modifier.contains(Modifier::BOLD) {
+                    on.push(dots);
+                } else {
+                    off.push(dots);
+                    // An unfilled cell never shows more than the three stipple dots.
+                    assert!(dots <= 3.0, "{ratio}\n{}", text(&b));
+                }
+            }
+            assert!(!on.is_empty() && !off.is_empty(), "{ratio}\n{}", text(&b));
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            assert!(
+                mean(&on) > mean(&off),
+                "{ratio}: fill {:.2} dots, track {:.2} dots\n{}",
+                mean(&on),
+                mean(&off),
+                text(&b)
+            );
+        }
+        assert_eq!(stipple(0xff), 0x49);
+        assert_eq!(stipple(0x06), 0x02);
+        assert_eq!(stipple(0), 0);
     }
 
     #[test]

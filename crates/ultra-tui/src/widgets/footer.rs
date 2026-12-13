@@ -220,18 +220,39 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     p.fill_surface_row(last);
 
     let step = (w / 4).min(15);
-    for (i, (action, key)) in local.into_iter().zip(keys).enumerate() {
-        let x = i as u16 * step;
-        if notice.is_none() {
-            p.shortcut(first, x, step, action);
+    for (i, key) in keys.into_iter().enumerate() {
+        p.shortcut(last, i as u16 * step, step, key);
+    }
+    // Jobs, and any row without a gap, keeps the 4-slot grid of the global keys. Other
+    // rows pack their shortcuts left to right with a 3-cell gap, so no empty slot remains.
+    if notice.is_none() {
+        let grid = state.active_tab == InspectorTab::Jobs || local.iter().all(|a| !a.is_empty());
+        let mut x = 0u16;
+        for (i, action) in local.into_iter().enumerate() {
+            if grid {
+                p.shortcut(first, i as u16 * step, step, action);
+            } else if !action.is_empty() {
+                let aw = action.width() as u16;
+                p.shortcut(first, x, aw.min(w.saturating_sub(x)), action);
+                x = x.saturating_add(aw + 3);
+            }
         }
-        p.shortcut(last, x, step, key);
     }
 
     // Right-hand Orbit status: `[panel]  <theme> · <viz>` with `T Theme  g Viz` before
     // it. When both do not fit, the keys carry the values: `T Tokyo Night  g Arc`.
+    // Home without a focused panel: teach the zoom key early (`j/k Panels` sits above it).
+    // `w` is the page width: 104 cells on a 108-column terminal.
     let zoom_label = if state.focused_panel().is_none() {
-        ""
+        if state.active_tab == InspectorTab::Overview
+            && !state.show_diagnostics
+            && !state.offline()
+            && w >= 104
+        {
+            "z Zoom"
+        } else {
+            ""
+        }
     } else if state.zoomed().is_some() {
         "z Restore"
     } else {

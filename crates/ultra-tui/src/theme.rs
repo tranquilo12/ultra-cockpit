@@ -332,12 +332,13 @@ impl Theme {
         self.ink(self.palette.border)
     }
 
-    /// Unfilled part of a meter or gauge: a quarter of the way from `border` to `muted`.
+    /// Unfilled part of a meter or gauge: 40 % of the way from `border` to `muted`.
     ///
     /// Plain `surface` (Orbit's choice) measured 1.1–1.3:1 against `bg` and vanished in
-    /// screenshots. This mix stays quieter than any text but reaches at least 2.2:1.
+    /// screenshots. Thin antialiased `─` tracks also faded at a 25 % mix. This mix stays
+    /// quieter than any secondary text but reaches at least 2.2:1 on `bg`.
     pub fn track(&self) -> Style {
-        self.ink(blend(self.palette.border, self.palette.muted, 0.25))
+        self.ink(blend(self.palette.border, self.palette.muted, 0.40))
     }
 
     /// Positive / healthy reading.
@@ -666,11 +667,11 @@ mod tests {
             let p = t.palette;
             let track = t.track().fg.unwrap_or(Color::Reset);
             let tc = contrast(track, p.bg);
-            assert!(tc >= 2.0, "{name:?} track {tc:.2}:1");
+            assert!(tc >= 2.2, "{name:?} track {tc:.2}:1");
             // The track stays quieter than secondary text.
             assert!(contrast(p.muted, p.bg) > tc, "{name:?}");
             let mc = contrast(p.muted, p.surface);
-            assert!(mc >= 4.5, "{name:?} muted on surface {mc:.2}:1");
+            assert!(mc >= 5.0, "{name:?} muted on surface {mc:.2}:1");
         }
         assert_eq!(
             Theme::new(ThemeProfile::Mono, false).track().fg,

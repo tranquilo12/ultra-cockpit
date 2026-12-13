@@ -164,11 +164,7 @@ fn summary(state: &AppState, sep: &str) -> Summary {
         format!("{count} jobs")
     };
     let mut long = short.clone();
-    if s.allowances.colab_balance_recorded
-        && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
-        && !s.settlement.awaiting_balance_refresh
-        && s.settlement.cooldown_remaining_s.is_none()
-    {
+    if super::balance_is_current(state) {
         long.push_str(&format!(
             " {} {} CU left",
             sep,

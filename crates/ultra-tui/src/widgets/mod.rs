@@ -21,8 +21,8 @@ use crate::{
     truncate_cells,
 };
 use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style};
-use ultra_contract::AdmissionBannerState;
-use ultra_domain::MilliCu;
+use ultra_contract::{AdmissionBannerState, GateStatus, SocketEvidenceState};
+use ultra_domain::{AdmissionPolicy, MilliCu};
 use unicode_width::UnicodeWidthStr;
 
 /// Only these methods write cells. All strings, including local event text, use
@@ -157,7 +157,8 @@ impl Panel<'_> {
             self.buf.set_style(band, self.theme.selected_row());
         }
     }
-    /// `key action`: bold key, body-ink action (legible on the raised bars).
+    /// `key action`: bold body-ink key, `secondary` action. The muted action ink still
+    /// reaches 5:1 on the raised bars, so the key tokens stand out at a glance.
     fn shortcut(&mut self, y: u16, x: u16, width: u16, label: &str) {
         let Some((key, action)) = label.split_once(' ') else {
             return;
@@ -169,7 +170,7 @@ impl Panel<'_> {
             x + offset,
             width.saturating_sub(offset),
             action,
-            self.theme.body(),
+            self.theme.secondary(),
         );
     }
 }
@@ -479,6 +480,76 @@ pub(super) fn colab_cushion_gauge(
     (ratio.clamp(0.0, 1.0), label, Some(color))
 }
 
+/// True when the recorded Colab balance is current: recorded, younger than the admission
+/// policy limit, and not waiting on a settlement refresh or cooldown.
+///
+/// The header and every balance widget share this one predicate.
+pub(super) fn balance_is_current(state: &AppState) -> bool {
+    let s = &state.snapshot;
+    s.allowances.colab_balance_recorded
+        && s.ledger_age_s <= AdmissionPolicy::default().max_balance_age_s.0
+        && !s.settlement.awaiting_balance_refresh
+        && s.settlement.cooldown_remaining_s.is_none()
+}
+
+/// Severity of the local checks, shared by check panels, progress bars and status labels.
+///
+/// `Blocked` (red) for a socket violation, a failed check, or a blocked verdict while any
+/// check is open. `Hold` (yellow) while any check is missing or not passed, or the network
+/// evidence is not `Pass`. `None` when all 12 checks passed and the network is checked.
+// Worker 2 wires the callers in; until then only the tests call it.
+#[allow(dead_code)]
+pub(super) fn checks_severity(state: &AppState) -> Option<AdmissionBannerState> {
+    let s = &state.snapshot;
+    let open = !state.complete_checks()
+        || s.gates.iter().any(|g| g.status != GateStatus::Pass)
+        || s.colab_socket_evidence != SocketEvidenceState::Pass;
+    if s.colab_socket_evidence == SocketEvidenceState::Violation
+        || s.gates.iter().any(|g| g.status == GateStatus::Fail)
+        || (open && state.admission().0 == AdmissionBannerState::Blocked)
+    {
+        Some(AdmissionBannerState::Blocked)
+    } else if open {
+        Some(AdmissionBannerState::Hold)
+    } else {
+        None
+    }
+}
+
+/// Colab balance gauge `(arc_fill, label, accent_override)`.
+///
+/// The fill is `available / active cap`, the same direction as the floor-tick meter, and
+/// the label is the balance left (`"710 CU"`). A balance that is not current shows
+/// `"Stale"` with an empty yellow arc, never a green reading. Red at or below the floor,
+/// yellow when a quarter or less of the span above the floor is left, else green.
+// Worker 2 swaps the callers of `colab_cushion_gauge` to this helper.
+#[allow(dead_code)]
+pub(super) fn colab_balance_gauge(
+    state: &AppState,
+    theme: &Theme,
+) -> (f64, String, Option<ratatui::style::Color>) {
+    let a = &state.snapshot.allowances;
+    if !a.colab_balance_recorded {
+        return (0.0, "--".into(), Some(theme.palette.muted));
+    }
+    if !balance_is_current(state) {
+        return (0.0, "Stale".into(), Some(theme.palette.yellow));
+    }
+    let label = format!("{} CU", cu(a.colab_available_mcu));
+    let cap = a.colab_active_cap_mcu.0;
+    let ratio = raw_ratio(a.colab_available_mcu.0, cap).unwrap_or(0.0);
+    let span = cap.saturating_sub(a.colab_floor_mcu.0);
+    let free = a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0);
+    let color = if a.colab_available_mcu <= a.colab_floor_mcu {
+        theme.palette.red
+    } else if span <= 0 || free as f64 <= span as f64 * 0.25 {
+        theme.palette.yellow
+    } else {
+        theme.palette.green
+    };
+    (ratio.clamp(0.0, 1.0), label, Some(color))
+}
+
 fn sample_age(label: &str) -> String {
     let Some((digits, unit)) = label.split_at_checked(label.len().saturating_sub(1)) else {
         return "Age unknown".into();
@@ -598,6 +669,90 @@ mod tests {
         }
         let wide = rows(&frame(&st, 120, 36, &theme));
         assert!(wide[1].contains("New jobs must wait · Measure Colab usage for 10 minutes."));
+    }
+
+    fn sample(name: &str) -> AppState {
+        fixtures::demo(name).unwrap_or_else(|| panic!("missing demo {name}"))
+    }
+
+    #[test]
+    fn checks_severity_is_red_for_blocked_samples_and_clear_when_all_pass() {
+        // 03 is blocked by a stale check, 05 by a network violation: both are red.
+        for name in ["03", "05"] {
+            assert_eq!(
+                checks_severity(&sample(name)),
+                Some(AdmissionBannerState::Blocked),
+                "{name}"
+            );
+        }
+        // 04 is the "12 of 12 checks passed" sample.
+        let st = sample("04");
+        assert_eq!(checks_severity(&st), None);
+        let mut open = st.clone();
+        open.snapshot.colab_socket_evidence = SocketEvidenceState::Unknown;
+        if open.admission().0 != AdmissionBannerState::Blocked {
+            assert_eq!(checks_severity(&open), Some(AdmissionBannerState::Hold));
+        }
+        open.snapshot.colab_socket_evidence = SocketEvidenceState::Violation;
+        assert_eq!(checks_severity(&open), Some(AdmissionBannerState::Blocked));
+    }
+
+    #[test]
+    fn colab_balance_gauge_reads_cu_left_and_never_shows_a_stale_balance_as_green() {
+        let theme = Theme::new(ThemeProfile::Dark, false);
+        let p = theme.palette;
+        let st = sample("04");
+        assert!(balance_is_current(&st));
+        let (fill, label, color) = colab_balance_gauge(&st, &theme);
+        assert_eq!(label, "710 CU");
+        assert!((fill - 710.0 / 920.0).abs() < 1e-9, "{fill}");
+        assert_eq!(color, Some(p.green));
+
+        let stale = sample("08");
+        assert!(!balance_is_current(&stale));
+        assert_eq!(
+            colab_balance_gauge(&stale, &theme),
+            (0.0, "Stale".into(), Some(p.yellow))
+        );
+
+        let mut none = st.clone();
+        none.snapshot.allowances.colab_balance_recorded = false;
+        assert_eq!(
+            colab_balance_gauge(&none, &theme),
+            (0.0, "--".into(), Some(p.muted))
+        );
+
+        let mut low = st.clone();
+        let a = &mut low.snapshot.allowances;
+        a.colab_available_mcu = a.colab_floor_mcu;
+        assert_eq!(colab_balance_gauge(&low, &theme).2, Some(p.red));
+        let a = &mut low.snapshot.allowances;
+        a.colab_available_mcu = MilliCu(a.colab_floor_mcu.0 + 1);
+        assert_eq!(colab_balance_gauge(&low, &theme).2, Some(p.yellow));
+    }
+
+    #[test]
+    fn footer_teaches_zoom_on_home_and_packs_rows_without_gaps() {
+        let theme = Theme::new(ThemeProfile::Dark, false);
+        for (w, h) in [(108, 26), (120, 36)] {
+            let st = sample("04");
+            assert!(st.focused_panel().is_none());
+            let r = rows(&frame(&st, w, h, &theme));
+            let last = r.last().unwrap_or_else(|| panic!("missing footer"));
+            assert!(last.contains("z Zoom") && last.contains("q Quit"), "{last}");
+            for tab in [InspectorTab::Budget, InspectorTab::Gates] {
+                let mut st = sample("04");
+                st.select_tab(tab);
+                let r = rows(&frame(&st, w, h, &theme));
+                let first = r[r.len() - 2].trim();
+                assert!(first.contains("Esc Back"), "{tab:?} {first}");
+                // Packed: no empty slot between two shortcuts.
+                assert!(!first.contains("     "), "{tab:?} {w}x{h}: |{first}|");
+            }
+        }
+        // Too narrow for the cue: the theme and viz values keep their place.
+        let r = rows(&frame(&sample("04"), 88, 22, &theme));
+        assert!(!r[r.len() - 1].contains("z Zoom"), "{}", r[r.len() - 1]);
     }
 
     #[test]
