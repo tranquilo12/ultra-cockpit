@@ -1371,27 +1371,18 @@ fn switching_tabs_keeps_the_same_frame_and_global_keys() {
                     let keys = ["r Refresh", "K Stop all", "? Help", "q Quit"]
                         .map(|key| commands.find(key));
                     assert!(keys.iter().all(Option::is_some), "{text}");
-                    let rule = if height >= 14 {
-                        text.lines().nth(row - 2).unwrap_or_default()
-                    } else {
-                        ""
-                    };
-                    let frame = (header.to_owned(), row, keys, rule.to_owned());
+                    let frame = (header.to_owned(), row, keys);
                     assert_eq!(
                         reference.get_or_insert_with(|| frame.clone()),
                         &frame,
                         "{width}x{height} {tab:?} details={details}"
                     );
                     if height >= 14 {
-                        let left = header.find("Home").unwrap_or_default();
-                        let right = header.trim_end().len();
-                        assert_eq!(rule.trim(), "─".repeat(right - left), "{text}");
+                        let right = unicode_width::UnicodeWidthStr::width(header.trim_end());
                         assert!(
-                            text.lines()
-                                .all(
-                                    |line| unicode_width::UnicodeWidthStr::width(line.trim_end())
-                                        <= right
-                                ),
+                            text.lines().all(|line| {
+                                unicode_width::UnicodeWidthStr::width(line.trim_end()) <= right
+                            }),
                             "{text}"
                         );
                     }
@@ -1420,11 +1411,12 @@ fn the_budget_and_system_summary_use_the_same_right_edge_as_home() {
         ] {
             press(&mut st, KeyCode::Char(key));
             let text = overview_text(&st, w, h);
-            let edge = text.lines().next().unwrap_or_default().trim_end().len();
+            let edge =
+                unicode_width::UnicodeWidthStr::width(text.lines().next().unwrap_or_default().trim_end());
             let line = text
                 .lines()
-                .find(|l| l.trim_end().ends_with(label))
-                .unwrap_or_else(|| panic!("Missing {label} at {w}x{h}\n{text}"));
+                .find(|l| l.contains(label) && (l.trim_end().ends_with('╮') || l.trim_end().ends_with('│')))
+                .unwrap_or_else(|| panic!("Missing framed {label} at {w}x{h}\n{text}"));
             assert_eq!(
                 unicode_width::UnicodeWidthStr::width(line.trim_end()),
                 edge,
@@ -1517,7 +1509,8 @@ fn the_active_tab_and_selected_job_have_unambiguous_focus() {
             .position(|l| l.contains(selection))
             .unwrap_or_else(|| panic!("missing {selection}")) as u16;
         assert_ne!(buf[(4, y)].bg, Color::Reset);
-        for x in 2..86 {
+        // Selected row highlight spans the full interior of the rounded Jobs panel.
+        for x in 3..85 {
             assert_eq!(buf[(x, y)].bg, buf[(4, y)].bg);
         }
         press(&mut st, KeyCode::Down);
@@ -1718,4 +1711,92 @@ fn ascii_frames_stay_ascii_in_every_palette() {
             assert!(buffer_text(&buf).is_ascii(), "{name} {theme_name:?}");
         }
     }
+}
+
+#[test]
+fn orbit_panels_use_rounded_borders_and_ascii_fallback() {
+    use ultra_tui::{InspectorTab, ThemeName};
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    for tab in InspectorTab::PRIMARY {
+        st.select_tab(tab);
+        let unicode_buf = render_buf(&st, 120, 36, &Theme::from_name(ThemeName::TokyoNight, false));
+        let unicode_txt = buffer_text(&unicode_buf);
+        for corner in ['╭', '╮', '╰', '╯'] {
+            assert!(
+                unicode_txt.contains(corner),
+                "{tab:?}: missing Orbit rounded corner {corner}\n{unicode_txt}"
+            );
+        }
+        let ascii_buf = render_buf(&st, 120, 36, &Theme::from_name(ThemeName::TokyoNight, true));
+        let ascii_txt = buffer_text(&ascii_buf);
+        assert!(ascii_txt.is_ascii(), "{tab:?}: non-ASCII leaked\n{ascii_txt}");
+        assert!(ascii_txt.contains("+-"), "{tab:?}: missing ASCII panel corner\n{ascii_txt}");
+        for corner in ['╭', '╮', '╰', '╯'] {
+            assert!(!ascii_txt.contains(corner), "{tab:?}: Unicode corner leaked in ASCII mode");
+        }
+    }
+}
+
+#[test]
+fn zoom_key_toggles_fullscreen_panel_and_esc_restores() {
+    use ultra_tui::ThemeName;
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+
+    // Focus the Jobs panel on Home and zoom it full-screen.
+    press(&mut st, KeyCode::Char('j'));
+    let mosaic = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(mosaic.contains("Colab jobs") && mosaic.contains("Budget") && mosaic.contains("Recent activity"));
+
+    press(&mut st, KeyCode::Char('z'));
+    let zoomed_jobs = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(zoomed_jobs.contains("Colab jobs") && zoomed_jobs.contains("[z] Restore"));
+    assert!(zoomed_jobs.contains("l-gpu-01"), "zoomed Jobs should reveal full lease detail\n{zoomed_jobs}");
+    assert!(!zoomed_jobs.contains("Recent activity"), "zoomed view should show only the focused panel\n{zoomed_jobs}");
+
+    // Moving focus while zoomed switches the zoomed panel to Budget.
+    press(&mut st, KeyCode::Char('j'));
+    let zoomed_budget = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(zoomed_budget.contains("Budget") && zoomed_budget.contains("Top projects"));
+    assert!(!zoomed_budget.contains("l-gpu-01"));
+
+    // Esc restores the multi-panel mosaic while keeping panel focus.
+    press(&mut st, KeyCode::Esc);
+    let restored = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(restored.contains("Colab jobs") && restored.contains("Budget") && restored.contains("Recent activity"));
+    assert!(restored.contains("Enter Usage"));
+}
+
+#[test]
+fn viz_style_key_changes_rendered_meters_and_graphs() {
+    use ultra_tui::{ThemeName, VizStyle};
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("sample 04"));
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+
+    assert_eq!(st.viz_style, VizStyle::ArcBraille);
+    let arc_txt = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(
+        arc_txt.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
+        "ArcBraille mode should render Braille arcs and meters\n{arc_txt}"
+    );
+    assert!(arc_txt.contains("Arc"), "{arc_txt}");
+
+    press(&mut st, KeyCode::Char('g'));
+    assert_eq!(st.viz_style, VizStyle::Blocks);
+    let blocks_txt = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(
+        blocks_txt.chars().any(|c| matches!(c, '▏' | '▎' | '▍' | '▌' | '▋' | '▊' | '▉' | '█')),
+        "Blocks mode should render eighth-block bars\n{blocks_txt}"
+    );
+    assert_ne!(arc_txt, blocks_txt);
+
+    press(&mut st, KeyCode::Char('g'));
+    assert_eq!(st.viz_style, VizStyle::Tracks);
+    let tracks_txt = buffer_text(&render_buf(&st, 120, 36, &theme));
+    assert!(
+        tracks_txt.contains('━'),
+        "Tracks mode should render thin track meters\n{tracks_txt}"
+    );
+    assert_ne!(blocks_txt, tracks_txt);
+    assert_ne!(arc_txt, tracks_txt);
 }

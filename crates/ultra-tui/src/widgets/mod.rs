@@ -85,32 +85,72 @@ impl Panel<'_> {
             self.theme.rule(),
         );
     }
-    // Both Home and System align their panes to this divider.
-    fn columns(&mut self, start: u16, end: u16) -> (Rect, Rect) {
-        debug_assert!(self.w() >= 84);
-        let gap = if self.w() >= 100 { 5 } else { 3 };
-        let left = ((self.w() - gap) / 2).max(41);
-        for row in start..end {
-            self.text(
-                row,
-                left + gap / 2,
-                1,
-                self.theme.glyphs.v_rule,
-                self.theme.rule(),
-            );
+
+    fn dot(&self) -> &'static str {
+        if self.theme.glyphs.ascii_only {
+            "*"
+        } else {
+            "●"
         }
-        let right = left + gap;
-        (
-            Rect {
-                width: left,
-                ..self.area
-            },
-            Rect {
-                x: self.area.x + right,
-                width: self.w() - right,
-                ..self.area
-            },
-        )
+    }
+
+    fn fill_surface_row(&mut self, y: u16) {
+        if y < self.h() && self.w() > 0 {
+            let band = Rect::new(self.area.x, self.area.y + y, self.w(), 1);
+            self.buf.set_style(band, self.theme.surface_bar());
+        }
+    }
+
+    fn panel_box(&mut self, rect: Rect, spec: &PanelSpec<'_>) -> Rect {
+        chrome::render_panel(self.buf, rect, spec, self.theme)
+    }
+
+    fn with_area(&mut self, area: Rect, f: impl FnOnce(&mut Panel<'_>)) {
+        let saved = self.area;
+        self.area = area;
+        f(self);
+        self.area = saved;
+    }
+
+    fn usage_style(&self, ratio: f64) -> Style {
+        if self.theme.is_mono() {
+            self.theme.heading()
+        } else {
+            Style::default().fg(self.theme.usage_ramp(ratio))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track_meter(
+        &mut self,
+        y: u16,
+        x: u16,
+        width: u16,
+        n: i64,
+        max: i64,
+        marker: Option<f64>,
+        bar_style: Style,
+        viz: VizStyle,
+    ) {
+        let width = width.min(self.w().saturating_sub(x));
+        if y >= self.h() || width == 0 {
+            return;
+        }
+        let ratio = if max > 0 {
+            (n.max(0) as f64 / max as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        orbit_viz::render_track_meter(
+            self.buf,
+            Rect::new(self.area.x + x, self.area.y + y, width, 1),
+            ratio,
+            marker,
+            bar_style,
+            self.theme.track(),
+            viz,
+            self.theme.glyphs.ascii_only,
+        );
     }
 
     fn highlight(&mut self, y: u16, rows: u16) {
@@ -132,26 +172,6 @@ impl Panel<'_> {
             width.saturating_sub(offset),
             action,
             self.theme.secondary(),
-        );
-    }
-    fn meter(&mut self, y: u16, x: u16, width: u16, n: i64, max: i64, style: Style) {
-        let cells = if max > 0 {
-            (i128::from(n.clamp(0, max)) * i128::from(width) / i128::from(max)) as u16
-        } else {
-            0
-        };
-        let ink = if self.theme.glyphs.ascii_only {
-            "="
-        } else {
-            "▮"
-        };
-        self.text(y, x, cells, ink.repeat(cells as usize), style);
-        self.text(
-            y,
-            x + cells,
-            width - cells,
-            self.theme.glyphs.h_rule.repeat((width - cells) as usize),
-            self.theme.rule(),
         );
     }
 }
@@ -177,8 +197,73 @@ pub fn draw_no_record(
         focus: theme.hold(),
     };
     if fetching {
-        p.line(0, "ULTRA  /  Checking local service", theme.heading());
-        p.line(1, "q Quit", theme.body());
+        if area.width >= 32 && area.height >= 5 {
+            let box_rect = Rect::new(area.x, area.y, area.width, area.height.min(5));
+            let inner = p.panel_box(
+                box_rect,
+                &PanelSpec {
+                    title: "ULTRA",
+                    right_title: Some("Checking local service"),
+                    badge_left: Some("q Quit"),
+                    alert: Some(AdmissionBannerState::Hold),
+                    emergency: true,
+                    ..PanelSpec::default()
+                },
+            );
+            p.with_area(inner, |p| {
+                p.line(0, "Checking local service", theme.heading());
+                p.line(1, "q Quit", theme.secondary());
+            });
+        } else {
+            p.line(0, "ULTRA  /  Checking local service", theme.heading());
+            p.line(1, "q Quit", theme.body());
+        }
+        return;
+    }
+    if area.width >= 60 && area.height >= 14 {
+        let box_rect = Rect::new(area.x, area.y, area.width, area.height.min(15));
+        let inner = p.panel_box(
+            box_rect,
+            &PanelSpec {
+                title: "ULTRA  Mac status",
+                right_title: Some("OFFLINE"),
+                badge_left: Some("d Check Mac    r Retry    q Quit"),
+                alert: Some(AdmissionBannerState::Hold),
+                emergency: true,
+                ..PanelSpec::default()
+            },
+        );
+        p.with_area(inner, |p| {
+            p.line(
+                0,
+                "Local service unavailable. Job status unknown.",
+                theme.heading(),
+            );
+            p.line(
+                1,
+                "Run this command in another terminal in ultra-cockpit.",
+                theme.body(),
+            );
+            p.line(
+                2,
+                "ULTRA_BIND_HTTP=0 ./target/release/ultra-daemon",
+                theme.heading(),
+            );
+            p.rule(3);
+            if let Some(report) = doctor {
+                p.line(4, dashboard::mac_summary(report), theme.heading());
+                dashboard::mac_checks(p, report, 5, p.h().saturating_sub(6).min(5));
+            } else {
+                p.line(4, "Mac checks in progress", theme.secondary());
+            }
+            if p.h() >= 11 {
+                p.line(
+                    p.h().saturating_sub(1),
+                    "d Check Mac    r Retry    q Quit",
+                    theme.secondary(),
+                );
+            }
+        });
         return;
     }
     p.line(
@@ -272,7 +357,11 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
     }
 
     // Reserve the same command rows before drawing any page or detail view.
-    let footer_rows = (full.height - layout::MIN_HEIGHT + 1).min(3);
+    let footer_rows = if full.height <= layout::MIN_HEIGHT {
+        1
+    } else {
+        2
+    };
     pane.area.height -= footer_rows;
     header::navigation(&mut pane, state);
     if state.on_dashboard() {
@@ -286,8 +375,8 @@ pub fn draw_with_width(frame: &mut Frame, state: &AppState, theme: &Theme, width
 
 fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
     let home = state.active_tab == InspectorTab::Overview;
-    // Save blank rows first. Keep eight rows for the two-job detail view.
-    let mut start = if height < 15 { 1 } else { 2 };
+    // Start directly below the Orbit row-0 bar so panels align cleanly on row 1.
+    let mut start = 1u16;
     let notice = header::notice(state);
     if home
         || (state.admission().0 != AdmissionBannerState::Allow
@@ -310,7 +399,7 @@ fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
         }
     }
     pane.area.y += start;
-    pane.area.height -= start;
+    pane.area.height = pane.area.height.saturating_sub(start);
     match state.active_tab {
         InspectorTab::Overview => focus::render(pane, state),
         InspectorTab::Jobs => leases::render(pane, state),

@@ -61,10 +61,11 @@ Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
 
 On Home, press `j` or `k` to select a panel. The up and down arrows also select panels.
-Press `Enter` to open the selected panel. Press `Esc` to return to the same panel.
-Press `Esc` again to clear the selection. The key in brackets opens a panel directly.
+Press `Enter` to open the selected panel. Press `z` to zoom the selected panel full screen, and press `z` or `Esc` to restore the grid.
+Press `Esc` to return to the same panel. Press `Esc` again to clear the selection. The key in brackets opens a panel directly.
 For example, `1` opens Usage. The Home panel shows Mac checks when the new ledger has no job history.
 
+Press `g` to cycle meter and graph styles between Arc (Braille arcs and dots), Blocks (eighth-block bars), and Tracks (thin hairline tracks).
 Press `T` to change the color theme. The themes are Tokyo Night, Catppuccin, Rose Pine, Dayfox and Mono.
 To select a theme at start, use `--theme`, for example `--theme dayfox`.
 The values `dark` and `light` select Tokyo Night and Dayfox. If `NO_COLOR` is set, the TUI uses Mono.
@@ -104,6 +105,9 @@ Demo mode uses local test data. It sends no commands to the daemon.
 | `?` | Show the keyboard controls. |
 | `j`, `k` | Select the next or previous panel, job, project or check. |
 | `Enter` | Open the selected Home panel. On Jobs, Usage or System, show or hide details. |
+| `z` | Toggle full-screen zoom on the focused Home panel (`Esc` restores the grid). |
+| `g` | Cycle meter and graph style (`Arc` / `Blocks` / `Tracks`). |
+| `T` | Cycle color theme (`Tokyo Night`, `Catppuccin`, `Rose Pine`, `Dayfox`, `Mono`; or pass `--theme`). |
 | `i`, `Esc` | Show details or return to the previous view. |
 | `a` | Switch between issues and all checks on System. |
 | `3`, `4` | Open benchmarks or local diagnostics. |

@@ -31,8 +31,8 @@ use ultra_gates::{run_host_doctor, synthetic_doctor_report};
 use ultra_store::{LedgerReader, LedgerWriter, OpenMode};
 use ultra_tui::fixtures::{all_eleven_fixtures, fixture_both_lanes_active};
 use ultra_tui::{
-    AppState, KillFlowState, Theme, ThemeProfile, UiAction, buffer_to_html_preview, draw, layout,
-    handle_key_event,
+    AppState, InspectorTab, KillFlowState, Theme, ThemeName, ThemeProfile, UiAction,
+    buffer_to_html_preview, draw, handle_key_event, layout,
 };
 use uuid::Uuid;
 
@@ -100,7 +100,7 @@ enum Commands {
         #[arg(
             long,
             value_parser = clap::value_parser!(u16).range(i64::from(layout::MIN_WIDTH)..),
-            conflicts_with = "export_html"
+            conflicts_with_all = ["export_html", "export_review_html"]
         )]
         width: Option<u16>,
         /// Explicit read-only diagnostic mode directly against cockpit.db when daemon is stopped.
@@ -110,8 +110,11 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "04", conflicts_with = "offline_ro")]
         demo: Option<String>,
         /// Render deterministic TestBackend buffers to an HTML preview file and exit.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "export_review_html")]
         export_html: Option<PathBuf>,
+        /// Render 7 representative Orbit frames into a compact visual review HTML sheet and exit.
+        #[arg(long)]
+        export_review_html: Option<PathBuf>,
     },
 }
 
@@ -339,12 +342,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             offline_ro,
             demo,
             export_html,
+            export_review_html,
         } => {
             let tui_theme = Theme::with_name_str(theme.as_deref(), ascii);
 
             if let Some(html_path) = export_html {
                 export_tui_visual_sheet(&html_path, ascii)?;
                 println!("Exported Ratatui TestBackend visual sheet to {}", html_path.display());
+                return Ok(());
+            }
+
+            if let Some(review_path) = export_review_html {
+                export_tui_review_sheet(&review_path, ascii)?;
+                println!("Exported Orbit visual review sheet to {}", review_path.display());
                 return Ok(());
             }
 
@@ -557,6 +567,113 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
         path,
         include_str!("gallery.html").replace("<!-- frames -->", &frames),
     )?;
+    Ok(())
+}
+
+/// Export 7 representative Orbit frames into a crisp, self-contained HTML review sheet.
+fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let specs: [(&str, InspectorTab, u16, u16, ThemeName, &str); 7] = [
+        (
+            "04",
+            InspectorTab::Overview,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "1. Home — Two Active Lanes (Tokyo Night)",
+        ),
+        (
+            "07",
+            InspectorTab::Overview,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "2. Home — Hold / Stop Requested + G11 Stale (Tokyo Night Alert)",
+        ),
+        (
+            "07",
+            InspectorTab::Overview,
+            120,
+            36,
+            ThemeName::Dayfox,
+            "3. Home — Light Mode Parity Check (Dayfox Light)",
+        ),
+        (
+            "04",
+            InspectorTab::Jobs,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "4. Jobs — Jobs Workspace & Rate Ceiling",
+        ),
+        (
+            "04",
+            InspectorTab::Budget,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "5. Usage — Budget Meters, Arcs & Project Table",
+        ),
+        (
+            "03",
+            InspectorTab::Gates,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "6. System — Gate Checks & Blocker",
+        ),
+        (
+            "07",
+            InspectorTab::Overview,
+            88,
+            22,
+            ThemeName::TokyoNight,
+            "7. Home Compact — Responsive Narrow Split",
+        ),
+    ];
+
+    let mut sections = String::new();
+    for (fixture_id, tab, w, h, theme_name, caption) in specs {
+        let mut state =
+            ultra_tui::fixtures::demo(fixture_id).ok_or("Unknown review fixture")?;
+        state.select_tab(tab);
+        let theme = Theme::from_name(theme_name, ascii);
+        let mut term = Terminal::new(TestBackend::new(w, h))?;
+        term.draw(|f| draw(f, &state, &theme))?;
+        let pre = buffer_to_html_preview(caption, term.backend().buffer(), theme.profile);
+        sections.push_str(&format!(
+            r#"<section><header><h2>{caption}</h2><span>Fixture {fixture_id} &middot; {w}&times;{h} &middot; {}</span></header>{pre}</section>"#,
+            theme_name.label()
+        ));
+    }
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ultra Cockpit · Orbit Visual Review</title>
+<style>
+:root {{ color-scheme: light dark; font: 13px/1.4 var(--font-sans, system-ui, -apple-system, sans-serif); font-variant-numeric: tabular-nums; }}
+body {{ margin: 0 auto; max-width: 1120px; padding: 16px 20px 28px; background: Canvas; color: CanvasText; }}
+h1 {{ font-size: 16px; font-weight: 600; margin: 0 0 4px; }}
+p.meta {{ margin: 0 0 14px; font-size: 12px; color: GrayText; }}
+section {{ margin: 0 0 18px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent); }}
+section header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }}
+h2 {{ font-size: 13px; font-weight: 600; margin: 0; }}
+section header span {{ font-size: 11px; color: GrayText; }}
+pre {{ margin: 0; padding: 6px 8px; font: 11px/1.18 var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); width: max-content; max-width: 100%; overflow-x: auto; direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none; }}
+</style>
+</head>
+<body>
+<h1>Ultra Cockpit &middot; Orbit TUI Visual Review</h1>
+<p class="meta">7 deterministic Ratatui TestBackend frames &middot; rounded panel mosaic, Braille arc gauges, track meters, Tokyo Night &amp; Dayfox parity.</p>
+{sections}
+</body>
+</html>
+"#
+    );
+    std::fs::write(path, html)?;
     Ok(())
 }
 

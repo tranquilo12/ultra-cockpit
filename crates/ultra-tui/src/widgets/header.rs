@@ -2,12 +2,31 @@ use super::{Panel, checks, cu, elapsed};
 use crate::{AppState, InspectorTab};
 use ultra_contract::{AdmissionBannerState, GateStatus, SocketEvidenceState};
 use ultra_domain::{AdmissionPolicy, LeaseState};
+use unicode_width::UnicodeWidthStr;
 
 pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
     let t = p.theme;
     let w = p.w();
-    let gap = if w >= 94 { 5 } else { 3 };
-    let mut x = 0;
+    p.fill_surface_row(0);
+
+    // Brand + semantic health indicator on the left of the Orbit top bar.
+    p.text(0, 0, 5, "ultra", t.heading());
+    let dot_style = if t.is_mono() {
+        t.heading()
+    } else if state.offline()
+        || state.admission().0 == AdmissionBannerState::Blocked
+        || state.snapshot.colab_socket_evidence == SocketEvidenceState::Violation
+    {
+        t.danger()
+    } else if state.admission().0 == AdmissionBannerState::Hold {
+        t.hold()
+    } else {
+        t.good()
+    };
+    p.text(0, 6, 1, p.dot(), dot_style);
+
+    let gap = if w >= 104 { 3 } else { 2 };
+    let mut x = 9u16;
     let mut active = None;
     for tab in InspectorTab::PRIMARY {
         let label = tab.label();
@@ -18,39 +37,45 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
         }
         x += len + gap;
     }
-    if !state.search_input_active {
-        p.shortcut(0, x + 1, 8, "Tab Next");
-    }
+    let left_end = if !state.search_input_active {
+        p.shortcut(0, x, 8, "Tab Next");
+        x + 8
+    } else {
+        x
+    };
+
     let mode = match (state.demo, state.offline(), state.demo_scene) {
-        (true, true, _) => "DEMO   OFFLINE".into(),
+        (true, true, _) => "DEMO  OFFLINE".into(),
         (false, true, _) => "OFFLINE".into(),
-        (true, false, Some(n)) if w >= 94 => format!("DEMO {n:02}   [ ] Change scene"),
-        (true, false, Some(n)) if w >= 68 => format!("DEMO {n:02}   [ ] Scene"),
-        (true, false, Some(n)) => format!("DEMO {n:02}   [ ]"),
+        (true, false, Some(n)) if w >= 104 => format!("DEMO {n:02}  [ ] Change scene"),
+        (true, false, Some(n)) if w >= 72 => format!("DEMO {n:02}  [ ] Scene"),
+        (true, false, Some(n)) => format!("DEMO {n:02}  [ ]"),
         (true, _, _) => "DEMO".into(),
-        (false, false, _) if w >= 76 => {
+        (false, false, _) if w >= 74 => {
             format!(
-                "LOCAL LEDGER   {} UTC",
+                "LOCAL LEDGER  {} UTC",
                 super::clock(state.snapshot.captured_wall_s)
             )
         }
         _ => "LOCAL LEDGER".into(),
     };
-    let end = w - mode.len() as u16;
+    let mode_w = mode.width() as u16;
+    let end = w.saturating_sub(mode_w);
     p.text(
         0,
         end,
-        w - end,
-        mode,
+        w.saturating_sub(end),
+        &mode,
         if state.offline() {
             p.focus
         } else {
             t.secondary()
         },
     );
+
     // Keep a compact readout on every page. A missing or old balance is not current.
     let s = &state.snapshot;
-    let room = end.saturating_sub(x + 13);
+    let room = end.saturating_sub(left_end + 4);
     if !state.offline() && room >= 6 {
         let count = s
             .active_leases
@@ -74,17 +99,21 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
             && !s.settlement.awaiting_balance_refresh
             && s.settlement.cooldown_remaining_s.is_none()
         {
-            let balance = format!("   {} CU left", cu(s.allowances.colab_available_mcu));
-            if summary.len() + balance.len() <= room as usize {
+            let balance = format!(
+                " {} {} CU left",
+                t.glyphs.sep_dot,
+                cu(s.allowances.colab_available_mcu)
+            );
+            if summary.width() + balance.width() <= room as usize {
                 summary.push_str(&balance);
             }
         }
-        if summary.len() <= room as usize {
-            p.right(0, end - 2, room, summary, t.heading());
+        if summary.width() <= room as usize {
+            p.right(0, end.saturating_sub(2), room, &summary, t.heading());
         }
     }
+
     if let Some((left, len)) = active {
-        // The page margin supplies one cell of padding on the first tab.
         let slot = ratatui::layout::Rect::new(p.area.x + left - 1, p.area.y, len + 2, 1);
         p.buf.set_style(
             slot,
