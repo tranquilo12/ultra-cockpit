@@ -65,10 +65,11 @@ Press `Enter` to open the selected panel. Press `z` to zoom the selected panel f
 Press `Esc` to return to the same panel. Press `Esc` again to clear the selection. The key in brackets opens a panel directly.
 For example, `1` opens Usage. The Home panel shows Mac checks when the new ledger has no job history.
 
-Press `g` to cycle meter and graph styles between Arc (Braille arcs and dots), Blocks (eighth-block bars), and Tracks (thin hairline tracks).
-Press `T` to change the color theme. The themes are Tokyo Night, Catppuccin, Rose Pine, Dayfox and Mono.
+Press `g` to cycle meter and graph styles between `Arc` (Braille arcs with thin `━`/`─` tracks), `Blocks` (eighth-block bars), and `Dots` (Braille-dot meters).
+Press `T` to change the color theme. The themes are `Tokyo Night`, `Catppuccin`, `Rose Pine`, `Dayfox`, and `Mono`.
 To select a theme at start, use `--theme`, for example `--theme dayfox`.
-The values `dark` and `light` select Tokyo Night and Dayfox. If `NO_COLOR` is set, the TUI uses Mono.
+The values `dark` and `light` select `Tokyo Night` and `Dayfox`. If `NO_COLOR` is set, the TUI uses `Mono`.
+Standard and tall viewports (`>= 26` rows) insert 1-row breathing gaps between sections and above the footer, 2-cell horizontal gutters at `>= 96` columns, and 1-cell inner horizontal padding inside panels `>= 44` columns wide; compact viewports omit extra gaps so critical data stays visible.
 
 If the terminal reports more columns than you can see, set a width limit.
 For example, run `./target/release/ultra tui --demo 04 --width 88`.
@@ -106,7 +107,7 @@ Demo mode uses local test data. It sends no commands to the daemon.
 | `j`, `k` | Select the next or previous panel, job, project or check. |
 | `Enter` | Open the selected Home panel. On Jobs, Usage or System, show or hide details. |
 | `z` | Toggle full-screen zoom on the focused Home panel (`Esc` restores the grid). |
-| `g` | Cycle meter and graph style (`Arc` / `Blocks` / `Tracks`). |
+| `g` | Cycle meter and graph style (`Arc` / `Blocks` / `Dots`). |
 | `T` | Cycle color theme (`Tokyo Night`, `Catppuccin`, `Rose Pine`, `Dayfox`, `Mono`; or pass `--theme`). |
 | `i`, `Esc` | Show details or return to the previous view. |
 | `a` | Switch between issues and all checks on System. |
@@ -143,7 +144,8 @@ cargo test --workspace
 cargo build --locked --release --bin ultra --bin ultra-daemon
 ./target/release/ultra tui --demo 07
 
-# Export the terminal views. Run the terminal tests.
+# Export the terminal views and 10-frame review sheet. Run the terminal tests.
 ./target/release/ultra tui --export-html target/gallery.html
+./target/release/ultra tui --export-review-html target/review.html --theme tokyo-night
 python3 fixtures/tui/terminal.py --bench
 ```

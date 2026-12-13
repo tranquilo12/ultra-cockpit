@@ -1,6 +1,6 @@
 use super::{
-    Panel, PanelSpec, VizStyle, colab_cushion_gauge, cu, elapsed, leases::format_int, orbit_viz,
-    pct_label, raw_ratio,
+    Panel, PanelSpec, VizStyle, balance_is_current, colab_balance_gauge, cu, elapsed,
+    leases::format_int, orbit_viz, pct_label, raw_ratio,
 };
 use crate::AppState;
 use ratatui::layout::Rect;
@@ -15,6 +15,27 @@ pub(super) fn balance(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
         p.line(
             y + 1,
             format!("Plan reserve   {} CU", cu(a.colab_floor_mcu)),
+            t.secondary(),
+        );
+        return y + 2;
+    }
+    if !balance_is_current(state) {
+        let headline = if p.w() >= 68 {
+            format!(
+                "Colab balance   Prior balance (refresh needed)    Reserve   {} CU",
+                cu(a.colab_floor_mcu)
+            )
+        } else {
+            "Colab   Prior balance (refresh needed)".to_owned()
+        };
+        p.line(y, headline, t.hold());
+        p.line(
+            y + 1,
+            format!(
+                "Last reading {} ago   Reserve {} CU   Get a new Colab balance.",
+                elapsed(state.snapshot.ledger_age_s),
+                cu(a.colab_floor_mcu)
+            ),
             t.secondary(),
         );
         return y + 2;
@@ -128,7 +149,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
     let mut y = 0u16;
 
     if show_arcs {
-        let (colab_ratio, colab_val, colab_accent) = colab_cushion_gauge(a, t);
+        let (colab_ratio, colab_val, colab_accent) = colab_balance_gauge(state, t);
         let gcp_raw = raw_ratio(a.gcp_spent_uusd.0, a.gcp_active_cap_uusd.0);
         let vid_raw = raw_ratio(a.flow_video_used.0, a.flow_video_cap.0);
         let gauges = [
@@ -146,17 +167,13 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
                 vid_raw.filter(|r| *r > 1.0).map(|_| t.palette.red),
             ),
         ];
-        let gw = p.w() / 3;
+        let slot = p.w() / 3;
+        let start_x = p.area.x + (p.w().saturating_sub(slot * 3)) / 2;
         for (idx, (label, ratio, val, accent)) in gauges.iter().enumerate() {
-            let gx = p.area.x + idx as u16 * gw;
-            let w_slot = if idx == 2 {
-                p.area.right().saturating_sub(gx)
-            } else {
-                gw
-            };
+            let gx = start_x + idx as u16 * slot;
             orbit_viz::render_arc_gauge(
                 p.buf,
-                Rect::new(gx, p.area.y + y, w_slot, 4),
+                Rect::new(gx, p.area.y + y, slot, 4),
                 label,
                 *ratio,
                 val,
@@ -169,7 +186,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
 
     y = balance(p, state, y);
 
-    if show_arcs && a.colab_balance_recorded && a.colab_active_cap_mcu.0 > 0 && y < p.h() {
+    if show_arcs && balance_is_current(state) && a.colab_active_cap_mcu.0 > 0 && y < p.h() {
         let cap = a.colab_active_cap_mcu.0;
         let avail = a.colab_available_mcu.0.clamp(0, cap);
         let floor_ratio = (a.colab_floor_mcu.0.max(0) as f64 / cap as f64).clamp(0.0, 1.0);
@@ -212,7 +229,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
         y += 1;
     }
 
-    if y + 6 <= p.h() {
+    if y + 5 <= p.h() {
         y += 1;
     }
 
@@ -312,7 +329,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         return;
     }
 
-    let alert = if !a.colab_balance_recorded {
+    let alert = if !a.colab_balance_recorded || !balance_is_current(state) {
         Some(AdmissionBannerState::Hold)
     } else if a.colab_available_mcu <= a.colab_floor_mcu {
         Some(AdmissionBannerState::Blocked)
@@ -320,19 +337,23 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         None
     };
 
+    let bottom_gap = u16::from(p.h() >= 24);
+    let usable_h = p.h().saturating_sub(bottom_gap);
+    let panel_gap = u16::from(p.h() >= 22);
+
     let show_arcs = p.h() >= 28
         && p.w() >= 96
         && state.viz_style == VizStyle::ArcBraille
         && !t.glyphs.ascii_only;
 
     let top_h = if show_arcs {
-        17
+        if balance_is_current(state) { 17 } else { 15 }
     } else if p.h() >= 17 {
         11
     } else {
         9
     };
-    let top_h = top_h.min(p.h());
+    let top_h = top_h.min(usable_h);
 
     let top_rect = Rect::new(p.area.x, p.area.y, p.w(), top_h);
     let top_inner = p.panel_box(
@@ -349,7 +370,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         render_summary_body(p, state, show_arcs);
     });
 
-    let rem = p.h().saturating_sub(top_h);
+    let rem = usable_h.saturating_sub(top_h + panel_gap);
     let owners = &s.owners;
     if rem >= 4
         && let Some(index) = owners
@@ -359,13 +380,19 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         let sep = t.glyphs.sep_dot;
         let right = format!("{} of {}", index + 1, owners.len());
         let badge = format!("[j/k] Select {sep} [Enter/i] Details");
-        let proj_rect = Rect::new(p.area.x, p.area.y + top_h, p.w(), rem);
+        let legend = if t.glyphs.ascii_only {
+            "-- = no monthly limit"
+        } else {
+            "— = no monthly limit"
+        };
+        let proj_rect = Rect::new(p.area.x, p.area.y + top_h + panel_gap, p.w(), rem);
         let proj_inner = p.panel_box(
             proj_rect,
             &PanelSpec {
                 title: "Projects",
                 right_title: Some(&right),
                 badge_left: Some(&badge),
+                badge_right: Some(legend),
                 focused: true,
                 emergency: state.is_emergency_active(),
                 ..PanelSpec::default()

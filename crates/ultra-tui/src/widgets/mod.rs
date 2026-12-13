@@ -102,7 +102,12 @@ impl Panel<'_> {
     }
 
     fn panel_box(&mut self, rect: Rect, spec: &PanelSpec<'_>) -> Rect {
-        chrome::render_panel(self.buf, rect, spec, self.theme)
+        let mut inner = chrome::render_panel(self.buf, rect, spec, self.theme);
+        if rect.width >= 44 && inner.width >= 10 {
+            inner.x += 1;
+            inner.width -= 2;
+        }
+        inner
     }
 
     fn with_area(&mut self, area: Rect, f: impl FnOnce(&mut Panel<'_>)) {
@@ -416,7 +421,9 @@ fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
             pane.indent(start, &notice.reason, pane.theme.body());
             start += 1;
         }
-        if height >= 20 && !(home && notice.check) && !check_page {
+        if (height >= 20 && !(home && notice.check) && !check_page)
+            || (check_page && height >= 26)
+        {
             start += 1;
         }
     }
@@ -454,32 +461,6 @@ pub(super) fn pct_label(ratio: Option<f64>) -> String {
     }
 }
 
-/// Colab reserve cushion gauge `(arc_fill, label, accent_override)`.
-/// Strictly honest when no balance is recorded (`0.0` fill, `"--"`, muted ink).
-pub(super) fn colab_cushion_gauge(
-    a: &ultra_contract::AllowanceSummaryView,
-    theme: &Theme,
-) -> (f64, String, Option<ratatui::style::Color>) {
-    if !a.colab_balance_recorded {
-        return (0.0, "--".into(), Some(theme.palette.muted));
-    }
-    let span = a.colab_active_cap_mcu.0.saturating_sub(a.colab_floor_mcu.0);
-    if span <= 0 {
-        return (0.0, "--".into(), Some(theme.palette.muted));
-    }
-    let free = a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0);
-    let ratio = free.max(0) as f64 / span as f64;
-    let label = format!("{}%", (ratio * 100.0).round() as u64);
-    let color = if free <= 0 {
-        theme.palette.red
-    } else if ratio <= 0.25 {
-        theme.palette.yellow
-    } else {
-        theme.palette.green
-    };
-    (ratio.clamp(0.0, 1.0), label, Some(color))
-}
-
 /// True when the recorded Colab balance is current: recorded, younger than the admission
 /// policy limit, and not waiting on a settlement refresh or cooldown.
 ///
@@ -497,8 +478,6 @@ pub(super) fn balance_is_current(state: &AppState) -> bool {
 /// `Blocked` (red) for a socket violation, a failed check, or a blocked verdict while any
 /// check is open. `Hold` (yellow) while any check is missing or not passed, or the network
 /// evidence is not `Pass`. `None` when all 12 checks passed and the network is checked.
-// Worker 2 wires the callers in; until then only the tests call it.
-#[allow(dead_code)]
 pub(super) fn checks_severity(state: &AppState) -> Option<AdmissionBannerState> {
     let s = &state.snapshot;
     let open = !state.complete_checks()
@@ -522,8 +501,6 @@ pub(super) fn checks_severity(state: &AppState) -> Option<AdmissionBannerState> 
 /// the label is the balance left (`"710 CU"`). A balance that is not current shows
 /// `"Stale"` with an empty yellow arc, never a green reading. Red at or below the floor,
 /// yellow when a quarter or less of the span above the floor is left, else green.
-// Worker 2 swaps the callers of `colab_cushion_gauge` to this helper.
-#[allow(dead_code)]
 pub(super) fn colab_balance_gauge(
     state: &AppState,
     theme: &Theme,

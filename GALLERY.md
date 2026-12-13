@@ -17,10 +17,12 @@ The budget shows amounts and limits together. The checks and activity explain th
 
 [Orbit](https://github.com/ziuus/orbit-tui) uses keyboard selection to open a panel on the full page.
 Ultra keeps `Tab` for page changes. On Home, `j` and `k` select a panel.
-The footer shows the destination. Press `Enter` to open it. Press `Esc` to return.
+The footer shows the destination. Press `Enter` to open it, or press `z` to zoom the focused panel full screen (`z` or `Esc` restores the grid).
+Rounded panels (`╭─ … ─╮`, with `+ - |` under `--ascii`) add 1-cell horizontal inner padding on panels `>= 44` columns wide, 2-cell column gutters at `>= 96` columns, and single-row vertical breathing gaps between sections and above the footer on standard and tall terminals (`>= 26` rows) while staying tight on compact windows.
+Press `T` to cycle color themes (`Tokyo Night`, `Catppuccin`, `Rose Pine`, `Dayfox`, `Mono`) and `g` to cycle meter styles (`Arc`, `Blocks`, `Dots`).
 The active tab has a solid background. A highlight connects the selected row with its values.
-The bars compare maximum rates or recorded amounts with their limits.
-System also shows how many of the 12 checks passed.
+The bars compare maximum rates or recorded amounts with their limits, and a stale or settling Colab balance never renders as current green funds.
+System also shows how many of the 12 checks passed with unified red/amber/green severity across borders, bars and labels.
 
 Run `./target/release/ultra tui --demo` for two jobs. Press `]` to see a stop request.
 Press `]` again to see the balance check. Press `[` to go back.
@@ -73,14 +75,13 @@ They exclude physical screen display time.
 
 | Test | Trials | 95th percentile (ms) | Limit (ms) |
 |---|---:|---:|---:|
-| First demo frame | 100 | 43.377 | 50 |
-| Tab change | 1,000 | 2.457 | 16 |
-| Tab change during a 250 ms wait | 100 | 4.327 | 50 |
-| Resize from 80×24 | 100 | 12.146 | 50 |
+| First demo frame | 100 | 10.332 | 50 |
+| Tab change | 1,000 | 0.652 | 16 |
+| Tab change during a 250 ms wait | 100 | 0.898 | 50 |
+| Resize from 80×24 | 100 | 1.239 | 50 |
 
 The first frame test used demo `07`. It excludes the time for a live service to reply.
-All four measurements took more time than in the previous report. All four stayed within the limits.
-The tests did not isolate the effect of the interface changes from other activity on the Mac.
+All four measurements stayed well within their limits after the Orbit panel, arc gauge, and breathing-spacing updates.
 The test socket held a refresh open for 250 ms. The tab changed before the reply in all 100 trials.
 The fixed demo sent no bytes or daemon commands in 60 seconds.
 An earlier run missed a resize immediately after launch.

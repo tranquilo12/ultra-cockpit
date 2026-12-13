@@ -1,5 +1,7 @@
 //! Keep recorded tests separate from the current network observation.
-use super::{Panel, PanelSpec, cu, dashboard, elapsed, sample_age};
+use super::{
+    Panel, PanelSpec, balance_is_current, checks_severity, cu, dashboard, elapsed, sample_age,
+};
 use crate::AppState;
 use ratatui::layout::Rect;
 use ultra_contract::{AdmissionBannerState, GateRecordView, GateStatus, SocketEvidenceState};
@@ -98,12 +100,11 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
         p.text(0, 0, 20, title, t.heading());
         if state.complete_checks() && p.w() >= 60 {
             let n = passed(state) as i64;
-            let bar_style = if n == 12 && !t.is_mono() {
-                t.good()
-            } else if n >= 10 {
-                t.hold()
-            } else {
-                t.danger()
+            let bar_style = match checks_severity(state) {
+                Some(AdmissionBannerState::Blocked) => t.danger(),
+                Some(AdmissionBannerState::Hold) => t.hold(),
+                _ if !t.is_mono() => t.good(),
+                _ => t.heading(),
             };
             p.track_meter(
                 0,
@@ -176,16 +177,18 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
 
     if framed && !state.show_all_checks && state.complete_checks() && p.h() >= 5 {
         let n = passed(state) as i64;
-        let bar_style = if n == 12 && !t.is_mono() {
-            t.good()
-        } else if n >= 10 {
-            t.hold()
-        } else if !t.is_mono() {
-            t.danger()
-        } else {
-            t.heading()
+        let sev = checks_severity(state);
+        let bar_style = match sev {
+            Some(AdmissionBannerState::Blocked) => t.danger(),
+            Some(AdmissionBannerState::Hold) => t.hold(),
+            _ if !t.is_mono() => t.good(),
+            _ => t.heading(),
         };
-        let status_note = if n == 12 {
+        let status_note = if s.colab_socket_evidence == SocketEvidenceState::Violation {
+            "Colab network failed".to_owned()
+        } else if n == 12 && s.colab_socket_evidence != SocketEvidenceState::Pass {
+            format!("Colab network: {}", network_status(s.colab_socket_evidence))
+        } else if n == 12 {
             "All checks current".to_owned()
         } else if n == 11 {
             "1 check needs attention".to_owned()
@@ -194,12 +197,11 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
         } else {
             format!("{} checks need attention", 12 - n)
         };
-        let note_style = if n == 12 && !t.is_mono() {
-            t.good()
-        } else if n < 12 {
-            p.focus
-        } else {
-            t.secondary()
+        let note_style = match sev {
+            Some(AdmissionBannerState::Blocked) => t.danger(),
+            Some(AdmissionBannerState::Hold) => t.hold(),
+            _ if !t.is_mono() => t.good(),
+            _ => t.secondary(),
         };
         let lw = status_note.width().min(p.w().saturating_sub(10) as usize) as u16;
         let bw = p.w().saturating_sub(lw + 2);
@@ -222,12 +224,22 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
                     format!("{}   {}   {}", name(g), result(g), sample_age(&g.age_label)),
                     t.body(),
                 );
-            } else {
-                if primary {
-                    p.action(y, &action(g));
-                } else {
-                    p.indent(y, action(g), t.heading());
+            } else if primary {
+                let sep = t.glyphs.sep_dot;
+                p.indent(y, format!("{}  {sep}  {}", name(g), result(g)), t.heading());
+                p.indent(y + 1, reason(g), t.secondary());
+                y += 1;
+                if framed && y + 2 < p.h() {
+                    let next_step = if g.gate_id == "G11" && g.status == GateStatus::Stale {
+                        "Repeat the 10-minute usage check before starting a new job."
+                    } else {
+                        "Repeat this check before starting a new job."
+                    };
+                    p.indent(y + 1, next_step, t.body());
+                    y += 1;
                 }
+            } else {
+                p.indent(y, action(g), t.heading());
                 p.indent(y + 1, reason(g), t.secondary());
                 y += 1;
             }
@@ -311,17 +323,18 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
         p.rule(ry);
         ry += 1;
         p.text(ry, 3, 24, "Readiness overview", t.heading());
-        p.right(ry, p.w(), 24, "[a] View all 12 checks", t.secondary());
         ry += 1;
 
-        let balance_val = if a.colab_balance_recorded {
+        let balance_val = if !a.colab_balance_recorded {
+            "No balance on record".to_owned()
+        } else if !balance_is_current(state) {
+            "Prior balance (refresh needed)".to_owned()
+        } else {
             format!(
                 "{} CU ({} CU reserve)",
                 cu(a.colab_available_mcu),
                 cu(a.colab_floor_mcu)
             )
-        } else {
-            "No balance on record".to_owned()
         };
         let rate_val = format!(
             "{} / {} CU/h",
@@ -343,7 +356,7 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
             parts.push(format!("{pend_n} pending"));
         }
         let tally_val = parts.join(&format!(" {sep} "));
-        let net_val = network_status(s.colab_socket_evidence).to_owned();
+        let settle_val = s.settlement.label.as_str();
 
         if p.w() >= 76 {
             let mid = p.w() / 2;
@@ -357,8 +370,8 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
             if ry < p.h() {
                 p.text(ry, 3, 12, "Check tally", t.secondary());
                 p.text(ry, 16, mid.saturating_sub(18), &tally_val, t.body());
-                p.text(ry, mid + 1, 14, "Colab network", t.secondary());
-                p.right(ry, p.w(), p.w().saturating_sub(mid + 16), &net_val, t.body());
+                p.text(ry, mid + 1, 14, "Settlement", t.secondary());
+                p.right(ry, p.w(), p.w().saturating_sub(mid + 16), settle_val, t.body());
             }
         } else if ry < p.h() {
             p.text(ry, 3, 12, "Check tally", t.secondary());
@@ -390,14 +403,10 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
                 "No balance on record".into()
             };
             let tenths = s.diagnostics_latency_ms_tenths;
-            let facts: [(&str, String); 7] = [
+            let facts: [(&str, String); 6] = [
                 ("Colab balance", age),
                 ("Last read", format!("{}.{} ms", tenths / 10, tenths % 10)),
                 ("Mac binding", s.mac_binding_status.clone()),
-                (
-                    "Colab network",
-                    network_status(s.colab_socket_evidence).to_owned(),
-                ),
                 ("Network check", s.colab_socket_detail.clone()),
                 ("Coding window", s.allowances.coding_window_label.clone()),
                 ("Protocol", format!("v{}", s.protocol_version)),
@@ -493,10 +502,14 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
     };
 
     if has_mac && rect.width >= 84 {
-        let left_w = (rect.width.saturating_sub(1)) / 2;
-        let right_w = rect.width.saturating_sub(left_w + 1);
+        let col_gap = if rect.width >= 96 { 2u16 } else { 1u16 };
+        let left_w = (rect.width.saturating_sub(col_gap)) / 2;
+        let right_w = rect.width.saturating_sub(left_w + col_gap);
         draw_local(p, Rect::new(rect.x, rect.y, left_w, rect.height));
-        draw_mac(p, Rect::new(rect.x + left_w + 1, rect.y, right_w, rect.height));
+        draw_mac(
+            p,
+            Rect::new(rect.x + left_w + col_gap, rect.y, right_w, rect.height),
+        );
     } else if has_mac && rect.height >= 9 {
         let top_h = 4u16;
         draw_local(p, Rect::new(rect.x, rect.y, rect.width, top_h));
@@ -518,31 +531,39 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
         "Before the next job"
     };
     let right = summary(state);
-    let alert = match state.admission().0 {
-        AdmissionBannerState::Allow => None,
-        other => Some(other),
+    let alert = if state.offline() {
+        Some(AdmissionBannerState::Blocked)
+    } else {
+        checks_severity(state)
     };
 
+    let bottom_gap = u16::from(p.h() >= 24);
+    let usable_h = p.h().saturating_sub(bottom_gap);
     let show_service =
-        !state.offline() && !state.show_all_checks && !state.show_diagnostics && p.h() >= 15;
+        !state.offline() && !state.show_all_checks && !state.show_diagnostics && usable_h >= 15;
+    let panel_gap = u16::from(show_service && p.h() >= 22);
     let top_h = if !show_service {
-        p.h()
-    } else if p.h() >= 24 {
-        13
-    } else if p.h() >= 18 {
+        usable_h
+    } else if usable_h >= 24 {
+        if primary && state.visible_checks().next().is_some() {
+            14
+        } else {
+            13
+        }
+    } else if usable_h >= 18 {
         10
     } else {
-        p.h().saturating_sub(5)
+        usable_h.saturating_sub(5)
     };
-    let service_h = p.h().saturating_sub(top_h);
+    let service_h = usable_h.saturating_sub(top_h + panel_gap).min(15);
 
     let sep = p.theme.glyphs.sep_dot;
     let badge = if state.show_diagnostics {
         "Esc Back".to_owned()
     } else if state.show_all_checks {
-        format!("[j/k] Select {sep} [i] Details {sep} [a] Issues")
+        format!("[j/k] Select {sep} [i] Details")
     } else {
-        format!("[a] All checks {sep} [i] Details")
+        "[i] Details".to_owned()
     };
 
     let top_rect = Rect::new(p.area.x, p.area.y, p.w(), top_h);
@@ -561,7 +582,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState, primary: bool) {
     p.with_area(inner, |p| render_checks_body(p, state, primary, true));
 
     if show_service && service_h >= 4 {
-        let svc_rect = Rect::new(p.area.x, p.area.y + top_h, p.w(), service_h);
+        let svc_rect = Rect::new(p.area.x, p.area.y + top_h + panel_gap, p.w(), service_h);
         render_service_panels(p, state, svc_rect);
     }
 }

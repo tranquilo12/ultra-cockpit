@@ -63,7 +63,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     } else {
         "Esc Back"
     };
-    let rect = Rect::new(p.area.x, p.area.y, p.w(), p.h());
+    let box_h = p.h().saturating_sub(u16::from(p.h() >= 24));
+    let rect = Rect::new(p.area.x, p.area.y, p.w(), box_h);
     let inner = p.panel_box(
         rect,
         &PanelSpec {

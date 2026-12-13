@@ -1514,8 +1514,8 @@ fn the_active_tab_and_selected_job_have_unambiguous_focus() {
             .position(|l| l.contains(selection))
             .unwrap_or_else(|| panic!("missing {selection}")) as u16;
         assert_ne!(buf[(4, y)].bg, Color::Reset);
-        // Selected row highlight spans the full interior of the rounded Jobs panel.
-        for x in 3..85 {
+        // Selected row highlight spans the padded interior of the rounded Jobs panel.
+        for x in 4..84 {
             assert_eq!(buf[(x, y)].bg, buf[(4, y)].bg);
         }
         press(&mut st, KeyCode::Down);
@@ -1892,5 +1892,93 @@ fn zoomed_panel_keeps_safety_headline_when_not_allow() {
             && txt.contains("Measure Colab usage for 10 minutes.")
             && txt.contains("[z] Restore"),
         "zoomed Blocked lost safety banner\n{txt}"
+    );
+}
+
+#[test]
+fn settling_balance_is_marked_stale_not_current_funds() {
+    use ultra_tui::{InspectorTab, ThemeName};
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+    let mut st = ultra_tui::fixtures::demo("08").unwrap_or_else(|| panic!("missing demo 08"));
+
+    for tab in [InspectorTab::Overview, InspectorTab::Budget] {
+        st.select_tab(tab);
+        for (w, h) in [(88, 22), (120, 36)] {
+            let txt = buffer_text(&render_buf(&st, w, h, &theme));
+            assert!(
+                !txt.contains("710 CU left") && !txt.contains("630 free"),
+                "{tab:?} {w}x{h}: settling balance falsely reported as current funds\n{txt}"
+            );
+            assert!(
+                txt.contains("Prior balance"),
+                "{tab:?} {w}x{h}: missing 'Prior balance' label\n{txt}"
+            );
+            if w == 120 && h == 36 {
+                assert!(
+                    txt.contains("Stale"),
+                    "{tab:?} {w}x{h}: missing 'Stale' arc gauge label\n{txt}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_busy_lanes_headline_never_says_all_clear() {
+    use ultra_tui::ThemeName;
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+    let st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("missing demo 04"));
+
+    for (w, h) in [(80, 24), (88, 22), (108, 26), (120, 36), (160, 48)] {
+        let txt = buffer_text(&render_buf(&st, w, h, &theme));
+        assert!(
+            txt.contains("Both devices busy"),
+            "{w}x{h}: two busy lanes missing 'Both devices busy' headline\n{txt}"
+        );
+        // Decision headline must never claim "All clear" when both devices are busy.
+        let top_lines: String = txt.lines().take(4).collect::<Vec<_>>().join("\n");
+        assert!(
+            !top_lines.contains("All clear"),
+            "{w}x{h}: decision headline falsely said 'All clear' while both devices busy\n{top_lines}"
+        );
+    }
+}
+
+#[test]
+fn jobs_gpu_comparison_bars_share_one_ceiling_column() {
+    use ultra_tui::{InspectorTab, ThemeName};
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+    let mut st = ultra_tui::fixtures::demo("04").unwrap_or_else(|| panic!("missing demo 04"));
+    st.select_tab(InspectorTab::Jobs);
+
+    let buf = render_buf(&st, 120, 36, &theme);
+    let txt = buffer_text(&buf);
+    let lines: Vec<&str> = txt.lines().collect();
+
+    let header_idx = lines
+        .iter()
+        .position(|l| l.contains("GPU rate comparison"))
+        .unwrap_or_else(|| panic!("missing GPU rate comparison section\n{txt}"));
+
+    let mut marker_cols = Vec::new();
+    for gpu in ["G4", "A100-80G", "L4"] {
+        let row_idx = (header_idx + 1..lines.len())
+            .find(|&y| lines[y].contains(gpu) && lines[y].contains("CU/h"))
+            .unwrap_or_else(|| panic!("missing comparison row for {gpu}\n{txt}"));
+        // Find the `│` ceiling marker inside the panel interior (skipping outer border cols).
+        let x = (4..buf.area.width.saturating_sub(4))
+            .find(|&col| buf[(col, row_idx as u16)].symbol() == "│")
+            .unwrap_or_else(|| panic!("missing ceiling marker '│' on {gpu} row\n{}", lines[row_idx]));
+        marker_cols.push((gpu, x));
+    }
+
+    assert_eq!(marker_cols.len(), 3);
+    assert_eq!(
+        marker_cols[0].1, marker_cols[1].1,
+        "G4 and A100-80G ceiling markers misaligned: {marker_cols:?}\n{txt}"
+    );
+    assert_eq!(
+        marker_cols[1].1, marker_cols[2].1,
+        "A100-80G and L4 ceiling markers misaligned: {marker_cols:?}\n{txt}"
     );
 }

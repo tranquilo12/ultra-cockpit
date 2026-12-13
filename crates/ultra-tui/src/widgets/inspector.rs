@@ -178,7 +178,8 @@ fn preview(p: &mut Panel<'_>, state: &AppState) {
             tpu.map_or("No active TPU", |l| l.accelerator.short_name())
         )
     };
-    let rect = Rect::new(p.area.x, p.area.y, p.w(), p.h());
+    let box_h = p.h().saturating_sub(u16::from(p.h() >= 24));
+    let rect = Rect::new(p.area.x, p.area.y, p.w(), box_h);
     let inner = p.panel_box(
         rect,
         &PanelSpec {
@@ -359,7 +360,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     } else {
         format!("[j/k] Select {sep} [Esc] Back")
     };
-    let rect = Rect::new(p.area.x, p.area.y, p.w(), p.h());
+    let box_h = p.h().saturating_sub(u16::from(p.h() >= 24));
+    let rect = Rect::new(p.area.x, p.area.y, p.w(), box_h);
     let inner = p.panel_box(
         rect,
         &PanelSpec {

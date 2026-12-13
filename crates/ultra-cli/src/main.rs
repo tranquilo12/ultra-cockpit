@@ -571,79 +571,127 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     Ok(())
 }
 
-/// Export 7 representative Orbit frames into a crisp, self-contained HTML review sheet.
-/// When `theme_override` is `Some`, all 7 frames render with that theme for full dark/light parity.
+/// Export 10 representative Orbit frames into a crisp, self-contained HTML review sheet.
+/// When `theme_override` is `Some`, all 10 frames render with that theme for full dark/light parity.
 fn export_tui_review_sheet(
     path: &Path,
     ascii: bool,
     theme_override: Option<ThemeName>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let specs: [(&str, InspectorTab, u16, u16, ThemeName, &str); 7] = [
+    type ReviewSpec = (
+        &'static str,
+        Option<InspectorTab>,
+        Option<InspectorTab>,
+        u16,
+        u16,
+        ThemeName,
+        &'static str,
+    );
+    let specs: [ReviewSpec; 10] = [
         (
             "04",
-            InspectorTab::Overview,
+            Some(InspectorTab::Overview),
+            None,
             120,
             36,
             ThemeName::TokyoNight,
-            "1. Home — Two Active Lanes",
+            "1. Home — Two Active Lanes (Both Devices Busy)",
         ),
         (
             "07",
-            InspectorTab::Overview,
+            Some(InspectorTab::Overview),
+            None,
             120,
             36,
             ThemeName::TokyoNight,
-            "2. Home — Hold / Stop Requested + G11 Stale",
+            "2. Home — Stop Requested (Hold Alert)",
         ),
         (
-            "07",
-            InspectorTab::Overview,
-            120,
-            36,
-            ThemeName::Dayfox,
-            "3. Home — Parity Check",
-        ),
-        (
-            "04",
-            InspectorTab::Jobs,
+            "05",
+            Some(InspectorTab::Jobs),
+            None,
             120,
             36,
             ThemeName::TokyoNight,
-            "4. Jobs — Orbit Monitor & Rate Ceiling",
+            "3. Jobs — Over-Limit 110% & Socket Violation (Blocked Emergency)",
         ),
         (
             "04",
-            InspectorTab::Budget,
+            Some(InspectorTab::Jobs),
+            None,
             120,
             36,
             ThemeName::TokyoNight,
-            "5. Usage — Budget Meters, Arcs & Project Table",
+            "4. Jobs — Rate Ceiling & Aligned GPU Comparison",
+        ),
+        (
+            "04",
+            Some(InspectorTab::Budget),
+            None,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "5. Usage — Balance Gauge, Cloud/Video Arcs & Projects",
         ),
         (
             "03",
-            InspectorTab::Gates,
+            Some(InspectorTab::Gates),
+            None,
             120,
             36,
             ThemeName::TokyoNight,
-            "6. System — Gate Checks & Blocker",
+            "6. System — Blocked Gate Check & Local Diagnostics",
+        ),
+        (
+            "02",
+            Some(InspectorTab::Overview),
+            None,
+            120,
+            36,
+            ThemeName::TokyoNight,
+            "7. Home — Idle Ready Home & Device Rate Reference",
         ),
         (
             "07",
-            InspectorTab::Overview,
+            Some(InspectorTab::Overview),
+            None,
             88,
             22,
             ThemeName::TokyoNight,
-            "7. Home Compact — Responsive Narrow Split",
+            "8. Home Compact — Responsive Narrow Split",
+        ),
+        (
+            "07",
+            Some(InspectorTab::Overview),
+            Some(InspectorTab::Budget),
+            88,
+            22,
+            ThemeName::TokyoNight,
+            "9. Home Zoomed Budget — Safety Headline Preserved While Zoomed",
+        ),
+        (
+            "10",
+            None,
+            None,
+            64,
+            12,
+            ThemeName::TokyoNight,
+            "10. Emergency Stop Confirmation — Minimum-Size Full-ID Modal",
         ),
     ];
 
     let mut sections = String::new();
-    for (fixture_id, tab, w, h, default_theme, base_caption) in specs {
+    for (fixture_id, tab, zoom, w, h, default_theme, base_caption) in specs {
         let theme_name = theme_override.unwrap_or(default_theme);
         let caption = format!("{base_caption} ({})", theme_name.label());
         let mut state =
             ultra_tui::fixtures::demo(fixture_id).ok_or("Unknown review fixture")?;
-        state.select_tab(tab);
+        if let Some(tab) = tab {
+            state.select_tab(tab);
+        }
+        if let Some(panel) = zoom {
+            state.zoomed_panel = Some(panel);
+        }
         let theme = Theme::from_name(theme_name, ascii);
         let mut term = Terminal::new(TestBackend::new(w, h))?;
         term.draw(|f| draw(f, &state, &theme))?;
@@ -655,7 +703,7 @@ fn export_tui_review_sheet(
     }
 
     let theme_summary = theme_override.map_or_else(
-        || "Tokyo Night &amp; Dayfox parity".to_owned(),
+        || "Tokyo Night default suite".to_owned(),
         |t| format!("{} full-suite export", t.label()),
     );
     let html = format!(
@@ -679,7 +727,7 @@ pre {{ margin: 0; padding: 6px 8px; font: 11.5px/1.22 "Hack Nerd Font Mono", "Ma
 </head>
 <body>
 <h1>Ultra Cockpit &middot; Orbit TUI Visual Review</h1>
-<p class="meta">7 deterministic Ratatui TestBackend frames &middot; rounded panel mosaic, Braille arc gauges, track meters, {theme_summary}.</p>
+<p class="meta">10 deterministic Ratatui TestBackend frames &middot; rounded panel mosaic, Braille arc gauges, track meters, {theme_summary}.</p>
 {sections}
 </body>
 </html>
