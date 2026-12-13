@@ -1,4 +1,7 @@
-use super::{Panel, PanelSpec, VizStyle, cu, elapsed, leases::format_int, orbit_viz};
+use super::{
+    Panel, PanelSpec, VizStyle, colab_cushion_gauge, cu, elapsed, leases::format_int, orbit_viz,
+    pct_label, raw_ratio,
+};
 use crate::AppState;
 use ratatui::layout::Rect;
 use ultra_contract::AdmissionBannerState;
@@ -20,7 +23,7 @@ pub(super) fn balance(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
     p.line(
         y,
         format!(
-            "Colab balance   {} CU    Reserve   {} CU",
+            "Colab balance   {} CU left    Reserve   {} CU",
             cu(a.colab_available_mcu),
             cu(a.colab_floor_mcu)
         ),
@@ -125,41 +128,26 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
     let mut y = 0u16;
 
     if show_arcs {
-        let rate_ratio = if s.max_combined_rate_mcu_h.0 > 0 {
-            (s.combined_rate_mcu_h.0.max(0) as f64 / s.max_combined_rate_mcu_h.0 as f64)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let gcp_ratio = if a.gcp_active_cap_uusd.0 > 0 {
-            (a.gcp_spent_uusd.0.max(0) as f64 / a.gcp_active_cap_uusd.0 as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let vid_ratio = if a.flow_video_cap.0 > 0 {
-            (a.flow_video_used.0.max(0) as f64 / a.flow_video_cap.0 as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (colab_ratio, colab_val, colab_accent) = colab_cushion_gauge(a, t);
+        let gcp_raw = raw_ratio(a.gcp_spent_uusd.0, a.gcp_active_cap_uusd.0);
+        let vid_raw = raw_ratio(a.flow_video_used.0, a.flow_video_cap.0);
         let gauges = [
-            (
-                "Rate",
-                rate_ratio,
-                format!("{}%", (rate_ratio * 100.0).round() as u64),
-            ),
+            ("Colab", colab_ratio, colab_val, colab_accent),
             (
                 "Cloud",
-                gcp_ratio,
-                format!("{}%", (gcp_ratio * 100.0).round() as u64),
+                gcp_raw.unwrap_or(0.0).clamp(0.0, 1.0),
+                pct_label(gcp_raw),
+                gcp_raw.filter(|r| *r > 1.0).map(|_| t.palette.red),
             ),
             (
                 "Video",
-                vid_ratio,
-                format!("{}%", (vid_ratio * 100.0).round() as u64),
+                vid_raw.unwrap_or(0.0).clamp(0.0, 1.0),
+                pct_label(vid_raw),
+                vid_raw.filter(|r| *r > 1.0).map(|_| t.palette.red),
             ),
         ];
         let gw = p.w() / 3;
-        for (idx, (label, ratio, val)) in gauges.iter().enumerate() {
+        for (idx, (label, ratio, val, accent)) in gauges.iter().enumerate() {
             let gx = p.area.x + idx as u16 * gw;
             let w_slot = if idx == 2 {
                 p.area.right().saturating_sub(gx)
@@ -172,7 +160,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
                 label,
                 *ratio,
                 val,
-                None,
+                *accent,
                 t,
             );
         }
@@ -271,7 +259,7 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
             && let Some((n, max)) = amounts
             && max > 0
         {
-            let ratio = (n.max(0) as f64 / max as f64).clamp(0.0, 1.0);
+            let ratio = raw_ratio(n, max).unwrap_or(0.0);
             let bar_w = end.saturating_sub(3 * column + 19);
             if bar_w >= 4 {
                 p.track_meter(
@@ -451,42 +439,66 @@ fn render_compact(p: &mut Panel<'_>, state: &AppState) {
 }
 
 // Keep the selected project in view when the terminal shrinks or the ledger changes.
-fn projects_rows(p: &mut Panel<'_>, state: &AppState, index: usize, y: u16) {
+fn projects_rows(p: &mut Panel<'_>, state: &AppState, index: usize, mut y: u16) {
     let t = p.theme;
     let owners = &state.snapshot.owners;
+    let column = if p.w() >= 82 {
+        ((p.w().saturating_sub(32)) / 2).clamp(24, 27)
+    } else {
+        ((p.w().saturating_sub(32)) / 2).clamp(19, 23)
+    };
+    let name_w = p.w().saturating_sub(column * 2 + 4);
+    if p.h().saturating_sub(y) >= 3 {
+        let (colab_hdr, gcp_hdr) = if column >= 24 {
+            ("Colab CU (used / limit)", "GCP USD (used / limit)")
+        } else {
+            ("Colab CU", "GCP USD")
+        };
+        p.text(y, 3, name_w, "Project", t.secondary());
+        p.right(y, p.w() - column, column - 1, colab_hdr, t.secondary());
+        p.right(y, p.w(), column - 1, gcp_hdr, t.secondary());
+        y += 1;
+    }
     let room = p.h().saturating_sub(y) as usize;
     if room == 0 {
         return;
     }
     let first = (index + 1).saturating_sub(room);
-    let column = ((p.w().saturating_sub(32)) / 2).clamp(23, 31);
+    let dash = if t.glyphs.ascii_only { "--" } else { "—" };
     for (i, owner) in owners.iter().enumerate().skip(first).take(room) {
         let row = y + (i - first) as u16;
-        let ink = if i == index { t.heading() } else { t.body() };
-        p.text(row, 3, p.w().saturating_sub(column * 2 + 4), &owner.owner_id, ink);
-        p.right(
-            row,
-            p.w() - column,
-            column - 1,
-            format!(
-                "Colab {} / {} CU",
-                cu(owner.colab_used_mcu),
-                cu(owner.colab_limit_mcu)
-            ),
-            t.body(),
-        );
-        p.right(
-            row,
-            p.w(),
-            column - 1,
-            format!(
-                "GCP {} / {}",
-                owner.gcp_used_uusd.format_usd(),
-                owner.gcp_limit_uusd.format_usd()
-            ),
-            t.body(),
-        );
-        if i == index {
+        let selected = i == index;
+        let ink = if selected { t.heading() } else { t.body() };
+        p.text(row, 3, name_w, &owner.owner_id, ink);
+        let colab_zero = owner.colab_used_mcu.0 == 0 && owner.colab_limit_mcu.0 == 0;
+        let (colab_text, colab_style) = if colab_zero {
+            (dash.to_owned(), t.secondary())
+        } else {
+            (
+                format!(
+                    "{} / {} CU",
+                    cu(owner.colab_used_mcu),
+                    cu(owner.colab_limit_mcu)
+                ),
+                ink,
+            )
+        };
+        p.right(row, p.w() - column, column - 1, &colab_text, colab_style);
+        let gcp_zero = owner.gcp_used_uusd.0 == 0 && owner.gcp_limit_uusd.0 == 0;
+        let (gcp_text, gcp_style) = if gcp_zero {
+            (dash.to_owned(), t.secondary())
+        } else {
+            (
+                format!(
+                    "{} / {}",
+                    owner.gcp_used_uusd.format_usd(),
+                    owner.gcp_limit_uusd.format_usd()
+                ),
+                ink,
+            )
+        };
+        p.right(row, p.w(), column - 1, &gcp_text, gcp_style);
+        if selected {
             p.text(row, 0, 2, t.glyphs.sel_mark, p.focus);
             p.highlight(row, 1);
         }

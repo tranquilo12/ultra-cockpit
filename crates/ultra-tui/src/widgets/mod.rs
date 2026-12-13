@@ -440,6 +440,45 @@ fn cu(value: MilliCu) -> String {
         .to_owned()
 }
 
+/// Unclamped `value / limit` ratio when `limit > 0`.
+pub(super) fn raw_ratio(value: i64, limit: i64) -> Option<f64> {
+    (limit > 0).then(|| value.max(0) as f64 / limit as f64)
+}
+
+/// Unclamped percentage text (`"110%"`, or `"--"` when no limit is configured).
+pub(super) fn pct_label(ratio: Option<f64>) -> String {
+    match ratio {
+        Some(r) if r.is_finite() => format!("{}%", (r * 100.0).round() as u64),
+        _ => "--".into(),
+    }
+}
+
+/// Colab reserve cushion gauge `(arc_fill, label, accent_override)`.
+/// Strictly honest when no balance is recorded (`0.0` fill, `"--"`, muted ink).
+pub(super) fn colab_cushion_gauge(
+    a: &ultra_contract::AllowanceSummaryView,
+    theme: &Theme,
+) -> (f64, String, Option<ratatui::style::Color>) {
+    if !a.colab_balance_recorded {
+        return (0.0, "--".into(), Some(theme.palette.muted));
+    }
+    let span = a.colab_active_cap_mcu.0.saturating_sub(a.colab_floor_mcu.0);
+    if span <= 0 {
+        return (0.0, "--".into(), Some(theme.palette.muted));
+    }
+    let free = a.colab_available_mcu.0.saturating_sub(a.colab_floor_mcu.0);
+    let ratio = free.max(0) as f64 / span as f64;
+    let label = format!("{}%", (ratio * 100.0).round() as u64);
+    let color = if free <= 0 {
+        theme.palette.red
+    } else if ratio <= 0.25 {
+        theme.palette.yellow
+    } else {
+        theme.palette.green
+    };
+    (ratio.clamp(0.0, 1.0), label, Some(color))
+}
+
 fn sample_age(label: &str) -> String {
     let Some((digits, unit)) = label.split_at_checked(label.len().saturating_sub(1)) else {
         return "Age unknown".into();

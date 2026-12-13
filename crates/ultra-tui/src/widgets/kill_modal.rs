@@ -10,7 +10,11 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     let t = p.theme;
     let n = target.lease_ids.len();
 
-    let box_h = p.h().min(if p.h() >= 18 { 17 } else { p.h() });
+    let box_h = if p.h() >= 15 {
+        p.h().min(7 + 3 * n as u16)
+    } else {
+        p.h()
+    };
     let rect = Rect::new(p.area.x, p.area.y, p.w(), box_h);
     let right = if state.demo {
         "DEMO"
@@ -22,7 +26,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         &PanelSpec {
             title: "EMERGENCY STOP",
             right_title: Some(right),
-            badge_left: Some("Enter Confirm stop   Esc Cancel"),
+            badge_left: Some("Enter  Confirm stop     Esc  Cancel"),
             focused: true,
             alert: Some(AdmissionBannerState::Blocked),
             emergency: true,
@@ -48,8 +52,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             t.body(),
         );
 
-        let gap_top = u16::from(p.h() >= 12);
-        let step = if p.h() >= 14 { 3 } else { 2 };
+        let gap_top = u16::from(p.h() >= 11);
+        let step = if p.h() >= 11 { 3 } else { 2 };
         let start = 2 + gap_top;
 
         for (i, (id, label)) in target
@@ -88,11 +92,5 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             "Allow 20 minutes after release for final charges.",
             t.secondary(),
         );
-        if y + 3 < p.h() {
-            p.rule(y + 2);
-            p.line(y + 3, "Enter  Confirm stop     Esc  Cancel", t.danger());
-        } else if y + 2 < p.h() {
-            p.line(y + 2, "Enter  Confirm stop     Esc  Cancel", t.danger());
-        }
     });
 }

@@ -318,13 +318,18 @@ fn no_stale_allow_and_no_empty_stop() {
 
 #[test]
 fn confirmation_shows_exact_ids_and_both_controls_even_in_compact_mode() {
-    for (w, h) in [(64, 16), (80, 24), (120, 36)] {
+    for (w, h) in [(64, 12), (64, 16), (80, 24), (120, 36)] {
         let state = fixture_kill_confirmation();
         let buf = render_buf(&state, w, h, &Theme::new(ThemeProfile::Mono, true));
         let txt = buffer_text(&buf);
         for token in ["l-gpu-01", "l-tpu-02", "Enter", "Esc"] {
-            assert!(txt.contains(token), "{w} missing {token}");
+            assert!(txt.contains(token), "{w}x{h} missing {token}\n{txt}");
         }
+        assert_eq!(
+            txt.matches("Confirm stop").count(),
+            1,
+            "{w}x{h} duplicated confirmation controls\n{txt}"
+        );
     }
 }
 
@@ -473,7 +478,7 @@ fn title_search_and_escape_restore_the_owner_and_selection() {
     let selected = state.selected_id.clone();
     let t = Theme::new(ThemeProfile::Dark, false);
     let text = buffer_text(&render_buf(&state, 80, 24, &t));
-    assert!(text.contains("320 CU") && text.contains("GCP $0.00"));
+    assert!(text.contains("320 CU") && text.contains("GCP") && text.contains("$0.00"));
     for ch in "/nVFp4".chars() {
         press(&mut state, KeyCode::Char(ch));
     }
@@ -1804,4 +1809,88 @@ fn viz_style_key_changes_rendered_meters_and_graphs() {
     assert!(tracks_txt.contains("Dots"), "{tracks_txt}");
     assert_ne!(blocks_txt, tracks_txt);
     assert_ne!(arc_txt, tracks_txt);
+}
+
+#[test]
+fn over_limit_gauge_displays_unclamped_percentage() {
+    use ultra_tui::ThemeName;
+    let mut st = ultra_tui::fixtures::fixture_rate_limit_exceeded();
+    press(&mut st, KeyCode::Char('J'));
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+    let buf = render_buf(&st, 120, 36, &theme);
+    let txt = buffer_text(&buf);
+    assert!(
+        txt.contains("110%"),
+        "over-limit 19.884 / 18 CU/h gauge must show 110%, not clamp to 100%\n{txt}"
+    );
+    assert!(
+        !txt.contains("100%"),
+        "over-limit rate gauge should not clamp display to 100%\n{txt}"
+    );
+    let (row_idx, line) = txt
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("110%"))
+        .unwrap_or_else(|| panic!("missing 110% row\n{txt}"));
+    let col = unicode_width::UnicodeWidthStr::width(
+        line.split_once("110%").map_or("", |(prefix, _)| prefix),
+    ) as u16;
+    assert_eq!(
+        buf[(col, row_idx as u16)].fg,
+        theme.palette.red,
+        "over-limit 110% gauge value must render in red"
+    );
+
+    // Over-limit Cloud spend on Usage tab also displays unclamped red percentage.
+    let mut usage = fixture_both_lanes_active();
+    usage.snapshot.allowances.gcp_spent_uusd = ultra_domain::MicroUsd(40_000_000);
+    press(&mut usage, KeyCode::Char('1'));
+    let ubuf = render_buf(&usage, 120, 36, &theme);
+    let utxt = buffer_text(&ubuf);
+    assert!(utxt.contains("111%"), "expected unclamped 111% Cloud gauge\n{utxt}");
+    let (urow, uline) = utxt
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("111%"))
+        .unwrap_or_else(|| panic!("missing 111% row\n{utxt}"));
+    let ucol = unicode_width::UnicodeWidthStr::width(
+        uline.split_once("111%").map_or("", |(prefix, _)| prefix),
+    ) as u16;
+    assert_eq!(ubuf[(ucol, urow as u16)].fg, theme.palette.red);
+}
+
+#[test]
+fn zoomed_panel_keeps_safety_headline_when_not_allow() {
+    use ultra_tui::ThemeName;
+    let theme = Theme::from_name(ThemeName::TokyoNight, false);
+
+    // Hold state (Fixture 07) zoomed on Budget must preserve the stop confirmation alert.
+    let mut hold = fixture_shutdown_awaiting_provider();
+    press(&mut hold, KeyCode::Char('j'));
+    press(&mut hold, KeyCode::Char('j'));
+    press(&mut hold, KeyCode::Char('z'));
+    assert_eq!(hold.zoomed(), Some(ultra_tui::InspectorTab::Budget));
+    for (w, h) in [(88, 22), (120, 36)] {
+        let txt = buffer_text(&render_buf(&hold, w, h, &theme));
+        assert!(
+            txt.contains("Wait for Colab to confirm the stop.")
+                && txt.contains("New jobs paused")
+                && txt.contains("[z] Restore")
+                && txt.contains("Budget"),
+            "{w}x{h} zoomed Hold lost safety banner\n{txt}"
+        );
+    }
+
+    // Blocked state (Fixture 03) zoomed on Budget must preserve the blocked verdict.
+    let mut blocked = ultra_tui::fixtures::fixture_one_failed_gate();
+    press(&mut blocked, KeyCode::Char('j'));
+    press(&mut blocked, KeyCode::Char('j'));
+    press(&mut blocked, KeyCode::Char('z'));
+    let txt = buffer_text(&render_buf(&blocked, 120, 36, &theme));
+    assert!(
+        txt.contains("New jobs must wait")
+            && txt.contains("Measure Colab usage for 10 minutes.")
+            && txt.contains("[z] Restore"),
+        "zoomed Blocked lost safety banner\n{txt}"
+    );
 }

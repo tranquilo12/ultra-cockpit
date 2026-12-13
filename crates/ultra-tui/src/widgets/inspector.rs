@@ -141,12 +141,8 @@ fn preview_body(p: &mut Panel<'_>, state: &AppState, framed: bool) {
             {
                 let row = start + i as u16;
                 let total = base.saturating_add(gpu.surged_rate_mcu_h().0);
-                let ratio = (total.max(0) as f64 / max as f64).clamp(0.0, 1.0);
-                let bar_style = if total > limit {
-                    t.danger()
-                } else {
-                    p.usage_style(ratio)
-                };
+                let ratio = super::raw_ratio(total, limit).unwrap_or(0.0);
+                let bar_style = p.usage_style(ratio);
                 p.text(row, 0, 10, gpu.short_name(), t.secondary());
                 p.track_meter(
                     row,

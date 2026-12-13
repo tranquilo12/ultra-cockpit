@@ -353,7 +353,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(review_path) = export_review_html {
-                export_tui_review_sheet(&review_path, ascii)?;
+                let requested_theme = theme.as_deref().and_then(ThemeName::parse);
+                export_tui_review_sheet(&review_path, ascii, requested_theme)?;
                 println!("Exported Orbit visual review sheet to {}", review_path.display());
                 return Ok(());
             }
@@ -571,7 +572,12 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
 }
 
 /// Export 7 representative Orbit frames into a crisp, self-contained HTML review sheet.
-fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// When `theme_override` is `Some`, all 7 frames render with that theme for full dark/light parity.
+fn export_tui_review_sheet(
+    path: &Path,
+    ascii: bool,
+    theme_override: Option<ThemeName>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let specs: [(&str, InspectorTab, u16, u16, ThemeName, &str); 7] = [
         (
             "04",
@@ -579,7 +585,7 @@ fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
             120,
             36,
             ThemeName::TokyoNight,
-            "1. Home — Two Active Lanes (Tokyo Night)",
+            "1. Home — Two Active Lanes",
         ),
         (
             "07",
@@ -587,7 +593,7 @@ fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
             120,
             36,
             ThemeName::TokyoNight,
-            "2. Home — Hold / Stop Requested + G11 Stale (Tokyo Night Alert)",
+            "2. Home — Hold / Stop Requested + G11 Stale",
         ),
         (
             "07",
@@ -595,7 +601,7 @@ fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
             120,
             36,
             ThemeName::Dayfox,
-            "3. Home — Light Mode Parity Check (Dayfox Light)",
+            "3. Home — Parity Check",
         ),
         (
             "04",
@@ -603,7 +609,7 @@ fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
             120,
             36,
             ThemeName::TokyoNight,
-            "4. Jobs — Jobs Workspace & Rate Ceiling",
+            "4. Jobs — Orbit Monitor & Rate Ceiling",
         ),
         (
             "04",
@@ -632,20 +638,26 @@ fn export_tui_review_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
     ];
 
     let mut sections = String::new();
-    for (fixture_id, tab, w, h, theme_name, caption) in specs {
+    for (fixture_id, tab, w, h, default_theme, base_caption) in specs {
+        let theme_name = theme_override.unwrap_or(default_theme);
+        let caption = format!("{base_caption} ({})", theme_name.label());
         let mut state =
             ultra_tui::fixtures::demo(fixture_id).ok_or("Unknown review fixture")?;
         state.select_tab(tab);
         let theme = Theme::from_name(theme_name, ascii);
         let mut term = Terminal::new(TestBackend::new(w, h))?;
         term.draw(|f| draw(f, &state, &theme))?;
-        let pre = buffer_to_html_preview(caption, term.backend().buffer(), theme.profile);
+        let pre = buffer_to_html_preview(&caption, term.backend().buffer(), theme.profile);
         sections.push_str(&format!(
             r#"<section><header><h2>{caption}</h2><span>Fixture {fixture_id} &middot; {w}&times;{h} &middot; {}</span></header>{pre}</section>"#,
             theme_name.label()
         ));
     }
 
+    let theme_summary = theme_override.map_or_else(
+        || "Tokyo Night &amp; Dayfox parity".to_owned(),
+        |t| format!("{} full-suite export", t.label()),
+    );
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -662,12 +674,12 @@ section {{ margin: 0 0 18px; padding-top: 10px; border-top: 1px solid color-mix(
 section header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }}
 h2 {{ font-size: 13px; font-weight: 600; margin: 0; }}
 section header span {{ font-size: 11px; color: GrayText; }}
-pre {{ margin: 0; padding: 6px 8px; font: 11px/1.18 var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); width: max-content; max-width: 100%; overflow-x: auto; direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none; }}
+pre {{ margin: 0; padding: 6px 8px; font: 11.5px/1.22 "Hack Nerd Font Mono", "Maple Mono NF", ui-monospace, SFMono-Regular, Menlo, monospace; width: max-content; max-width: 100%; overflow-x: auto; direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none; }}
 </style>
 </head>
 <body>
 <h1>Ultra Cockpit &middot; Orbit TUI Visual Review</h1>
-<p class="meta">7 deterministic Ratatui TestBackend frames &middot; rounded panel mosaic, Braille arc gauges, track meters, Tokyo Night &amp; Dayfox parity.</p>
+<p class="meta">7 deterministic Ratatui TestBackend frames &middot; rounded panel mosaic, Braille arc gauges, track meters, {theme_summary}.</p>
 {sections}
 </body>
 </html>

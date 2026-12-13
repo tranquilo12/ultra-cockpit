@@ -1,9 +1,10 @@
 //! Jobs show maximum rates and amounts set aside, never estimated spend.
-use super::{Panel, PanelSpec, VizStyle, cu, elapsed, orbit_viz};
+use super::{Panel, PanelSpec, VizStyle, clock, cu, elapsed, orbit_viz, pct_label, raw_ratio};
 use crate::AppState;
 use ratatui::layout::Rect;
 use ultra_contract::{AdmissionBannerState, LeaseView};
-use ultra_domain::{LeaseState, MilliCu};
+use ultra_domain::{Accelerator, LaneKind, LeaseState, MilliCu};
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn device(job: &LeaseView) -> String {
     format!(
@@ -200,7 +201,14 @@ impl Columns {
         }
     }
 
-    fn summary(&self, p: &mut Panel<'_>, mut y: u16, state: &AppState, end: u16) -> u16 {
+    fn summary(
+        &self,
+        p: &mut Panel<'_>,
+        mut y: u16,
+        state: &AppState,
+        end: u16,
+        show_telemetry: bool,
+    ) -> u16 {
         let s = &state.snapshot;
         let t = p.theme;
         // Sum the displayed maxima. A missing release can still cause charges.
@@ -220,48 +228,239 @@ impl Columns {
             return y;
         }
         let limit = s.max_combined_rate_mcu_h;
-        let delta = limit.0.saturating_sub(rate);
-        let ratio = if limit.0 > 0 {
-            (rate.max(0) as f64 / limit.0 as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let margin = rate_margin(delta);
-        let ink = if delta < 0 {
-            t.danger()
-        } else if ratio >= 0.85 {
-            t.hold()
-        } else if !t.is_mono() {
-            t.good()
-        } else {
-            t.secondary()
-        };
-        let bar_style = if delta < 0 {
-            t.danger()
-        } else {
-            p.usage_style(ratio)
-        };
         p.text(y, 2, 12, "Hourly limit", t.secondary());
-        let margin_end = self.rate_end - 10;
-        if margin_end >= 48 {
-            p.track_meter(
-                y,
-                16,
-                margin_end - 42,
-                rate,
-                limit.0,
-                None,
-                bar_style,
-                state.viz_style,
-            );
+        if !show_telemetry {
+            let delta = limit.0.saturating_sub(rate);
+            let ratio = raw_ratio(rate, limit.0).unwrap_or(0.0);
+            let margin = rate_margin(delta);
+            let ink = if delta < 0 {
+                t.danger()
+            } else if ratio >= 0.70 {
+                t.hold()
+            } else if !t.is_mono() {
+                t.good()
+            } else {
+                t.secondary()
+            };
+            let bar_style = p.usage_style(ratio);
+            let margin_end = self.rate_end - 10;
+            if margin_end >= 48 {
+                p.track_meter(
+                    y,
+                    16,
+                    margin_end - 42,
+                    rate,
+                    limit.0,
+                    None,
+                    bar_style,
+                    state.viz_style,
+                );
+            }
+            p.right(y, margin_end, margin_end - 15, &margin, ink);
         }
-        p.right(y, margin_end, margin_end - 15, &margin, ink);
         p.right(y, self.rate_end, 9, limit.format_cu(), t.secondary());
         y + 1
     }
 }
 
-fn render_table(p: &mut Panel<'_>, state: &AppState) {
+fn render_selected_inspector(
+    p: &mut Panel<'_>,
+    state: &AppState,
+    job: &LeaseView,
+    mut y: u16,
+) -> u16 {
+    let t = p.theme;
+    let s = &state.snapshot;
+    let sep = t.glyphs.sep_dot;
+
+    p.rule(y);
+    y += 1;
+    if y >= p.h() {
+        return y;
+    }
+
+    let heading_right = format!("{} {sep} {}", job.job_label, device(job));
+    p.text(y, 2, 16, "Selected job", t.heading());
+    p.right(
+        y,
+        p.w(),
+        p.w().saturating_sub(20),
+        &heading_right,
+        t.heading(),
+    );
+    y += 1;
+
+    let release_posture = match job.state {
+        LeaseState::Active => "Active lease".to_owned(),
+        LeaseState::StopRequested => stop_age(state, job).map_or_else(
+            || "Waiting for Colab confirmation".to_owned(),
+            |age| format!("Stop requested {age}; awaiting Colab"),
+        ),
+        LeaseState::Unknown => "Status unknown; check Colab".to_owned(),
+        _ if job.release_confirmed_wall_s.is_none() => "No release confirmation on record".to_owned(),
+        _ => "Released by Colab".to_owned(),
+    };
+    let started_age = elapsed(
+        s.captured_wall_s
+            .saturating_sub(job.created_wall_s)
+            .max(0) as u64,
+    );
+    let margin_str = format!(
+        "{} (+ {} safety margin)",
+        elapsed(job.ttl_s.0),
+        elapsed(job.tail_s.0)
+    );
+    let left_col: [(&str, String, ratatui::style::Style); 4] = [
+        ("Project", job.owner_id.clone(), t.body()),
+        (
+            "Status",
+            status_label(state, job),
+            status_style(p, job, true),
+        ),
+        ("Release", release_posture, t.secondary()),
+        if state.show_diagnostics {
+            ("ID", job.lease_id.clone(), p.focus)
+        } else {
+            ("Started", format!("{started_age} ago"), t.secondary())
+        },
+    ];
+    let right_col: [(&str, String, ratatui::style::Style); 4] = [
+        ("Max rate", format!("{} CU/h", rate(job)), t.heading()),
+        ("Set aside", format!("{} CU", cu(job.reserved_mcu)), t.body()),
+        ("Time limit", margin_str, t.secondary()),
+        if state.show_diagnostics {
+            (
+                "Created",
+                format!("{} UTC", clock(job.created_wall_s)),
+                t.secondary(),
+            )
+        } else {
+            (
+                "Details",
+                "Press i for job ID & timestamps".to_owned(),
+                t.secondary(),
+            )
+        },
+    ];
+
+    if p.w() >= 76 {
+        let mid = p.w() / 2;
+        for row_idx in 0..4 {
+            if y >= p.h() {
+                break;
+            }
+            let (lk, lv, ls) = &left_col[row_idx];
+            let (rk, rv, rs) = &right_col[row_idx];
+            p.text(y, 2, 10, lk, t.secondary());
+            p.text(y, 13, mid.saturating_sub(15), lv, *ls);
+            p.text(y, mid + 1, 11, rk, t.secondary());
+            p.right(y, p.w(), p.w().saturating_sub(mid + 13), rv, *rs);
+            y += 1;
+        }
+    } else {
+        for (k, v, st) in left_col.iter().chain(right_col.iter()) {
+            if y >= p.h() {
+                break;
+            }
+            p.text(y, 2, 11, k, t.secondary());
+            p.right(y, p.w(), p.w().saturating_sub(14), v, *st);
+            y += 1;
+        }
+    }
+    y
+}
+
+fn render_inline_gpu_comparison(p: &mut Panel<'_>, state: &AppState, mut y: u16) {
+    let s = &state.snapshot;
+    let t = p.theme;
+    if state.offline() || state.missing_release() || s.reconciliation_pending || y + 5 > p.h() {
+        return;
+    }
+    let tpu = s
+        .active_leases
+        .iter()
+        .find(|l| l.lane == LaneKind::Tpu && l.state.potentially_burning());
+    let base = tpu.map_or(0, |l| l.rate_max_mcu_h.0);
+    let limit = s.max_combined_rate_mcu_h.0;
+    let max = Accelerator::A100_80G
+        .surged_rate_mcu_h()
+        .0
+        .saturating_add(base)
+        .max(limit)
+        .max(1);
+    let limit_ratio = (limit.max(0) as f64 / max as f64).clamp(0.0, 1.0);
+
+    p.rule(y);
+    y += 1;
+    let header_left = format!(
+        "GPU rate comparison ({})",
+        tpu.map_or("no active TPU", |l| l.accelerator.short_name())
+    );
+    p.text(y, 2, p.w().saturating_sub(24), &header_left, t.heading());
+    p.right(
+        y,
+        p.w(),
+        22,
+        format!("Ceiling {} CU/h", cu(MilliCu(limit))),
+        t.secondary(),
+    );
+    y += 1;
+
+    for gpu in [
+        Accelerator::G4Blackwell,
+        Accelerator::A100_80G,
+        Accelerator::L4Ada,
+    ] {
+        if y >= p.h() {
+            break;
+        }
+        let total = base.saturating_add(gpu.surged_rate_mcu_h().0);
+        let margin = limit.saturating_sub(total);
+        let raw = raw_ratio(total, limit).unwrap_or(0.0);
+        let active = s
+            .active_leases
+            .iter()
+            .any(|l| l.accelerator == gpu && l.state.potentially_burning());
+        let name_style = if active { t.heading() } else { t.body() };
+        p.text(y, 2, 10, gpu.short_name(), name_style);
+
+        let verdict = if margin < 0 { "Over limit" } else { "Fits rate" };
+        let verdict_style = if margin < 0 {
+            t.danger()
+        } else if !t.is_mono() {
+            t.good()
+        } else {
+            t.body()
+        };
+        let sep = t.glyphs.sep_dot;
+        let summary = format!(
+            "{} CU/h {sep} {} {} {sep} {verdict}{}",
+            cu(MilliCu(total)),
+            cu(MilliCu(margin.saturating_abs())),
+            if margin < 0 { "over" } else { "free" },
+            if active { " (Current)" } else { "" },
+        );
+        let sum_w = summary.width().min(48) as u16;
+        let bar_x = 13u16;
+        let bar_w = p.w().saturating_sub(bar_x + sum_w + 2);
+        if bar_w >= 8 {
+            p.track_meter(
+                y,
+                bar_x,
+                bar_w,
+                total,
+                max,
+                Some(limit_ratio),
+                p.usage_style(raw),
+                state.viz_style,
+            );
+        }
+        p.right(y, p.w(), sum_w, &summary, verdict_style);
+        y += 1;
+    }
+}
+
+fn render_table(p: &mut Panel<'_>, state: &AppState, show_telemetry: bool) {
     let t = p.theme;
     let s = &state.snapshot;
     let columns = Columns::new(p.w());
@@ -328,7 +527,39 @@ fn render_table(p: &mut Panel<'_>, state: &AppState) {
         y += 1;
     }
     let reserved_rows = if state.show_diagnostics { 2 } else { 0 };
-    y = columns.summary(p, y, state, p.h().saturating_sub(reserved_rows));
+    y = columns.summary(
+        p,
+        y,
+        state,
+        p.h().saturating_sub(reserved_rows),
+        show_telemetry,
+    );
+
+    // Tall framed Jobs workspace: integrate the selected job inspector + GPU comparison
+    // directly inside the lower half so there is never an empty void.
+    if show_telemetry
+        && p.h() >= y + 7
+        && let Some(job) = selected
+    {
+        y += 1;
+        y = render_selected_inspector(p, state, job, y);
+        if y + 6 <= p.h() {
+            y += 1;
+            render_inline_gpu_comparison(p, state, y);
+        }
+        if p.h() >= y + 2 {
+            let note_y = p.h().saturating_sub(1);
+            p.text(
+                note_y,
+                2,
+                p.w() - 2,
+                "CU means compute units. The amount set aside can exceed actual use.",
+                t.secondary(),
+            );
+        }
+        return;
+    }
+
     if state.show_diagnostics
         && let Some(job) = selected
     {
@@ -360,17 +591,23 @@ fn render_table(p: &mut Panel<'_>, state: &AppState) {
 fn render_rate_telemetry(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
     let s = &state.snapshot;
     let t = p.theme;
+    let sep = t.glyphs.sep_dot;
     let rate = s.combined_rate_mcu_h.0;
-    let limit = s.max_combined_rate_mcu_h.0.max(1);
-    let ratio = (rate.max(0) as f64 / limit as f64).clamp(0.0, 1.0);
+    let limit = s.max_combined_rate_mcu_h.0;
+    let raw = raw_ratio(rate, limit);
+    let ratio = raw.unwrap_or(0.0);
     let held: i64 = s.active_leases.iter().map(|j| j.reserved_mcu.0).sum();
-    let right = format!("{} / {} CU/h", cu(s.combined_rate_mcu_h), cu(s.max_combined_rate_mcu_h));
+    let right = format!(
+        "Colab jobs {sep} {} / {} CU/h",
+        cu(s.combined_rate_mcu_h),
+        cu(s.max_combined_rate_mcu_h)
+    );
     let inner = p.panel_box(
         rect,
         &PanelSpec {
             title: "Rate ceiling & headroom",
             right_title: Some(&right),
-            alert: if rate > limit {
+            alert: if limit > 0 && rate > limit {
                 Some(AdmissionBannerState::Blocked)
             } else {
                 None
@@ -380,66 +617,90 @@ fn render_rate_telemetry(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
         },
     );
     p.with_area(inner, |p| {
-        if state.viz_style == VizStyle::ArcBraille && !t.glyphs.ascii_only && p.h() >= 4 && p.w() >= 48
+        let delta = limit.saturating_sub(rate);
+        let margin = rate_margin(delta);
+        let margin_style = if delta < 0 {
+            t.danger()
+        } else if ratio >= 0.70 {
+            t.hold()
+        } else if !t.is_mono() {
+            t.good()
+        } else {
+            t.secondary()
+        };
+        let bar_style = p.usage_style(ratio);
+
+        if state.viz_style == VizStyle::ArcBraille
+            && !t.glyphs.ascii_only
+            && p.h() >= 4
+            && p.w() >= 48
         {
-            let pct = format!("{}%", (ratio * 100.0).round() as u64);
+            let pct = pct_label(raw);
+            let accent = raw.filter(|r| *r > 1.0).map(|_| t.palette.red);
             orbit_viz::render_arc_gauge(
                 p.buf,
                 Rect::new(p.area.x, p.area.y, 18, 4),
                 "Rate",
-                ratio,
+                ratio.clamp(0.0, 1.0),
                 &pct,
-                None,
+                accent,
                 t,
             );
             let rx = 20u16;
             let rw = p.w().saturating_sub(rx);
-            let delta = limit.saturating_sub(rate);
-            p.text(0, rx, rw, "Combined lane ceiling", t.heading());
-            p.track_meter(
-                1,
-                rx,
-                rw,
-                rate,
-                limit,
-                None,
-                if delta < 0 { t.danger() } else { p.usage_style(ratio) },
-                state.viz_style,
+            let label = if rw >= 48 {
+                "Combined lane ceiling"
+            } else {
+                "Ceiling"
+            };
+            p.text(0, rx, 2, t.glyphs.sel_mark, p.focus);
+            p.text(0, rx + 2, label.len() as u16, label, t.heading());
+            p.right(
+                0,
+                p.w(),
+                rw.saturating_sub(label.len() as u16 + 3),
+                &margin,
+                margin_style,
             );
-            p.text(
-                2,
-                rx,
-                rw,
+            p.track_meter(1, rx, rw, rate, limit, None, bar_style, state.viz_style);
+            let line2 = if s.allowances.colab_balance_recorded && rw >= 44 {
                 format!(
-                    "Headroom: {}   Set aside: {} CU",
-                    rate_margin(delta),
-                    cu(MilliCu(held))
-                ),
-                t.secondary(),
-            );
+                    "Set aside: {} CU {sep} Colab: {} CU left",
+                    cu(MilliCu(held)),
+                    cu(s.allowances.colab_available_mcu)
+                )
+            } else {
+                format!("Set aside: {} CU", cu(MilliCu(held)))
+            };
+            p.text(2, rx, rw, &line2, t.secondary());
             if p.h() >= 4 {
                 p.text(
                     3,
                     rx,
                     rw,
-                    "Press p to preview GPU combinations without changing jobs.",
+                    "[p] Compare GPU rates without changing jobs",
                     t.secondary(),
                 );
             }
         } else {
-            let delta = limit.saturating_sub(rate);
-            let bar_style = if delta < 0 { t.danger() } else { p.usage_style(ratio) };
             p.track_meter(0, 0, p.w(), rate, limit, None, bar_style, state.viz_style);
             if p.h() >= 2 {
-                p.text(
+                p.text(1, 0, 2, t.glyphs.sel_mark, p.focus);
+                p.text(1, 2, p.w().saturating_sub(26), &margin, margin_style);
+                p.right(
                     1,
+                    p.w(),
+                    22,
+                    format!("Set aside: {} CU", cu(MilliCu(held))),
+                    t.secondary(),
+                );
+            }
+            if p.h() >= 3 {
+                p.text(
+                    2,
                     0,
                     p.w(),
-                    format!(
-                        "Headroom: {}   Set aside: {} CU",
-                        rate_margin(delta),
-                        cu(MilliCu(held))
-                    ),
+                    "[p] Compare GPU rates without changing jobs",
                     t.secondary(),
                 );
             }
@@ -500,7 +761,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     }
 
     if !use_frame {
-        render_table(p, state);
+        render_table(p, state, false);
         return;
     }
 
@@ -521,27 +782,31 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     };
 
     let sep = t.glyphs.sep_dot;
-    let right_title = format!(
-        "{} {} {} / {} CU/h",
-        if s.active_leases.len() == 1 {
-            "1 job".to_owned()
-        } else {
-            format!("{} jobs", s.active_leases.len())
-        },
-        sep,
-        cu(s.combined_rate_mcu_h),
-        cu(s.max_combined_rate_mcu_h)
-    );
+    let show_telemetry = p.h() >= 18;
+    let job_count = if s.active_leases.len() == 1 {
+        "1 active job".to_owned()
+    } else {
+        format!("{} active jobs", s.active_leases.len())
+    };
+    let right_title = if show_telemetry {
+        job_count
+    } else {
+        format!(
+            "{job_count} {sep} {} / {} CU/h",
+            cu(s.combined_rate_mcu_h),
+            cu(s.max_combined_rate_mcu_h)
+        )
+    };
     let badge_left = format!("[j/k] Select {sep} [i] Details {sep} [p] GPU rates");
 
-    let show_telemetry = p.h() >= 22;
-    let table_h = if show_telemetry {
-        p.h().saturating_sub(6)
-    } else {
-        p.h()
-    };
+    let tele_h = if show_telemetry { 6u16 } else { 0 };
+    if show_telemetry {
+        let tele_rect = Rect::new(p.area.x, p.area.y, p.w(), tele_h);
+        render_rate_telemetry(p, state, tele_rect);
+    }
 
-    let table_rect = Rect::new(p.area.x, p.area.y, p.w(), table_h);
+    let table_h = p.h().saturating_sub(tele_h);
+    let table_rect = Rect::new(p.area.x, p.area.y + tele_h, p.w(), table_h);
     let inner = p.panel_box(
         table_rect,
         &PanelSpec {
@@ -554,12 +819,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             ..PanelSpec::default()
         },
     );
-    p.with_area(inner, |p| render_table(p, state));
-
-    if show_telemetry {
-        let tele_rect = Rect::new(p.area.x, p.area.y + table_h, p.w(), p.h() - table_h);
-        render_rate_telemetry(p, state, tele_rect);
-    }
+    p.with_area(inner, |p| render_table(p, state, show_telemetry));
 }
 
 pub fn format_int(n: i64) -> String {
