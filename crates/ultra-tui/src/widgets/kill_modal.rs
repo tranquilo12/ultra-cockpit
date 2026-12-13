@@ -27,7 +27,11 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         },
         t.body(),
     );
-    let step = if p.h() >= 20 { 4 } else { 3 };
+    let step = match p.h() {
+        0..=12 => 2,
+        13..=19 => 3,
+        _ => 4,
+    };
     for (i, (id, label)) in target
         .lease_ids
         .iter()

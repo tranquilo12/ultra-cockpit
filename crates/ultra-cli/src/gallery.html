@@ -14,7 +14,7 @@ select,button { font:inherit;color:inherit;background:none;border:0;border-botto
 main { container-type:inline-size; overflow:auto }
 pre { margin:12px 0; font:14px/1.32 var(--font-mono,ui-monospace),monospace; width:max-content; min-width:100%; direction:ltr; unicode-bidi:isolate; font-variant-ligatures:none }
 pre[data-width="160"] { font-size:clamp(11px,1cqw,14px) }
-pre[data-width="108"] { font-size:clamp(11px,1.45cqw,14px) }
+pre[data-width="108"], pre[data-width="110"] { font-size:clamp(11px,1.45cqw,14px) }
 pre[data-width="120"] { font-size:clamp(11px,1.32cqw,14px) }
 pre[data-width="80"] { font-size:clamp(11px,1.98cqw,14px) }
 pre[data-width="64"] { font-size:clamp(9px,2.50cqw,14px) }
@@ -40,7 +40,7 @@ small { color:var(--muted-foreground,GrayText);font-size:12px }
 </select>
 <select id="size" aria-label="Terminal dimensions">
 <option value="64">64×16</option><option value="80">80×24</option>
-<option value="108">108×26</option><option value="120" selected>120×36</option><option value="160">160×48</option>
+<option value="108">108×26</option><option value="110">110×15</option><option value="120" selected>120×36</option><option value="160">160×48</option>
 </select>
 <select id="theme" aria-label="Terminal theme"><option>dark</option><option>light</option><option>mono</option></select>
 </header>

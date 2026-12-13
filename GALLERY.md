@@ -15,7 +15,7 @@ The total stays open until the reader and owner tests are complete.
 | 02 | Visual economy | 10 | Home gives one primary action. It separates a stop request from the next job check. System hides passed checks until you press `a`. |
 | 03 | Visual identity | — | The five pairs below need owner scores. |
 | 04 | Precision during updates | 10 | A one-cent change in hourly cost affected one cell. A monthly cost change affected only the cost and the amount left. Job and project selections survived row changes. |
-| 05 | Terminal access | 10 | 11 screens × 4 formats × 3 themes × 2 character sets. The tests also checked 56 combinations near layout limits and all four pages at 108×26. |
+| 05 | Terminal access | 10 | 11 screens × 6 formats × 3 themes × 2 character sets. The tests also checked 56 combinations near layout limits and all four pages at 64×12, 110×15 and 108×26. |
 | 06 | Speed | 10 | All four time limits and the 60-second idle test passed. |
 | 07 | Keyboard control | 10 | The tests found the first issue, project costs and a benchmark. Esc restored the project selection. K opened the stop dialog. |
 | 08 | Control integrity | 10 | The tests covered demo isolation, stale data, target changes, paste, keystroke repetition and release confirmation. |
@@ -26,6 +26,9 @@ The scores for measures 02 and 04 include a visual inspection by the implementer
 The [display tests](crates/ultra-tui/tests/visual_matrix.rs) use Ratatui buffers.
 The [terminal tests](fixtures/tui/terminal.py) use a private socket.
 They also cover the first read failure, a lost connection and reconnection.
+The 110×15 test starts demo 07 directly in a short terminal.
+The test also checks that a hidden confirmation cannot send a stop request at 64×11.
+At 64×12, the confirmation shows both job IDs and the controls.
 The 108×26 test opens System with `2`. It checks the full list, audit details, all four pages and help.
 A separate test used a temporary SQLite ledger and the release daemon with HTTP off.
 It rejected three incorrect lists of lease IDs. The two selected leases stayed in `STOP_REQUESTED` without provider confirmation.
@@ -33,7 +36,7 @@ No test used a live Colab runtime.
 
 ## Terminal output time
 
-The M3 Max ran the release binary at 120×36. The times end at the pseudoterminal.
+The M3 Max ran the original four-page release at 120×36. The times end at the pseudoterminal.
 They exclude physical screen display time.
 
 | Test | Trials | 95th percentile (ms) | Limit (ms) |
@@ -50,6 +53,9 @@ An earlier run missed a resize immediately after launch.
 The CLI now registers the resize handler before the first frame.
 A separate test passed all 150 immediate size changes from 80×24 to 108×26.
 
+The short-window release also passed 100 direct launches of demo 07 at 110×15.
+The 95th percentile for the first frame was 3.866 ms after three warm-up runs.
+
 ## Reader test and visual pairs
 
 Use the [release commands](README.md#quick-commands) to generate the gallery.
@@ -60,7 +66,7 @@ Four of five readers must give the correct response for each screen.
 The pairs use the same data at 120×36. The comparison hides the name and varies the position of each version.
 The images show terminal cells from `1cd0851` and the current Rust build.
 The new images omit empty rows below the last control.
-The gallery includes 240 main views and 105 detail views across five sizes and three themes.
+The gallery includes 288 main views and 126 detail views across six sizes and three themes.
 Select screen 07 to compare Home, Jobs, Usage, System and all checks with the same data.
 Select **Show details** on screen 03, 07 or 09.
 

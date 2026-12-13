@@ -7,7 +7,11 @@ mod inspector;
 mod kill_modal;
 mod leases;
 
-use crate::{AppState, InspectorTab, KillFlowState, Theme, layout::page, truncate_cells};
+use crate::{
+    AppState, InspectorTab, KillFlowState, Theme,
+    layout::{self, page},
+    truncate_cells,
+};
 use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style};
 use ultra_contract::AdmissionBannerState;
 use ultra_domain::MilliCu;
@@ -100,7 +104,7 @@ impl Panel<'_> {
 /// Before the first snapshot, there are no trustworthy jobs or balances.
 pub fn draw_no_record(frame: &mut Frame, theme: &Theme, fetching: bool) {
     let mut area = frame.area();
-    if area.width >= 64 && area.height >= 16 {
+    if layout::fits(area.width, area.height) {
         area = page(area);
     }
     area.width = area.width.min(76);
@@ -141,9 +145,29 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         focus,
         used: 0,
     };
-    if area.width < 64 || area.height < 16 {
-        pane.line(0, header::notice(state).action, focus);
-        pane.line(1, "Resize to 64 x 16.  Esc cancel   q quit", theme.body());
+    if !layout::fits(area.width, area.height) {
+        let mode = if state.demo {
+            "DEMO"
+        } else if state.offline() {
+            "OFFLINE"
+        } else {
+            "ULTRA"
+        };
+        pane.line(
+            0,
+            format!(
+                "{mode}   {} x {}   Need {} x {}",
+                area.width,
+                area.height,
+                layout::MIN_WIDTH,
+                layout::MIN_HEIGHT
+            ),
+            theme.heading(),
+        );
+        let notice = header::notice(state);
+        pane.line(1, notice.action, focus);
+        pane.line(2, notice.reason, theme.body());
+        pane.line(3, "Enlarge the terminal.   q Quit", theme.secondary());
         return;
     }
     let full = page(area);
@@ -154,7 +178,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
     }
     header::navigation(&mut pane, state);
     let home = state.active_tab == InspectorTab::Overview;
-    let mut start = 2;
+    // Save blank rows first. Keep eight rows for the two-job detail view.
+    let mut start = if full.height < 15 { 1 } else { 2 };
+    let footer_rows = (full.height - layout::MIN_HEIGHT + 1).min(3);
     let notice = header::notice(state);
     if home
         || (state.admission().0 != AdmissionBannerState::Allow
@@ -177,7 +203,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         }
     }
     pane.area.y += start;
-    pane.area.height -= start + 3;
+    pane.area.height -= start + footer_rows;
     pane.used = 0;
     match state.active_tab {
         InspectorTab::Overview => focus::render(&mut pane, state, notice.check),
@@ -187,8 +213,8 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         InspectorTab::Help => footer::help(&mut pane, state),
         _ => inspector::render(&mut pane, state),
     }
-    let end = (start + pane.used + 1).min(full.height - 3);
-    pane.area = Rect::new(full.x, full.y + end, full.width, 3);
+    let end = (start + pane.used + 1).min(full.height - footer_rows);
+    pane.area = Rect::new(full.x, full.y + end, full.width, footer_rows);
     footer::render(&mut pane, state);
 }
 

@@ -321,10 +321,17 @@ fn press(state: &mut AppState, key: KeyCode) -> UiAction {
 }
 
 #[test]
-fn every_case_in_four_sizes_three_themes_and_both_glyph_sets() {
+fn every_case_in_six_sizes_three_themes_and_both_glyph_sets() {
     for (name, mut state) in all_eleven_fixtures() {
         state.demo = true;
-        for (w, h) in [(64, 16), (80, 24), (120, 36), (160, 48)] {
+        for (w, h) in [
+            (64, 12),
+            (110, 15),
+            (64, 16),
+            (80, 24),
+            (120, 36),
+            (160, 48),
+        ] {
             for profile in ThemeProfile::ALL {
                 for ascii in [false, true] {
                     let buf = render_buf(&state, w, h, &Theme::new(profile, ascii));
@@ -856,7 +863,15 @@ fn primary_pages_use_real_units_and_return_to_the_same_selection() {
     ] {
         assert_eq!(press(&mut st, key), UiAction::None);
         assert_eq!(st.active_tab, tab);
-        for (w, h) in [(64, 16), (80, 24), (108, 26), (120, 36), (160, 48)] {
+        for (w, h) in [
+            (64, 12),
+            (110, 15),
+            (64, 16),
+            (80, 24),
+            (108, 26),
+            (120, 36),
+            (160, 48),
+        ] {
             let text = overview_text(&st, w, h);
             assert!(text.contains("Wait for Colab") && text.contains("K Stop all"));
             assert!(!text.contains("mCU") && !text.contains("G11") && !text.contains("Idle"));
@@ -976,5 +991,70 @@ fn confirmation_requires_a_complete_stable_list_of_jobs() {
         press(&mut st, KeyCode::Char('K'));
         assert_eq!(press(&mut st, KeyCode::Enter), UiAction::None);
         assert!(matches!(st.kill_flow, KillFlowState::Invalidated { .. }));
+    }
+}
+
+#[test]
+fn short_terminal_opens_demo_07_without_a_resize() {
+    let mut state = fixture_shutdown_awaiting_provider();
+    state.demo = true;
+    for (w, h) in [(110, 15), (108, 14), (80, 13), (64, 12)] {
+        let text = overview_text(&state, w, h);
+        for term in [
+            "Home",
+            "Jobs",
+            "Usage",
+            "System",
+            "DEMO",
+            "Wait for Colab",
+            "Charges can continue",
+            "TPSExperiments",
+            "12.88 compute units per hour",
+            "10 minutes",
+            "8 days ago",
+            "11 of 12 checks passed",
+            "i Details",
+            "K Stop all",
+            "q Quit",
+        ] {
+            assert!(text.contains(term), "{w}x{h}: missing {term}\n{text}");
+        }
+        assert!(!text.contains("Resize"));
+        press(&mut state, KeyCode::Char('i'));
+        let details = overview_text(&state, w, h);
+        for term in ["32.2 CU", "l-gpu-812", "80 CU", "Esc Back"] {
+            assert!(details.contains(term), "{w}x{h}: missing {term}\n{details}");
+        }
+        press(&mut state, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn short_terminal_shows_both_full_ids_or_no_confirmation() {
+    let mut state = fixture_both_lanes_active();
+    let ids = ["a".repeat(32), "b".repeat(32)];
+    for (job, id) in state.snapshot.active_leases.iter_mut().zip(&ids) {
+        job.lease_id = id.clone();
+    }
+    press(&mut state, KeyCode::Char('K'));
+    for (w, h) in [(64, 12), (80, 13), (110, 14), (110, 15)] {
+        let text = overview_text(&state, w, h);
+        for term in [
+            &ids[0][..],
+            &ids[1][..],
+            "Charges can continue",
+            "Enter  Confirm stop",
+            "Esc  Cancel",
+        ] {
+            assert!(text.contains(term), "{w}x{h}: missing {term}\n{text}");
+        }
+    }
+    for (w, h) in [(63, 15), (110, 11), (40, 8)] {
+        let text = overview_text(&state, w, h);
+        assert!(
+            text.contains(&format!("{w} x {h}")) && text.contains("64 x 12"),
+            "{text}"
+        );
+        assert!(!text.contains("Confirm stop"));
     }
 }

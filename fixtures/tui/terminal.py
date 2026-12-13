@@ -27,9 +27,9 @@ def size(fd, w=120, h=36):
 
 
 @contextlib.contextmanager
-def terminal(server, demo=None, narrow=False):
+def terminal(server, demo=None, dimensions=(120, 36)):
     m, s = pty.openpty()
-    size(s, *([80, 24] if narrow else []))
+    size(s, *dimensions)
     cmd = [str(BIN), '--socket', server.getsockname(), '--db', '/dev/null/test', 'tui']
     if demo:
         cmd += ['--demo', demo]
@@ -158,6 +158,48 @@ def test_pages(server):
     print('OK: 108x26, four pages, all checks, audit details and help')
 
 
+def test_short_window(server):
+    # Start at the reported height. A resize after a larger first draw cannot
+    # exercise the same path as launching directly in a short terminal.
+    with terminal(server, '07', (110, 15)) as (m, proc, _):
+        frame(m, b'TPSExperiments')
+        for key, word in [(b'J', b'32.2'), (b'1', b'Monthly'), (b'2', b'Before')]:
+            os.write(m, key)
+            frame(m, word)
+        size(m, 110, 11)
+        proc.send_signal(signal.SIGWINCH)
+        frame(m, b'110 x 11')
+        size(m, 64, 12)
+        proc.send_signal(signal.SIGWINCH)
+        frame(m, b'network')
+        os.write(m, b'q')
+        assert proc.wait(timeout=2) == 0
+        assert not select.select([server], [], [], .05)[0], 'demo sent a request'
+
+    # Never authorize an invisible target. Use the private mock socket only.
+    with terminal(server, dimensions=(64, 12)) as (m, proc, _):
+        supply(server)
+        frame(m, b'TPSExperiments')
+        os.write(m, b'K')
+        frame(m, b'l-tpu-02')
+        size(m, 64, 11)
+        proc.send_signal(signal.SIGWINCH)
+        frame(m, b'64 x 11')
+        time.sleep(.2)
+        os.write(m, b'\r')
+        assert not select.select([server], [], [], .08)[0], 'hidden stop sent a request'
+        size(m, 64, 12)
+        proc.send_signal(signal.SIGWINCH)
+        frame(m, b'Confirm stop')
+        time.sleep(.2)
+        os.write(m, b'\r')
+        conn, req = request(server)
+        with conn:
+            ids = req['request']['StopTargets']['lease_ids']
+            assert sorted(ids) == sorted(job['lease_id'] for job in SNAP['active_leases'])
+    print('OK: 110x15 launch, resize recovery, hidden controls and 64x12 confirmation')
+
+
 def bench(server):
     samples = {k: [] for k in ['launch', 'tab', 'resize', 'during refresh']}
     for i in range(103):
@@ -171,7 +213,7 @@ def bench(server):
                 elapsed = frame(m, word, start)
                 if i >= 3:
                     samples['tab'].append(elapsed)
-        with terminal(server, '07_shutdown_awaiting_provider', True) as (m, p, _):
+        with terminal(server, '07_shutdown_awaiting_provider', (80, 24)) as (m, p, _):
             frame(m, b'Wait for Colab')
             start = time.perf_counter_ns()
             size(m)
@@ -211,5 +253,6 @@ if __name__ == '__main__':
         test_controls(listener)
         test_focus(listener)
         test_pages(listener)
+        test_short_window(listener)
         if '--bench' in sys.argv:
             bench(listener)

@@ -31,7 +31,7 @@ use ultra_gates::{run_host_doctor, synthetic_doctor_report};
 use ultra_store::{LedgerReader, LedgerWriter, OpenMode};
 use ultra_tui::fixtures::{all_eleven_fixtures, fixture_both_lanes_active};
 use ultra_tui::{
-    AppState, KillFlowState, Theme, ThemeProfile, UiAction, buffer_to_html_preview, draw,
+    AppState, KillFlowState, Theme, ThemeProfile, UiAction, buffer_to_html_preview, draw, layout,
     handle_key_event,
 };
 use uuid::Uuid;
@@ -520,7 +520,7 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
         }
         let details = matches!(id, "03" | "07" | "09");
         for (page, mut state) in pages {
-            for (w, h) in [(64, 16), (80, 24), (108, 26), (120, 36), (160, 48)] {
+            for (w, h) in [(64, 16), (80, 24), (108, 26), (110, 15), (120, 36), (160, 48)] {
                 for profile in ThemeProfile::ALL {
                     for suffix in ["", "-info"] {
                         state.show_diagnostics = !suffix.is_empty();
@@ -590,6 +590,7 @@ fn run_interactive_tui(
     let mut refresh = live;
     let mut next_poll = Instant::now() + Duration::from_secs(1);
     let mut armed = None;
+    let mut controls_visible = false;
     loop {
         for update in rx.try_iter() {
             match update {
@@ -688,8 +689,9 @@ fn run_interactive_tui(
             dirty = true;
         }
         if dirty {
-            terminal.draw(|f| draw(f, state, &theme))?;
-            if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
+            let area = terminal.draw(|f| draw(f, state, &theme))?.area;
+            controls_visible = layout::fits(area.width, area.height);
+            if controls_visible && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
                 armed.get_or_insert_with(Instant::now);
             } else {
                 armed = None;
@@ -711,12 +713,22 @@ fn run_interactive_tui(
             // Never interpret a bracketed paste as a command.
             _ => continue,
         };
+        // Never send commands from controls that the operator cannot see.
+        if !controls_visible {
+            if key.code == KeyCode::Char('q')
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(event::KeyModifiers::CONTROL))
+            {
+                break;
+            }
+            continue;
+        }
         if key.code == KeyCode::Enter && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_))
         {
             let size = terminal.size()?;
-            if size.width < 64 || size.height < 16 {
+            if !layout::fits(size.width, size.height) {
                 state.kill_flow = KillFlowState::Invalidated {
-                    reason: "Use at least 64 x 16".into(),
+                    reason: "Enlarge the terminal and review the jobs again.".into(),
                 };
                 dirty = true;
                 continue;

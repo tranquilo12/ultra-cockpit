@@ -22,6 +22,11 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 Home shows the next action. Press `Tab` to change pages. Press `Shift-Tab` to go back one page.
 The left and right arrow keys also change pages.
 
+The four pages need at least 64 columns and 12 rows.
+Short windows use fewer blank lines and a shorter list of keys.
+In a smaller window, the TUI shows the current size and the minimum size.
+Enlarge the window to restore the controls. Press `q` to exit.
+
 | Page | Key | Information |
 |---|---|---|
 | Home | `0` | The current condition and the next step. A stop request can precede the end of charges. |
@@ -57,7 +62,7 @@ See the [test report](GALLERY.md) and [scorecard](DESIGN_RUBRIC.md).
 ## Quick Commands
 
 ```bash
-# Build & verify everything (Rust + 264 TUI display combinations + 9,216 taint parity + Pyright strict)
+# Build & verify everything (Rust + 396 TUI display combinations + 9,216 taint parity + Pyright strict)
 cargo clippy --workspace --lib --bins -- -D warnings
 cargo test --workspace
 (cd py && pyright && python3 parity/test_taint_parity.py)

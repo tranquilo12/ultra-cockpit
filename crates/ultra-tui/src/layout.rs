@@ -1,5 +1,13 @@
-//! Four sizes share a stable status line, task area and command line.
+//! Screen geometry for the status, task and command rows.
 use ratatui::layout::Rect;
+
+/// The smallest layout must show both complete job IDs and the stop controls.
+pub const MIN_WIDTH: u16 = 64;
+pub const MIN_HEIGHT: u16 = 12;
+
+pub const fn fits(width: u16, height: u16) -> bool {
+    width >= MIN_WIDTH && height >= MIN_HEIGHT
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
