@@ -25,8 +25,10 @@ pub fn navigation(p: &mut Panel<'_>, state: &AppState) {
         && !state.offline()
         && let Some(n) = state.demo_scene
     {
-        let tag = if p.w() >= 74 {
+        let tag = if p.w() >= 79 {
             format!("DEMO {n:02}   [ ] Change scene")
+        } else if p.w() >= 68 {
+            format!("DEMO {n:02}   [ ] Scene")
         } else {
             format!("DEMO {n:02}   [ ]")
         };

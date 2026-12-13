@@ -16,6 +16,7 @@ pre { margin:12px 0; font:14px/1.32 var(--font-mono,ui-monospace),monospace; wid
 pre[data-width="160"] { font-size:clamp(11px,1cqw,14px) }
 pre[data-width="108"], pre[data-width="110"] { font-size:clamp(10px,1.45cqw,14px) }
 pre[data-width="120"] { font-size:clamp(11px,1.32cqw,14px) }
+pre[data-width="88"] { font-size:clamp(10px,1.78cqw,14px) }
 pre[data-width="80"] { font-size:clamp(11px,1.98cqw,14px) }
 pre[data-width="64"] { font-size:clamp(9px,2.50cqw,14px) }
 [hidden] { display:none }
@@ -27,19 +28,19 @@ small { color:var(--muted-foreground,GrayText);font-size:12px }
 <strong>Ultra cockpit</strong>
 <select id="scene" aria-label="Screen">
 <option value="01">01 · Empty ledger</option><option value="02">02 · Ready</option>
-<option value="03">03 · Colab rate check</option><option value="04">04 · Two jobs</option>
+<option value="03">03 · Colab rate check</option><option value="04" selected>04 · Two jobs</option>
 <option value="05">05 · Rate limit</option><option value="06">06 · Reserve change</option>
-<option value="07" selected>07 · Stop request</option><option value="08">08 · Balance check</option>
+<option value="07">07 · Stop request</option><option value="08">08 · Balance check</option>
 <option value="09">09 · Offline</option><option value="10">10 · Confirmation</option>
 <option value="11">11 · Search</option><option value="12">12 · GPU preview</option>
 </select>
-<select id="page" aria-label="Stop request page">
-<option value="">Home</option><option value="-jobs">Jobs</option>
+<select id="page" aria-label="Dashboard page">
+<option value="">Home</option><option value="-jobs" selected>Jobs</option>
 <option value="-usage">Usage</option><option value="-system">System</option>
 <option value="-all">All checks</option>
 </select>
 <select id="size" aria-label="Terminal dimensions">
-<option value="64">64×16</option><option value="80">80×24</option>
+<option value="64">64×16</option><option value="80">80×24</option><option value="88">88×22</option>
 <option value="108">108×26</option><option value="110">110×15</option><option value="120" selected>120×36</option><option value="160">160×48</option>
 </select>
 <select id="theme" aria-label="Terminal theme"><option>dark</option><option>light</option><option>mono</option></select>
@@ -62,7 +63,7 @@ const info = get("info"), page = get("page");
 const trials = ["02","03","07","08","09"];
 let index = 0, timeout;
 function render(id, expanded = false) {
-  page.hidden = !end.hidden || id !== "07";
+  page.hidden = !end.hidden || !["04", "07"].includes(id);
   const key = [id, width.value, theme.value].join("-") + (page.hidden ? "" : page.value);
   const details = get(key + "-info");
   info.hidden = !end.hidden || !details;
@@ -107,7 +108,7 @@ trial.addEventListener("click",()=>{
   },3000);
 });
 end.addEventListener("click",reset);
-width.value = innerWidth < 570 ? "64" : innerWidth < 700 ? "80" : "110";
+width.value = innerWidth < 570 ? "64" : innerWidth < 630 ? "80" : "88";
 if (matchMedia("(prefers-color-scheme: light)").matches) theme.value="light";
 reset();
 </script>

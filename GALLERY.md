@@ -40,6 +40,11 @@ The [terminal tests](fixtures/tui/terminal.py) use a private socket.
 They cover startup with a temporary home directory, a lost connection and automatic reconnection.
 The initial 1,000 CU grant does not appear as a balance on Home or Usage.
 An engine test records the same amount and checks that the report identifies it as a recorded balance.
+The Jobs test selects the second job at 88×22 and opens its details.
+The same ID stays visible at 110×15 and 64×12.
+The display tests check the column positions, the decimal points and the totals.
+They also check long names, both sides of the hourly limit and the position of the stop time.
+
 The 110×15 test starts demo 07 directly in a short terminal.
 The test also checks that a hidden confirmation cannot send a stop request at 64×11.
 At 64×12, the confirmation shows both job IDs and the controls.
@@ -80,9 +85,10 @@ Four of five readers must give the correct response for each screen.
 The pairs show the same conditions at 120×36. The new examples use event times that agree with the job status. The comparison hides the name and varies the position of each version.
 The images show terminal cells from `1cd0851` and the current Rust build.
 The new images omit empty rows below the last control.
-The gallery includes 288 main views and 126 detail views across six sizes and three themes.
-Select screen 07 to compare Home, Jobs, Usage, System and all checks with the same data.
-Select **Show details** on screen 03, 07 or 09.
+The gallery includes 420 main views and 252 detail views across seven sizes and three themes.
+The gallery opens on the Jobs page of screen 04.
+Select screen 04 or 07 to compare Home, Jobs, Usage, System and all checks with the same data.
+Select **Show details** on screen 03, 04, 07 or 09.
 
 | Screen | View A | View B |
 |---|---|---|

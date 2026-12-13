@@ -71,6 +71,12 @@ Enlarge the window to restore the controls. Press `q` to exit.
 | System | `2` | One problem at a time. The total shows how many of the 12 checks passed. |
 
 Run `./target/release/ultra tui --demo` to see two sample jobs.
+Press `J` to compare the jobs. Wide windows show the project in a separate column.
+In smaller windows, the project appears below its job.
+The Total row shows the combined maximum rate and the compute units set aside for both jobs.
+The hourly limit applies to the rate only.
+Press `j` to select the second job. Press `i` for its ID and time limits.
+
 Press `]` to see a stop request. Press `]` again to see the balance check after release.
 Press `[` to return to the previous example.
 Run `./target/release/ultra tui --demo 07` to start at the stop request.

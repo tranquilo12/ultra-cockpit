@@ -439,7 +439,7 @@ fn one_cell_change_and_stable_selection() {
     };
     let gpu = row("12.88");
     let tpu = row("3.554");
-    assert_eq!(end(gpu, "12.88"), end(tpu, "3.554"));
+    assert_eq!(end(gpu, "12.880"), end(tpu, "3.554"));
     assert_eq!(end(gpu, "16.315"), end(tpu, "4.502"));
     let job = s.selected_id.clone();
     let mut updated = s.snapshot.clone();
@@ -1177,4 +1177,146 @@ fn scene_keys_only_change_demo_data_and_respect_modal_input() {
     press(&mut scene, KeyCode::Char('['));
     assert_eq!(scene.search_buffer, "[");
     assert_eq!(scene.demo_scene, Some(4));
+}
+
+#[test]
+fn jobs_align_labels_values_and_totals_in_the_same_columns() {
+    let mut state = fixture_both_lanes_active();
+    for (w, h) in [(64, 12), (80, 24), (88, 22), (110, 15), (120, 36)] {
+        let text = overview_text(&state, w, h);
+        let lines: Vec<_> = text.lines().collect();
+        let row = |word: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(word))
+                .unwrap_or_else(|| panic!("Missing {word} in {w}x{h}\n{text}"))
+        };
+        let x = |y: usize, word: &str| {
+            let (prefix, _) = lines[y]
+                .split_once(word)
+                .unwrap_or_else(|| panic!("Missing {word} on row {y} in {w}x{h}\n{text}"));
+            unicode_width::UnicodeWidthStr::width(prefix)
+        };
+        let headers = row("Max. CU/h");
+        let total = row("Total");
+        let end_rate = x(headers, "Max. CU/h") + 9;
+        let end_held = x(headers, "CU set aside") + 12;
+        for (name, project, device, rate, held) in [
+            (
+                "DSpark D1-D8 judge",
+                "TPSExperiments",
+                "G4 GPU",
+                "12.880",
+                "16.315",
+            ),
+            (
+                "Pallas telemetry",
+                "abliteration-studio",
+                "v5e-1 TPU",
+                "3.554",
+                "4.502",
+            ),
+        ] {
+            let y = row(name);
+            assert_eq!(x(y, name), x(headers, "Colab jobs"));
+            assert_eq!(x(y, "Active"), x(headers, "Status"));
+            assert_eq!(x(y, rate) + rate.len(), end_rate);
+            assert_eq!(x(y, held) + held.len(), end_held);
+            if w >= 80 {
+                assert_eq!(x(y, device), x(headers, "Device"));
+            } else {
+                assert!(lines[y + 1].contains("Device") && lines[y + 1].contains(device));
+            }
+            if w >= 110 {
+                assert_eq!(x(y, project), x(headers, "Project"));
+            } else {
+                assert!(lines[y + 1].contains("Project") && lines[y + 1].contains(project));
+            }
+        }
+        assert_eq!(x(total, "16.434") + 6, end_rate);
+        assert_eq!(x(total, "20.817") + 6, end_held);
+        assert!(text.contains("1.566 CU/h below limit"));
+        if h >= 15 {
+            let local = row("j/k Select");
+            let global = row("r Refresh");
+            for (a, b) in [
+                ("j/k Select", "r Refresh"),
+                ("i Details", "K Stop all"),
+                ("p GPU rates", "? Help"),
+                ("Esc Back", "q Quit"),
+            ] {
+                assert_eq!(x(local, a), x(global, b));
+            }
+        }
+        press(&mut state, KeyCode::Char('j'));
+        press(&mut state, KeyCode::Char('i'));
+        let expanded = overview_text(&state, w, h);
+        assert!(
+            expanded.contains("l-tpu-02") && expanded.contains("Time limit"),
+            "{expanded}"
+        );
+        assert!(
+            expanded
+                .lines()
+                .nth(row("Pallas telemetry"))
+                .is_some_and(|l| l.contains("Pallas telemetry") && l.contains('▸')),
+            "{expanded}"
+        );
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Char('k'));
+    }
+}
+
+#[test]
+fn stop_age_stays_with_its_job_before_the_rate_limit() {
+    let mut st = fixture_shutdown_awaiting_provider();
+    press(&mut st, KeyCode::Char('J'));
+    for w in [64, 77, 78, 80, 88, 102, 104, 110, 120] {
+        let text = overview_text(&st, w, 15);
+        let lines: Vec<_> = text.lines().collect();
+        let row = |word: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(word))
+                .unwrap_or_else(|| panic!("missing {word} for {w}\n{text}"))
+        };
+        let stop = row("Stop requested");
+        let age = row("15 s ago");
+        assert!(stop < age && age < row("Hourly limit"), "{text}");
+        if w >= 78 {
+            assert_eq!(stop + 1, age);
+            assert_eq!(
+                lines[stop].find("Stop requested"),
+                lines[age].find("15 s ago"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn job_columns_hold_at_resize_boundaries_with_long_names_and_over_limit_rates() {
+    let mut st = ultra_tui::fixtures::fixture_rate_limit_exceeded();
+    press(&mut st, KeyCode::Char('J'));
+    st.snapshot.active_leases[0].job_label = "長い題名".repeat(20);
+    st.snapshot.active_leases[0].owner_id = "project".repeat(15);
+    st.snapshot.active_leases[0].accelerator = ultra_domain::Accelerator::A100_80G;
+    st.snapshot.active_leases[0].rate_max_mcu_h = ultra_domain::MilliCu(15_157);
+    st.snapshot.combined_rate_mcu_h = ultra_domain::MilliCu(22_161);
+    for w in [64, 77, 78, 79, 80, 81, 88, 101, 102, 103, 104, 105, 120] {
+        for h in [12, 15, 24] {
+            let text = overview_text(&st, w, h);
+            for label in [
+                "A100-80G GPU",
+                "Status unknown",
+                "15.157",
+                "7.004",
+                "22.161",
+                "4.161 CU/h over limit",
+                "K Stop all",
+            ] {
+                assert!(text.contains(label), "{w}x{h} {label}\n{text}");
+            }
+        }
+    }
 }

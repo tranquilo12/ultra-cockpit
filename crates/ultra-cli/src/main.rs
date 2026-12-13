@@ -511,7 +511,7 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
             state = ultra_tui::fixtures::demo(id).ok_or("Unknown gallery fixture")?;
         }
         let mut pages = vec![("", state.clone())];
-        if id == "07" {
+        if matches!(id, "04" | "07") {
             for (page, tab) in [
                 ("-jobs", InspectorTab::Jobs),
                 ("-usage", InspectorTab::Budget),
@@ -524,9 +524,9 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
                 pages.push((page, view));
             }
         }
-        let details = matches!(id, "03" | "07" | "09");
+        let details = matches!(id, "03" | "04" | "07" | "09");
         for (page, mut state) in pages {
-            for (w, h) in [(64, 16), (80, 24), (108, 26), (110, 15), (120, 36), (160, 48)] {
+            for (w, h) in [(64, 16), (80, 24), (88, 22), (108, 26), (110, 15), (120, 36), (160, 48)] {
                 for profile in ThemeProfile::ALL {
                     for suffix in ["", "-info"] {
                         state.show_diagnostics = !suffix.is_empty();

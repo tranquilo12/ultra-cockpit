@@ -200,6 +200,23 @@ def test_pages(server):
     print('OK: 108x26, four pages, all checks, audit details and help')
 
 
+def test_jobs(server):
+    with terminal(server, '04', (88, 22)) as (m, proc, _):
+        frame(m, b'Pallas')
+        os.write(m, b'J')
+        frame(m, b'20.817')
+        os.write(m, b'j')
+        frame(m, b'Pallas')
+        os.write(m, b'i')
+        frame(m, b'l-tpu-02')
+        for width, height in [(110, 15), (64, 12), (88, 22)]:
+            size(m, width, height)
+            proc.send_signal(signal.SIGWINCH)
+            frame(m, b'l-tpu-02')
+        assert not select.select([server], [], [], .1)[0], 'Jobs demo contacted daemon'
+    print('OK: job totals, selection and details at 88x22, 110x15 and 64x12')
+
+
 def test_short_window(server):
     # Start at the reported height. A resize after a larger first draw cannot
     # exercise the same path as launching directly in a short terminal.
@@ -296,6 +313,7 @@ if __name__ == '__main__':
         test_controls(listener)
         test_focus(listener)
         test_pages(listener)
+        test_jobs(listener)
         test_short_window(listener)
         if '--bench' in sys.argv:
             bench(listener)

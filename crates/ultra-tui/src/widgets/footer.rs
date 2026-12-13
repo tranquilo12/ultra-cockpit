@@ -103,6 +103,26 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
         );
         return;
     }
+    if state.active_tab == InspectorTab::Jobs
+        && !state.offline()
+        && !state.snapshot.active_leases.is_empty()
+        && notice.is_none()
+        && state.status_notice.is_none()
+    {
+        let local = if state.snapshot.active_leases.len() > 1 {
+            ["j/k Select", "i Details", "p GPU rates", "Esc Back"]
+        } else {
+            ["i Details", "p GPU rates", "", "Esc Back"]
+        };
+        let global = [refresh, stop.trim_end(), "? Help", "q Quit"];
+        let step = (w / 4).min(22);
+        for (i, (action, key)) in local.into_iter().zip(global).enumerate() {
+            let x = i as u16 * step;
+            p.text(first, x, step, action, t.body());
+            p.text(last, x, step, key, t.secondary());
+        }
+        return;
+    }
     if let Some(note) = notice {
         p.line(first, note, p.focus);
     } else if let Some(note) = &state.status_notice {
@@ -124,13 +144,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
             }
             InspectorTab::Gates => "a All checks    i Details    Esc Back",
             InspectorTab::Jobs if state.offline() => "Esc Back",
-            InspectorTab::Jobs if state.snapshot.active_leases.is_empty() => {
-                "p GPU rates    Esc Back"
-            }
-            InspectorTab::Jobs if state.snapshot.active_leases.len() == 1 => {
-                "i Details    p GPU rates    Esc Back"
-            }
-            InspectorTab::Jobs => "j/k Select    i Details    p GPU rates    Esc Back",
+            InspectorTab::Jobs => "p GPU rates    Esc Back",
             InspectorTab::Overview if state.show_diagnostics => "Esc Back    w History",
             InspectorTab::Overview if state.offline() => "i Last record    w History",
             InspectorTab::Overview => "i Details    w History    / Search",

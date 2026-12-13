@@ -208,8 +208,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, theme: &Theme) {
         && !state.offline()
         && !matches!(state.kill_flow, KillFlowState::ConfirmTarget(_));
     let mut full = page(area);
+    let available = area.width - 2 * (full.x - area.x);
     if dashboard && area.width >= 96 {
-        full.width = (area.width - 2 * (full.x - area.x)).min(134);
+        full.width = available.min(134);
+    } else if state.active_tab == InspectorTab::Jobs {
+        full.width = available.min(112);
     }
     pane.area = full;
     if matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) && !state.offline() {
