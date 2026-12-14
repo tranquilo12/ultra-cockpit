@@ -1,13 +1,39 @@
 //! Per-identity, per-scope single-flight ADC token refresh coordinator (P0-5 / Sec. 2.6).
 //!
 //! Ensures Colab and Notebook OAuth scopes never cross-contaminate, shares in-flight refresh
-//! results across concurrent waiters, bounds refresh duration, and cleans up failed attempts.
+//! results across concurrent waiters, bounds refresh duration, and never logs raw secrets.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+static OAUTH_REFRESH_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+
+use serde::Deserialize;
+use tokio::process::Command;
 use tokio::sync::{Mutex, broadcast};
+
+/// Redacted bearer token wrapper: `Debug` never prints raw credentials.
+#[derive(Clone)]
+pub struct SecretToken(Arc<str>);
+
+impl SecretToken {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(Arc::from(raw.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretToken([REDACTED])")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScopeKey {
@@ -22,17 +48,50 @@ pub struct CachedToken {
     pub expires_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct CachedGoogleAuth {
+    token: SecretToken,
+    quota_project: String,
+    from_gcloud_cli: bool,
+    expires_at: Instant,
+}
+
+#[derive(Deserialize)]
+struct AdcFile {
+    #[serde(rename = "type")]
+    cred_type: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+    quota_project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    #[serde(default = "default_expires_in")]
+    expires_in: u64,
+}
+
+fn default_expires_in() -> u64 {
+    3_600
+}
+
 pub struct SingleFlightAdc {
-    cache: Mutex<HashMap<ScopeKey, CachedToken>>,
+    cache: RwLock<HashMap<ScopeKey, CachedToken>>,
     in_flight: Mutex<HashMap<ScopeKey, broadcast::Sender<Result<CachedToken, String>>>>,
+    google_cache: RwLock<HashMap<ScopeKey, CachedGoogleAuth>>,
+    google_flights: Mutex<HashMap<ScopeKey, broadcast::Sender<Result<CachedGoogleAuth, String>>>>,
     timeout: Duration,
 }
 
 impl SingleFlightAdc {
     pub fn new(timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            google_cache: RwLock::new(HashMap::new()),
+            google_flights: Mutex::new(HashMap::new()),
             timeout,
         })
     }
@@ -46,14 +105,12 @@ impl SingleFlightAdc {
         F: FnOnce(ScopeKey) -> Fut,
         Fut: std::future::Future<Output = Result<CachedToken, String>>,
     {
-        // Fast path: cached token with >= 60s headroom.
+        // Fast path: lock-free / RwLock read check with >= 60s headroom.
+        if let Ok(guard) = self.cache.read()
+            && let Some(tok) = guard.get(&key)
+            && tok.expires_at > Instant::now() + Duration::from_secs(60)
         {
-            let guard = self.cache.lock().await;
-            if let Some(tok) = guard.get(&key)
-                && tok.expires_at > Instant::now() + Duration::from_secs(60)
-            {
-                return Ok(tok.clone());
-            }
+            return Ok(tok.clone());
         }
 
         // Single-flight join or become leader.
@@ -75,14 +132,14 @@ impl SingleFlightAdc {
                 .map_err(|e| format!("ADC broadcast error: {e}"))?;
         }
 
-        // Leader executes refresh within bounded timeout and ALWAYS removes in_flight entry.
         let res = match tokio::time::timeout(self.timeout, refresh_fn(key.clone())).await {
             Ok(inner) => inner,
             Err(_) => Err("ADC token refresh exceeded bounded timeout".to_string()),
         };
 
-        if let Ok(ref tok) = res {
-            let mut guard = self.cache.lock().await;
+        if let Ok(ref tok) = res
+            && let Ok(mut guard) = self.cache.write()
+        {
             guard.insert(key.clone(), tok.clone());
         }
 
@@ -95,12 +152,198 @@ impl SingleFlightAdc {
         }
         res
     }
+
+    /// Obtain a live Google OAuth2 bearer token + quota project + whether it came from `gcloud` CLI.
+    pub async fn get_google_access_token(
+        &self,
+        http: &reqwest::Client,
+        scope: &str,
+        quota_project_fallback: &str,
+    ) -> Result<(SecretToken, String, bool), String> {
+        let key = ScopeKey {
+            credential_id: "google-adc".into(),
+            quota_project: quota_project_fallback.to_string(),
+            scope: scope.to_string(),
+        };
+
+        if let Ok(guard) = self.google_cache.read()
+            && let Some(hit) = guard.get(&key)
+            && hit.expires_at > Instant::now() + Duration::from_secs(120)
+        {
+            return Ok((
+                hit.token.clone(),
+                hit.quota_project.clone(),
+                hit.from_gcloud_cli,
+            ));
+        }
+
+        let maybe_rx = {
+            let mut flights = self.google_flights.lock().await;
+            if let Some(tx) = flights.get(&key) {
+                Some(tx.subscribe())
+            } else {
+                let (tx, _rx) = broadcast::channel(8);
+                flights.insert(key.clone(), tx);
+                None
+            }
+        };
+
+        if let Some(mut rx) = maybe_rx {
+            let hit = tokio::time::timeout(self.timeout, rx.recv())
+                .await
+                .map_err(|_| "ADC token waiter timed out".to_string())?
+                .map_err(|e| format!("ADC broadcast error: {e}"))??;
+            return Ok((hit.token, hit.quota_project, hit.from_gcloud_cli));
+        }
+
+        let res = tokio::time::timeout(
+            self.timeout,
+            refresh_google_adc_token(http, quota_project_fallback),
+        )
+        .await
+        .unwrap_or_else(|_| Err("ADC OAuth2 refresh timed out".to_string()));
+
+        if let Ok(ref auth) = res
+            && let Ok(mut guard) = self.google_cache.write()
+        {
+            guard.insert(key.clone(), auth.clone());
+        }
+
+        let tx = {
+            let mut flights = self.google_flights.lock().await;
+            flights.remove(&key)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(res.clone());
+        }
+
+        res.map(|auth| (auth.token, auth.quota_project, auth.from_gcloud_cli))
+    }
+
+    /// Invalidate cached Google access token (e.g., on HTTP 401 before single retry).
+    pub fn invalidate_google_token(&self, scope: &str, quota_project_fallback: &str) {
+        let key = ScopeKey {
+            credential_id: "google-adc".into(),
+            quota_project: quota_project_fallback.to_string(),
+            scope: scope.to_string(),
+        };
+        if let Ok(mut guard) = self.google_cache.write() {
+            guard.remove(&key);
+        }
+    }
+}
+
+fn adc_file_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return Some(explicit);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let std_adc = home.join(".config/gcloud/application_default_credentials.json");
+    if std_adc.is_file() {
+        Some(std_adc)
+    } else {
+        None
+    }
+}
+
+async fn refresh_google_adc_token(
+    http: &reqwest::Client,
+    quota_project_fallback: &str,
+) -> Result<CachedGoogleAuth, String> {
+    let backoff = OAUTH_REFRESH_BACKOFF.get_or_init(|| RwLock::new(None));
+    let oauth_backed_off = backoff
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|until| Instant::now() < until);
+
+    if !oauth_backed_off
+        && let Some(path) = adc_file_path()
+        && let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(adc) = serde_json::from_str::<AdcFile>(&raw)
+        && adc.cred_type.as_deref() == Some("authorized_user")
+        && let (Some(cid), Some(csec), Some(rtok)) =
+            (adc.client_id, adc.client_secret, adc.refresh_token)
+    {
+        let qp = adc
+            .quota_project_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| quota_project_fallback.to_string());
+
+        let resp = http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", cid.as_str()),
+                ("client_secret", csec.as_str()),
+                ("refresh_token", rtok.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("oauth2 token request failed: {e}"))?;
+
+        if resp.status().is_success() {
+            let parsed: OAuthTokenResponse = resp
+                .json()
+                .await
+                .map_err(|e| format!("oauth2 token JSON decode failed: {e}"))?;
+            let ttl_s = parsed.expires_in.clamp(180, 3_600);
+            return Ok(CachedGoogleAuth {
+                token: SecretToken::new(parsed.access_token),
+                quota_project: qp,
+                from_gcloud_cli: false,
+                expires_at: Instant::now() + Duration::from_secs(ttl_s),
+            });
+        }
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
+        ) && let Ok(mut guard) = backoff.write()
+        {
+            *guard = Some(Instant::now() + Duration::from_secs(600));
+        }
+    }
+
+    // Fallback: single-flight `gcloud auth print-access-token` (never logged).
+    let mut cmd = Command::new("gcloud");
+    cmd.args(["--quiet", "auth", "print-access-token"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("gcloud print-access-token spawn error: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("gcloud print-access-token exited {}", out.status));
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() {
+        return Err("empty access token from gcloud".into());
+    }
+    Ok(CachedGoogleAuth {
+        token: SecretToken::new(tok),
+        quota_project: quota_project_fallback.to_string(),
+        from_gcloud_cli: true,
+        expires_at: Instant::now() + Duration::from_secs(3_000),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn secret_token_debug_is_redacted() {
+        let tok = SecretToken::new("ya29.super-secret-value");
+        let dbg = format!("{tok:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(dbg.contains("REDACTED"));
+    }
 
     #[tokio::test]
     async fn single_flight_coalesces_waiters_and_isolates_scopes() {
@@ -152,7 +395,6 @@ mod tests {
         assert_eq!(r2.unwrap().unwrap().opaque_token_id, "tok-colab");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Notebook scope is strictly separate and triggers its own refresh.
         let rn = adc
             .get_or_refresh(k_notebook, |_| async {
                 Ok(CachedToken {

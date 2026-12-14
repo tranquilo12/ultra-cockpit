@@ -1,5 +1,5 @@
-use rusqlite::{Transaction, params};
 use crate::StoreError;
+use rusqlite::{Transaction, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxStatus {
@@ -26,6 +26,15 @@ pub struct NewOutboxEffect<'a> {
     pub effect_kind: &'a str,
     pub payload_json: &'a str,
     pub wall_s: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOutboxItem {
+    pub outbox_id: i64,
+    pub lease_id: String,
+    pub effect_kind: String,
+    pub payload_json: String,
+    pub attempts: i64,
 }
 
 pub fn enqueue_effect(

@@ -2,8 +2,14 @@ use std::time::Instant;
 
 use thiserror::Error;
 use ultra_contract::{CockpitSnapshot, DoctorReport, GateStatus, KillOutcome};
-use ultra_domain::{Accelerator, AdmissionDecision, AdmissionPolicy, BenchReceipt, LeaseState, MilliCu, Seconds};
-use ultra_store::{LedgerWriter, StoreError, snapshot::read_snapshot_from_conn};
+use ultra_domain::{
+    Accelerator, AdmissionDecision, AdmissionPolicy, BenchReceipt, LeaseState, MicroUsd, MilliCu,
+    Seconds,
+};
+use ultra_store::{
+    InMemoryTelemetry, LedgerWriter, OutboxStatus, PendingOutboxItem, StoreError,
+    snapshot::{read_snapshot_from_conn, read_snapshot_with_in_memory_telemetry},
+};
 use uuid::Uuid;
 
 use crate::clock::{ClockSample, SleepDetection, detect_sleep_gap};
@@ -145,7 +151,7 @@ impl CockpitEngine {
             None
         } else {
             Some(ClockSample {
-                boot_uuid,
+                boot_uuid: std::borrow::Cow::Owned(boot_uuid),
                 uptime_ns: last_up,
                 monotonic_ns: last_mono,
                 wall_s: last_wall,
@@ -198,8 +204,11 @@ impl CockpitEngine {
         observed_wall_s: i64,
         oldest_tranche_age_days: u16,
     ) -> Result<(), EngineError> {
-        self.writer
-            .record_balance_refresh(balance_mcu, observed_wall_s, oldest_tranche_age_days)?;
+        self.writer.record_balance_refresh(
+            balance_mcu,
+            observed_wall_s,
+            oldest_tranche_age_days,
+        )?;
         Ok(())
     }
 
@@ -230,6 +239,101 @@ impl CockpitEngine {
         Ok(self.writer.record_bench_receipt(receipt, wall_s)?)
     }
 
+    pub fn record_flow_usage(
+        &mut self,
+        owner_id: &str,
+        video_delta: i64,
+        music_delta: i64,
+        wall_s: i64,
+        note: &str,
+    ) -> Result<(), EngineError> {
+        Ok(self
+            .writer
+            .record_flow_usage(owner_id, video_delta, music_delta, wall_s, note)?)
+    }
+
+    pub fn record_gcp_spend_settled(
+        &mut self,
+        idempotency_key: &str,
+        owner_id: &str,
+        project_id: &str,
+        route: &str,
+        cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<i64, EngineError> {
+        Ok(self.writer.record_gcp_spend_settled(
+            idempotency_key,
+            owner_id,
+            project_id,
+            route,
+            cost_uusd,
+            wall_s,
+        )?)
+    }
+
+    pub fn upsert_telemetry_cache(
+        &mut self,
+        source_key: &str,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+        audit_note: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Ok(self.writer.upsert_telemetry_cache(
+            source_key,
+            observed_wall_s,
+            ok,
+            payload_json,
+            audit_note,
+        )?)
+    }
+
+    pub fn pending_outbox_items(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingOutboxItem>, EngineError> {
+        Ok(self.writer.pending_outbox_items(limit)?)
+    }
+
+    pub fn set_outbox_status(
+        &mut self,
+        outbox_id: i64,
+        status: OutboxStatus,
+        wall_s: i64,
+    ) -> Result<(), EngineError> {
+        Ok(self.writer.set_outbox_status(outbox_id, status, wall_s)?)
+    }
+
+    pub fn settling_leases(&self) -> Result<Vec<(String, i64)>, EngineError> {
+        Ok(self.writer.settling_leases()?)
+    }
+
+    pub fn auto_finalize_settled_leases(
+        &mut self,
+        now_wall_s: i64,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(self
+            .writer
+            .auto_finalize_settled_leases(now_wall_s, self.policy.settle_cooldown_s.0)?)
+    }
+
+    pub fn reconcile_unknown_leases_zero_active(
+        &mut self,
+        wall_s: i64,
+        note: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(self
+            .writer
+            .reconcile_unknown_leases_zero_active(wall_s, note)?)
+    }
+
+    pub fn upsert_telemetry_batch(
+        &mut self,
+        items: &[(&str, i64, bool, &str, Option<&str>)],
+    ) -> Result<(), EngineError> {
+        Ok(self.writer.upsert_telemetry_batch(items)?)
+    }
+
     pub fn capture_snapshot(
         &mut self,
         now_wall_s: i64,
@@ -244,6 +348,25 @@ impl CockpitEngine {
             daemon_connected,
             doctor,
             Instant::now(),
+        )?)
+    }
+
+    pub fn capture_snapshot_with_telemetry(
+        &mut self,
+        now_wall_s: i64,
+        daemon_connected: bool,
+        doctor: DoctorReport,
+        telemetry: &InMemoryTelemetry,
+    ) -> Result<CockpitSnapshot, EngineError> {
+        self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+        Ok(read_snapshot_with_in_memory_telemetry(
+            self.writer.raw_connection(),
+            self.snapshot_seq,
+            now_wall_s,
+            daemon_connected,
+            doctor,
+            Instant::now(),
+            Some(telemetry),
         )?)
     }
 }
@@ -302,7 +425,8 @@ mod tests {
         let writer = LedgerWriter::open_in_memory(t0).unwrap();
         let mut eng = CockpitEngine::new(writer, AdmissionPolicy::default());
         seed_all_gates(&mut eng, t0);
-        eng.record_balance_refresh(MilliCu(750_000), t0, 30).unwrap();
+        eng.record_balance_refresh(MilliCu(750_000), t0, 30)
+            .unwrap();
 
         // Admit safe G4 lease
         let (gpu_id, dec1) = eng
@@ -339,10 +463,14 @@ mod tests {
             .unwrap();
         assert!(bad_id.is_none());
         assert!(!bad_dec.allowed);
-        assert!(bad_dec.reasons.contains(&AdmissionBlockReason::CombinedRateExceeded {
-            combined_mcu_h: MilliCu(19_884),
-            cap_mcu_h: MilliCu(18_000),
-        }));
+        assert!(
+            bad_dec
+                .reasons
+                .contains(&AdmissionBlockReason::CombinedRateExceeded {
+                    combined_mcu_h: MilliCu(19_884),
+                    cap_mcu_h: MilliCu(18_000),
+                })
+        );
 
         // Establish initial clock sample before sleep
         let c0 = ClockSample {
@@ -351,7 +479,10 @@ mod tests {
             monotonic_ns: 1_000_000_000_000,
             wall_s: t0 + 20,
         };
-        assert_eq!(eng.reaper_clock_tick(&c0, 5).unwrap().0, SleepDetection::FirstSample);
+        assert_eq!(
+            eng.reaper_clock_tick(&c0, 5).unwrap().0,
+            SleepDetection::FirstSample
+        );
 
         // Operator requests stop, then Mac goes to sleep before provider confirms!
         let (outcome, stopped, outbox_ids) = eng
@@ -386,9 +517,11 @@ mod tests {
             )
             .unwrap();
         assert!(!blocked_recon.allowed);
-        assert!(blocked_recon
-            .reasons
-            .contains(&AdmissionBlockReason::ReconciliationPending));
+        assert!(
+            blocked_recon
+                .reasons
+                .contains(&AdmissionBlockReason::ReconciliationPending)
+        );
 
         // Reconciliation confirms provider release at t0 + 640 -> starts 1,200 s cooldown (ready at t0 + 1840)
         eng.confirm_release(&gpu_id, t0 + 640).unwrap();
@@ -416,7 +549,11 @@ mod tests {
                 t0 + 1_860,
             )
             .unwrap();
-        assert!(ok_dec.allowed, "expected clean admission after settlement, got {:?}", ok_dec.reasons);
+        assert!(
+            ok_dec.allowed,
+            "expected clean admission after settlement, got {:?}",
+            ok_dec.reasons
+        );
         assert!(ok_id.is_some());
     }
 }

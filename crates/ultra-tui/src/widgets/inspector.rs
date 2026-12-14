@@ -218,16 +218,46 @@ fn rows(state: &AppState) -> Vec<Row> {
                 ],
             })
             .collect(),
-        InspectorTab::Doctor => s
-            .doctor
-            .checks
-            .iter()
-            .map(|c| Row {
-                label: c.summary.clone(),
-                value: if c.ok { "OK" } else { "Check" }.into(),
-                notes: vec![c.detail.clone(), c.category.clone()],
-            })
-            .collect(),
+        InspectorTab::Doctor => {
+            let mut list: Vec<Row> = s
+                .doctor
+                .checks
+                .iter()
+                .map(|c| Row {
+                    label: c.summary.clone(),
+                    value: if c.ok { "OK" } else { "Check" }.into(),
+                    notes: vec![c.detail.clone(), c.category.clone()],
+                })
+                .collect();
+            for svc in &s.local_services {
+                let lat = svc
+                    .latency_ms
+                    .map(|m| format!("{m}ms"))
+                    .unwrap_or_else(|| "timeout".into());
+                list.push(Row {
+                    label: format!("{} · {}", svc.label, svc.status_text),
+                    value: if svc.ok { "OK" } else { "Check" }.into(),
+                    notes: vec![format!("{}   ({lat})", svc.endpoint), svc.detail.clone()],
+                });
+            }
+            if let Some(c) = &s.colab_api {
+                list.push(Row {
+                    label: format!("GCP Colab APIs · {}", c.summary),
+                    value: if c.colaboratory_enabled { "OK" } else { "Off" }.into(),
+                    notes: vec![
+                        format!(
+                            "project={}  colaboratory={}  notebook={}  budgets={}",
+                            c.project_id,
+                            c.colaboratory_enabled,
+                            c.notebook_enabled,
+                            c.billing_budgets_enabled
+                        ),
+                        format!("colab CLI installed: {}", c.colab_cli_installed),
+                    ],
+                });
+            }
+            list
+        }
         InspectorTab::Search => state
             .results()
             .into_iter()
@@ -250,7 +280,13 @@ fn rows(state: &AppState) -> Vec<Row> {
     }
 }
 
-fn render_list_body(p: &mut Panel<'_>, state: &AppState, data: &[Row], selected: usize, framed: bool) {
+fn render_list_body(
+    p: &mut Panel<'_>,
+    state: &AppState,
+    data: &[Row],
+    selected: usize,
+    framed: bool,
+) {
     let t = p.theme;
     let w = p.w();
     let mut y = 0u16;

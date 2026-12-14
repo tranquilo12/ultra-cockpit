@@ -1,14 +1,18 @@
-use std::process::Command;
+use std::borrow::Cow;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::OnceLock;
+#[cfg(not(target_os = "macos"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Dual-clock sample captured on macOS to distinguish awake time from sleep gaps (P0-4).
 ///
 /// - `uptime_ns`: `CLOCK_UPTIME_RAW` (excludes macOS sleep)
 /// - `monotonic_ns`: `CLOCK_MONOTONIC_RAW` (includes macOS sleep)
-/// - `boot_uuid`: `kern.bootsessionuuid` (reboot invalidates stored monotonic samples)
+/// - `boot_uuid`: `kern.bootsessionuuid` (zero-alloc borrowed `&'static str` on live host reads)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockSample {
-    pub boot_uuid: String,
+    pub boot_uuid: Cow<'static, str>,
     pub uptime_ns: u64,
     pub monotonic_ns: u64,
     pub wall_s: i64,
@@ -62,19 +66,75 @@ impl SystemClockSource for HostMacClock {
 }
 
 #[cfg(target_os = "macos")]
-fn clock_gettime_ns(clock_id: libc::clockid_t) -> u64 {
-    let mut ts = libc::timespec {
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_continuous_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+static MACH_TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static WALL_SYNC_MONO_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static WALL_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn wall_s_fast(mono_ns: u64) -> i64 {
+    let last_sync = WALL_SYNC_MONO_NS.load(Ordering::Acquire);
+    let offset = WALL_OFFSET_NS.load(Ordering::Relaxed);
+    if offset != 0 && mono_ns.saturating_sub(last_sync) < 50_000_000 {
+        let approx_ns = (i128::from(mono_ns) + i128::from(offset)).max(0);
+        return (approx_ns / 1_000_000_000) as i64;
+    }
+    let mut tv = libc::timeval {
         tv_sec: 0,
-        tv_nsec: 0,
+        tv_usec: 0,
     };
-    // SAFETY: `ts` is a valid aligned pointer to `libc::timespec`.
-    let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
-    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
+    // SAFETY: `tv` is a valid `libc::timeval` pointer; null `tz` is standard.
+    let rc = unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) };
+    if rc != 0 {
+        return 0;
+    }
+    let wall_ns = i128::from(tv.tv_sec)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i128::from(tv.tv_usec).saturating_mul(1_000));
+    let new_offset = (wall_ns - i128::from(mono_ns)) as i64;
+    WALL_OFFSET_NS.store(new_offset, Ordering::Relaxed);
+    WALL_SYNC_MONO_NS.store(mono_ns.max(1), Ordering::Release);
+    tv.tv_sec
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn mach_timebase_cached() -> (u64, u64) {
+    *MACH_TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: `info` is a valid aligned `MachTimebaseInfo` struct.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.denom > 0 {
+            (u64::from(info.numer.max(1)), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn ticks_to_ns(ticks: u64, numer: u64, denom: u64) -> u64 {
+    if numer == denom {
+        ticks
     } else {
-        0
+        ((u128::from(ticks) * u128::from(numer)) / u128::from(denom)) as u64
     }
 }
 
@@ -86,37 +146,81 @@ fn clock_gettime_ns(_clock_id: i32) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_boot_uuid() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("/usr/sbin/sysctl")
-            .args(["-n", "kern.bootsessionuuid"])
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
+static BOOT_UUID: OnceLock<String> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn query_boot_uuid_sysctl() -> String {
+    let mut len: libc::size_t = 0;
+    // SAFETY: `c"kern.bootsessionuuid"` is NUL-terminated; passing null `oldp` queries length only.
+    let rc_len = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_len != 0 || len == 0 || len > 256 {
+        return "unknown-boot".to_string();
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has exact capacity `len` returned by `sysctlbyname`, and `len` is updated in-place.
+    let rc_val = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_val == 0 && len > 0 {
+        let valid_len = len.min(buf.len());
+        let trimmed = std::str::from_utf8(&buf[..valid_len])
+            .unwrap_or("")
+            .trim_end_matches('\0')
+            .trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     "unknown-boot".to_string()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn query_boot_uuid_sysctl() -> String {
+    "unknown-boot".to_string()
+}
+
+/// Cached boot session UUID (immutable across process lifetime; zero subprocess spawns).
+pub fn boot_uuid_cached() -> &'static str {
+    BOOT_UUID.get_or_init(query_boot_uuid_sysctl).as_str()
+}
+
+#[inline]
 pub fn read_host_clock() -> ClockSample {
-    let wall_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     #[cfg(target_os = "macos")]
-    let (uptime_ns, monotonic_ns) = (
-        clock_gettime_ns(libc::CLOCK_UPTIME_RAW),
-        clock_gettime_ns(libc::CLOCK_MONOTONIC_RAW),
-    );
+    let (wall_s, uptime_ns, monotonic_ns) = {
+        let (numer, denom) = mach_timebase_cached();
+        // SAFETY: `mach_absolute_time` and `mach_continuous_time` have no preconditions.
+        let (up_ticks, mono_ticks) = unsafe { (mach_absolute_time(), mach_continuous_time()) };
+        let uptime_ns = ticks_to_ns(up_ticks, numer, denom);
+        let monotonic_ns = ticks_to_ns(mono_ticks, numer, denom);
+        let wall_s = wall_s_fast(monotonic_ns);
+        (wall_s, uptime_ns, monotonic_ns)
+    };
     #[cfg(not(target_os = "macos"))]
-    let (uptime_ns, monotonic_ns) = (clock_gettime_ns(0), clock_gettime_ns(0));
+    let (wall_s, uptime_ns, monotonic_ns) = (
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        clock_gettime_ns(0),
+        clock_gettime_ns(0),
+    );
     ClockSample {
-        boot_uuid: read_boot_uuid(),
+        boot_uuid: Cow::Borrowed(boot_uuid_cached()),
         uptime_ns,
         monotonic_ns,
         wall_s,
@@ -165,6 +269,22 @@ mod tests {
         assert_eq!(
             detect_sleep_gap(Some(&prev), &now, 5),
             SleepDetection::RebootDetected
+        );
+    }
+
+    #[test]
+    fn host_clock_boot_uuid_is_cached_and_fast() {
+        let first = read_host_clock();
+        assert!(!first.boot_uuid.is_empty());
+        assert_ne!(first.boot_uuid, "unknown-boot");
+        let t0 = std::time::Instant::now();
+        for _ in 0..1_000 {
+            let s = read_host_clock();
+            std::hint::black_box(s.uptime_ns);
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "1000 clock samples should not spawn subprocesses"
         );
     }
 }

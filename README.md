@@ -9,17 +9,29 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 | Crate | Responsibility |
 |---|---|
 | `crates/ultra-domain` | Pure deterministic math: exact checked `u128` mCU ceiling, `MicroUsd`, `B-E-L-W-T` + overrun proof, 8-state lease FSM, two-axis taint lattice, 12-owner conservation, `bench_receipts.verdict`. Zero I/O/SQL/HTTP/clocks. |
-| `crates/ultra-contract` | Versioned IPC protocol (`v1`), immutable `CockpitSnapshot`, `KillOutcome`, `DoctorReport`, `SearchHitView`. |
-| `crates/ultra-store` | SQLite 3.54+ `STRICT` + `WAL` + checksummed numbered migrations, single-writer `LedgerWriter` (`BEGIN IMMEDIATE`, `trusted_schema=OFF`, `recursive_triggers=ON`), and short-transaction `mode=ro` `LedgerReader`. |
-| `crates/ultra-engine` | Admission coordinator, 1,200 s settlement enforcement, macOS dual-clock (`CLOCK_UPTIME_RAW` vs `CLOCK_MONOTONIC_RAW` + `kern.bootsessionuuid`) sleep-gap & reboot recovery. |
-| `crates/ultra-gates` | Read-only host diagnostics (`ultra doctor`) across the five macOS credential directories, `litellm-platform` loopback check, and host binaries. |
-| `crates/ultra-control` | Exclusive single-writer `ultra-daemon` over private Unix-domain socket (`0700` dir, `0600` sock, peer UID verified), `tokio::sync::watch` snapshot publisher, priority shutdown queue, localhost HTTP (`127.0.0.1:4010/:4011/:4012`), 7 Draft 2020-12 MCP policy tools + per-scope single-flight ADC lock, and 60 s sleep-aware reaper. |
+| `crates/ultra-contract` | Versioned IPC protocol (`v1`) with `"UC" + u32_le + postcard` binary framing, `Arc<CockpitSnapshot>`, `KillOutcome`, `DoctorReport`, `SearchHitView`, and 4 KiB zero-syscall `mmap` seqlock shared header (`status.shm`). |
+| `crates/ultra-store` | SQLite 3.54+ `STRICT` + `WAL` + checksummed migrations (v3 covering indexes, `prepare_cached`, 64 MiB mmap), single-writer `LedgerWriter` (`BEGIN IMMEDIATE`, `trusted_schema=OFF`, `recursive_triggers=ON`), short-transaction `mode=ro` `LedgerReader`, and read-only `rag.db` FTS search (`search_rag_db`). |
+| `crates/ultra-engine` | Admission coordinator, 1,200 s settlement enforcement, zero-fork macOS dual-clock (`mach_absolute_time` + `mach_continuous_time` + cached `kern.bootsessionuuid` + 50 ms wall anchor, `19.5 ns` p50) sleep-gap & reboot recovery. |
+| `crates/ultra-gates` | Read-only host diagnostics (`ultra doctor`) across five macOS credential dirs, `litellm-platform` loopback check, stat-inode L1/L2 cached host binaries (`<sdk_root>/VERSION` for `gcloud`), fail-safe non-blocking idle port pre-check, native macOS `libproc` listener inspection, and G9/G10/G12 probes. |
+| `crates/ultra-control` | Pinned `"ultra-ledger-writer"` OS thread with priority shutdown preemption, lock-free `ArcSwap<SnapshotBundle>` read plane, dual-mode binary push UDS IPC (`0700` dir, `0600` sock, peer UID verified), `Notify`-driven outbox + 1,200 s settlement watcher, HTTP/2 Google Cloud REST collectors + single-flight ADC, localhost HTTP/SSE (`127.0.0.1:4010/:4011/:4012`), and `ultra-bench` harness. |
 | `crates/ultra-tui` | Ratatui pages for jobs, usage and system checks. The TUI filters terminal control characters and verifies the job IDs before a stop command. |
-| `crates/ultra-cli` | `ultra` binary (`clap`), IPC client, explicit `--offline-ro` diagnostic mode, `ultra demo`, and `ultra tui`. |
+| `crates/ultra-cli` | Lean `ultra` binary (`clap`, zero HTTP/TLS dependencies), binary `postcard` IPC, `status --fast` `mmap` seqlock reader, `SyncTelemetryWait`, persistent UDS `Subscribe` push TUI, `--offline-ro` diagnostics, and `ultra demo`. |
+
+## Frontier Backend Performance
+
+All 13 frontier backend targets are met end-to-end across Waves 1–3b on macOS (see [FRONTIER_BACKEND_BENCHMARKS.md](FRONTIER_BACKEND_BENCHMARKS.md) for full methodology, per-wave data, and raw JSON ledgers):
+
+- **Dual-clock sample (`M1`):** `1.08 ms` → **`19.5 ns`** (**55,209×** speedup; zero subprocess forks or heap allocations).
+- **In-proc / Actor snapshot read (`M2` / `M2b`):** `1,709 ns` / `1,224.5 us` → **`7.16 ns`** (**239×**) / **`0.083 us`** (**14,753×**) via `ArcSwap` + `Arc<CockpitSnapshot>`.
+- **UDS IPC / `mmap` seqlock (`M3` / `M4`):** `1,242.3 us` JSON → **`11.5 us`** persistent binary `postcard` (**108×**), **`43.7 us`** push wake, and **`3.91 ns`** via 4 KiB `status.shm`.
+- **Aged 10k-row SQLite snapshot (`M5`):** `397.5 us` → **`149.3 us`** (**2.66×**) with schema v3 covering indexes and `prepare_cached`.
+- **Host diagnostics & probes (`M6` / `M7`):** `441.3 / 449.6 ms` → **`0.746 ms`** cold / **`0.013 ms`** warm (**592× / 34,256×**); keep-alive loopback probes `5.03 ms` → **`0.104 ms`** (**48.6×**).
+- **Stop outbox & settlement recovery (`M8` / `M9`):** `9,944 ms` → **`1.43 ms`** (**6,955×**); 1,200 s post-cooldown auto-unlock recovered at **`3.51 ms`** lag.
+- **Live Cloud REST sync (`M10`):** BigQuery `10.68 s` CLI → **`713.3 ms`** live HTTP/2 `JOB_CREATION_OPTIONAL` (**15.0×**) / **`0.013 ms`** warm 60 s coherence cache; full warm sync `14.36 s` → **`3.97 ms`** (**3,619×**).
 
 ## Run with local data
 
-The dashboard reads the local SQLite ledger and Mac checks. It does not retrieve usage from Google.
+To run with strictly local SQLite ledger and Mac checks (no Google Cloud or CLI collectors), set `ULTRA_DISABLE_COLLECTORS=1`.
 A new ledger has no Colab balance on record. The plan amount of 1,000 CU is an initial value.
 A zero in the local ledger cannot confirm the balance of an account.
 The Cloud total includes charges and amounts on hold.
@@ -33,10 +45,10 @@ cargo build --locked --release --bin ultra --bin ultra-daemon
 Start the local service in the first tab. Keep this tab open.
 
 ```bash
-ULTRA_BIND_HTTP=0 ./target/release/ultra-daemon
+ULTRA_BIND_HTTP=0 ULTRA_DISABLE_COLLECTORS=1 ./target/release/ultra-daemon
 ```
 
-This command uses a private Unix socket. It keeps the HTTP ports closed.
+This command binds the private Unix socket (`daemon.sock`) and 4 KiB seqlock shared header (`status.shm`) while keeping HTTP ports closed. (Omit `ULTRA_DISABLE_COLLECTORS=1` to enable live read-only `agy`, BigQuery REST, Colab, and localhost probes.)
 The service creates `~/.local/share/ultra-cockpit/cockpit.db` on first use.
 
 Start the dashboard in the second tab.
@@ -45,10 +57,10 @@ Start the dashboard in the second tab.
 ./target/release/ultra tui
 ```
 
-The TUI requests a local record each second. The UTC time on wide screens identifies the record.
+The TUI maintains a single persistent binary `Subscribe` push stream over the Unix socket (`0` idle polls/sec). The UTC time on wide screens identifies the record.
 Press `4` for the Mac check results. Press `d` to repeat the checks.
 Press `q` to close the dashboard. Press `Ctrl+C` in the first tab to stop the service.
-For one report, use `./target/release/ultra status` while the service runs.
+While the daemon runs, `./target/release/ultra status --fast` reads `status.shm` directly in nanoseconds, `./target/release/ultra sync` triggers a parallel collector refresh via `SyncTelemetryWait`, and `./target/release/ultra probe` runs G9/G10/G12 probes.
 
 ## Terminal controls
 
@@ -139,6 +151,15 @@ cargo test --workspace
 # Run read-only host audit & budget conservation check
 ./target/release/ultra doctor
 ./target/release/ultra budget
+
+# Fast daemon status (~4 ns mmap shm), live sync & G9/G10/G12 probes (requires running ultra-daemon)
+./target/release/ultra status --fast
+./target/release/ultra sync
+./target/release/ultra probe
+
+# Run standardized backend benchmark suite (isolated temp DB/UDS/SHM; add --live-cloud for live GCP/agy)
+cargo build --locked --release --bin ultra-bench
+./target/release/ultra-bench --wave verify --out target/bench/verify.json
 
 # Build both binaries. Run the isolated demo.
 cargo build --locked --release --bin ultra --bin ultra-daemon

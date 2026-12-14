@@ -7,6 +7,9 @@
 //! - 60-second dual-clock macOS sleep-aware reaper
 
 pub mod adc;
+pub mod colab;
+pub mod collectors;
+pub mod gcp_http;
 pub mod ipc;
 pub mod mcp;
 pub mod pwa;
@@ -29,4 +32,8 @@ pub fn default_db_path() -> PathBuf {
 
 pub fn default_socket_path() -> PathBuf {
     default_state_dir().join("daemon.sock")
+}
+
+pub fn default_shm_path() -> PathBuf {
+    default_state_dir().join("status.shm")
 }

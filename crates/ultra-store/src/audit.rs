@@ -1,5 +1,5 @@
-use rusqlite::{Transaction, params};
 use crate::StoreError;
+use rusqlite::{Transaction, params};
 
 pub fn append_audit_event(
     tx: &Transaction<'_>,

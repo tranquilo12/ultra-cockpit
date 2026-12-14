@@ -416,13 +416,22 @@ impl AppState {
                 .iter()
                 .map(|b| b.receipt_id.clone())
                 .collect(),
-            InspectorTab::Doctor => self
-                .snapshot
-                .doctor
-                .checks
-                .iter()
-                .map(|c| c.check_id.clone())
-                .collect(),
+            InspectorTab::Doctor => {
+                let mut ids: Vec<String> = self
+                    .snapshot
+                    .doctor
+                    .checks
+                    .iter()
+                    .map(|c| c.check_id.clone())
+                    .collect();
+                for svc in &self.snapshot.local_services {
+                    ids.push(format!("svc:{}", svc.service_id));
+                }
+                if self.snapshot.colab_api.is_some() {
+                    ids.push("colab:api".to_string());
+                }
+                ids
+            }
             InspectorTab::Search => self.results().into_iter().map(|r| r.id).collect(),
         }
     }
@@ -539,6 +548,28 @@ impl AppState {
                 &e.summary,
                 "Audit",
                 &format!("Event #{}   {}", e.event_id, e.severity),
+            );
+        }
+        for svc in &s.local_services {
+            add(
+                format!("svc:{}", svc.service_id),
+                &format!("{}  {}", svc.label, svc.status_text),
+                if svc.ok { "UP" } else { "DOWN" },
+                &format!("{}   {}", svc.endpoint, svc.detail),
+            );
+        }
+        if let Some(c) = &s.colab_api {
+            add(
+                "colab:api".to_string(),
+                &format!("GCP Colab APIs · {}", c.summary),
+                &c.project_id,
+                &format!(
+                    "colaboratory={} notebook={} budgets={} cli={}",
+                    c.colaboratory_enabled,
+                    c.notebook_enabled,
+                    c.billing_budgets_enabled,
+                    c.colab_cli_installed
+                ),
             );
         }
         rows

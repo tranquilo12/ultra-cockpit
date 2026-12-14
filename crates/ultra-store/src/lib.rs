@@ -12,8 +12,12 @@ use thiserror::Error;
 
 pub use audit::append_audit_event;
 pub use migrations::{MIGRATIONS, Migration, verify_and_apply_migrations};
-pub use outbox::{NewOutboxEffect, OutboxStatus, enqueue_effect, mark_effect_status};
-pub use snapshot::LedgerReader;
+pub use outbox::{
+    NewOutboxEffect, OutboxStatus, PendingOutboxItem, enqueue_effect, mark_effect_status,
+};
+pub use snapshot::{
+    InMemoryTelemetry, LedgerReader, read_snapshot_with_in_memory_telemetry, search_rag_db,
+};
 pub use writer::{LedgerWriter, OpenMode};
 
 #[derive(Debug, Error)]
@@ -24,14 +28,18 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("migration checksum mismatch for v{version} ({name}): expected {expected}, found {actual}")]
+    #[error(
+        "migration checksum mismatch for v{version} ({name}): expected {expected}, found {actual}"
+    )]
     MigrationChecksumMismatch {
         version: i64,
         name: String,
         expected: String,
         actual: String,
     },
-    #[error("required sqlite pragma verification failed: {pragma} expected {expected}, got {actual}")]
+    #[error(
+        "required sqlite pragma verification failed: {pragma} expected {expected}, got {actual}"
+    )]
     PragmaVerificationFailed {
         pragma: &'static str,
         expected: &'static str,

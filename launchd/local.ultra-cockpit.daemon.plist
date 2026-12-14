@@ -10,6 +10,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>PATH</key>
+    <string>/Users/shriramsunder/google-cloud-sdk/bin:/Users/shriramsunder/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>ULTRA_BIND_HTTP</key>
     <string>1</string>
     <key>RUST_LOG</key>

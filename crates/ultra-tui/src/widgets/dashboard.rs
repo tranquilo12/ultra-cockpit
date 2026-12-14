@@ -12,8 +12,38 @@ use super::{
 use crate::{AppState, InspectorTab};
 use ratatui::layout::Rect;
 use ultra_contract::{AdmissionBannerState, DoctorReport, GateStatus, LeaseView};
-use ultra_domain::{Accelerator, LeaseState, MilliCu};
+use ultra_domain::{Accelerator, LeaseState, MicroUsd, MilliCu};
 use unicode_width::UnicodeWidthStr;
+
+fn format_signed_usd(micro: i64) -> String {
+    if micro < 0 {
+        format!("-{}", MicroUsd(micro.saturating_abs()).format_usd())
+    } else {
+        MicroUsd(micro).format_usd()
+    }
+}
+
+fn live_services_summary(s: &ultra_contract::CockpitSnapshot) -> String {
+    let up = s.local_services.iter().filter(|x| x.ok).count();
+    let total = s.local_services.len();
+    let names: Vec<&str> = s
+        .local_services
+        .iter()
+        .filter(|x| x.ok)
+        .map(|x| match x.service_id.as_str() {
+            "mlx-dspark" => "mlx",
+            "litellm-proxy" => "litellm",
+            "prometheus" => "prom",
+            "cockpit-mcp" => "mcp",
+            other => other,
+        })
+        .collect();
+    if names.is_empty() {
+        format!("{up}/{total} up (all offline)")
+    } else {
+        format!("{up}/{total} up ({})", names.join(", "))
+    }
+}
 
 pub(super) fn mac_summary(doctor: &DoctorReport) -> String {
     let count = doctor.checks.len();
@@ -163,7 +193,13 @@ fn headline_compact(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
             } else {
                 3
             };
-            p.text(y + 1, left, p.w().saturating_sub(left), &msg.reason, p.theme.body());
+            p.text(
+                y + 1,
+                left,
+                p.w().saturating_sub(left),
+                &msg.reason,
+                p.theme.body(),
+            );
             return y + 2;
         }
     }
@@ -232,7 +268,13 @@ fn headline_panel(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
         if combined_fits {
             let rx = 2 + aw;
             p.text(0, rx, 3, format!(" {sep} "), t.secondary());
-            p.text(0, rx + 3, p.w().saturating_sub(rx + 3), &msg.reason, t.body());
+            p.text(
+                0,
+                rx + 3,
+                p.w().saturating_sub(rx + 3),
+                &msg.reason,
+                t.body(),
+            );
         } else if box_h >= 4 {
             p.text(1, 2, p.w().saturating_sub(2), &msg.reason, t.body());
         }
@@ -767,21 +809,32 @@ fn render_budget_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool, allow_a
             gcp_hr
         };
         p.text(y + 1, 0, 12, "GCP / hour", t.secondary());
-        p.right(y + 1, p.w(), p.w().saturating_sub(13), &right, t.secondary());
+        p.right(
+            y + 1,
+            p.w(),
+            p.w().saturating_sub(13),
+            &right,
+            t.secondary(),
+        );
         y += 2;
     } else if y + 1 < h {
         y += 1;
     }
     if y < h {
-        p.line(
-            y,
-            if state.demo {
-                "Video and music use credits."
-            } else {
-                "Local records only. Cloud includes holds."
-            },
-            t.secondary(),
-        );
+        let note = match s.gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+            Some(b) => {
+                let sep = t.glyphs.sep_dot;
+                format!(
+                    "BQ {} {sep} Net {} ({} cr)",
+                    b.invoice_month,
+                    format_signed_usd(b.net_uusd),
+                    format_signed_usd(b.credits_uusd),
+                )
+            }
+            None if state.demo => "Video and music use credits.".to_owned(),
+            None => "Local records only. Cloud includes holds.".to_owned(),
+        };
+        p.line(y, note, t.secondary());
         y += 1;
     }
 
@@ -841,7 +894,8 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
             _ => t.heading(),
         };
         let net_status = checks::network_status(s.colab_socket_evidence);
-        let fully_clear = state.admission().0 == AdmissionBannerState::Allow && s.active_leases.len() < 2;
+        let fully_clear =
+            state.admission().0 == AdmissionBannerState::Allow && s.active_leases.len() < 2;
         let label = if passed == 12
             && s.colab_socket_evidence == ultra_contract::SocketEvidenceState::Pass
         {
@@ -880,7 +934,8 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
     let network = checks::network_status(s.colab_socket_evidence);
     let mut show_summary = y + 2 < h;
     let mut after_y = y;
-    let all_pending = !s.gates.is_empty() && s.gates.iter().all(|g| g.status == GateStatus::Pending);
+    let all_pending =
+        !s.gates.is_empty() && s.gates.iter().all(|g| g.status == GateStatus::Pending);
     if all_pending {
         p.line(y, "No Colab checks on record.", t.heading());
         after_y = y + 1;
@@ -973,14 +1028,18 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
         after_y += 1;
     }
 
-    if !zoomed && !all_pending && after_y + 4 <= h {
+    if !zoomed
+        && (!all_pending || s.agy_quota.is_some() || !s.local_services.is_empty())
+        && after_y + 4 <= h
+    {
         let mut cy = after_y + u16::from(after_y + 5 <= h);
         p.rule(cy);
         cy += 1;
         let sep = t.glyphs.sep_dot;
         let tenths = s.diagnostics_latency_ms_tenths;
-        let posture = [
-            ("Mac binding", s.mac_binding_status.clone()),
+        let local_line = if !s.local_services.is_empty() {
+            ("Local services", live_services_summary(s))
+        } else {
             (
                 "Local service",
                 format!(
@@ -989,7 +1048,11 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
                     tenths / 10,
                     tenths % 10
                 ),
-            ),
+            )
+        };
+        let posture = [
+            ("Mac binding", s.mac_binding_status.clone()),
+            local_line,
             ("Coding window", s.allowances.coding_window_label.clone()),
         ];
         for (label, val) in posture {
@@ -998,6 +1061,23 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
             }
             p.text(cy, 0, 16, label, t.secondary());
             p.right(cy, p.w(), p.w().saturating_sub(17), &val, t.body());
+            cy += 1;
+        }
+        if cy < h
+            && let Some(c) = &s.colab_api
+        {
+            p.text(cy, 0, 16, "Colab APIs", t.secondary());
+            p.right(
+                cy,
+                p.w(),
+                p.w().saturating_sub(17),
+                &c.summary,
+                if c.colaboratory_enabled {
+                    t.good()
+                } else {
+                    t.secondary()
+                },
+            );
             cy += 1;
         }
         if cy + 2 <= h
@@ -1021,7 +1101,13 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
             p.text(cy, 0, 30, checks::name(g), style);
             p.text(cy, 32, 12, checks::result(g), style);
             if g.status != GateStatus::Pending {
-                p.right(cy, p.w(), 20, super::sample_age(&g.age_label), t.secondary());
+                p.right(
+                    cy,
+                    p.w(),
+                    20,
+                    super::sample_age(&g.age_label),
+                    t.secondary(),
+                );
             }
             cy += 1;
         }
@@ -1062,7 +1148,13 @@ fn render_activity_body(p: &mut Panel<'_>, state: &AppState, zoomed: bool) {
         p.text(row, 0, 1, p.dot(), dot_style);
         let age = elapsed(s.captured_wall_s.saturating_sub(event.wall_s).max(0) as u64);
         if zoomed && p.w() >= 60 {
-            p.text(row, 2, 10, format!("{} UTC", clock(event.wall_s)), t.secondary());
+            p.text(
+                row,
+                2,
+                10,
+                format!("{} UTC", clock(event.wall_s)),
+                t.secondary(),
+            );
             p.right(row, 22, 9, format!("{age} ago"), t.secondary());
             p.text(row, 24, p.w().saturating_sub(24), &event.summary, t.body());
         } else if p.w() < 42 {
@@ -1130,7 +1222,11 @@ fn render_zoomed(p: &mut Panel<'_>, state: &AppState, tab: InspectorTab, top: u1
             } else {
                 "Max rate"
             };
-            ("[J] Colab jobs", format!("{label} {rates}"), jobs_alert(state))
+            (
+                "[J] Colab jobs",
+                format!("{label} {rates}"),
+                jobs_alert(state),
+            )
         }
         InspectorTab::Budget => ("[1] Budget", "Recorded / limit".into(), budget_alert(state)),
         InspectorTab::Gates => (
@@ -1342,11 +1438,7 @@ fn narrow_stacked(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
     };
     let budget_h = 6u16;
     let rem = avail.saturating_sub(jobs_h + budget_h);
-    let (checks_h, act_h) = if rem >= 7 {
-        (4, rem - 4)
-    } else {
-        (rem, 0)
-    };
+    let (checks_h, act_h) = if rem >= 7 { (4, rem - 4) } else { (rem, 0) };
     let x = p.area.x;
     let w = p.w();
     let y0 = p.area.y + top;
@@ -1445,7 +1537,13 @@ fn narrow_compact(p: &mut Panel<'_>, state: &AppState, top: u16, end: u16) {
         } else {
             // 1-3 rows remaining (e.g. 64x12)
             p.text(y, 0, 22, "Before the next job", t.heading());
-            p.right(y, p.w(), p.w().saturating_sub(23), checks::summary(state), t.secondary());
+            p.right(
+                y,
+                p.w(),
+                p.w().saturating_sub(23),
+                checks::summary(state),
+                t.secondary(),
+            );
             if y + 1 < end {
                 let inner = Rect::new(p.area.x, p.area.y + y + 1, p.w(), checks_h - 1);
                 p.with_area(inner, |p| render_checks_body(p, state, false));
@@ -1470,13 +1568,12 @@ pub(super) fn render(p: &mut Panel<'_>, state: &AppState, height: u16) {
         p.h()
     };
     if let Some(tab) = state.zoomed() {
-        let top = if state.admission().0 != AdmissionBannerState::Allow
-            || state.is_emergency_active()
-        {
-            headline_compact(p, state, 1) + u16::from(breathing)
-        } else {
-            1 + u16::from(breathing)
-        };
+        let top =
+            if state.admission().0 != AdmissionBannerState::Allow || state.is_emergency_active() {
+                headline_compact(p, state, 1) + u16::from(breathing)
+            } else {
+                1 + u16::from(breathing)
+            };
         render_zoomed(p, state, tab, top, end);
         return;
     }

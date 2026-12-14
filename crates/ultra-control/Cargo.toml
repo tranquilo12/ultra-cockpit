@@ -9,6 +9,10 @@ license.workspace = true
 name = "ultra-daemon"
 path = "src/bin/ultra_daemon.rs"
 
+[[bin]]
+name = "ultra-bench"
+path = "src/bin/ultra_bench.rs"
+
 [dependencies]
 ultra-domain.workspace = true
 ultra-contract.workspace = true
@@ -16,11 +20,17 @@ ultra-store.workspace = true
 ultra-engine.workspace = true
 ultra-gates.workspace = true
 axum.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
 libc.workspace = true
+postcard.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

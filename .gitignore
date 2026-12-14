@@ -5,6 +5,7 @@
 *.db-wal
 *.db-shm
 *.sock
+*.shm
 .env
 .env.*
 py/.venv

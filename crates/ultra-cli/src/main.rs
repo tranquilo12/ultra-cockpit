@@ -7,14 +7,15 @@
 //! - `ultra demo` runs the verified offline acceptance proof (rejected unsafe leases + recovered
 //!   interrupted shutdown across a simulated macOS sleep gap).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::sync::mpsc;
 
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, Event, EnableBracketedPaste, DisableBracketedPaste, KeyCode};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -22,13 +23,18 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ultra_contract::{
-    CockpitSnapshot, GateStatus, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, KillOutcome,
-    PROTOCOL_VERSION,
+    CockpitSnapshot, GateStatus, IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse,
+    KillOutcome, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, SearchHitView, decode_postcard_payload,
+    encode_postcard_frame,
+    shm::{StatusShmCopy, StatusShmReader},
 };
-use ultra_domain::{Accelerator, AdmissionPolicy, BenchReceipt, LeaseState, MilliCu, Seconds, verified_rev21_plan};
+use ultra_domain::{
+    Accelerator, AdmissionPolicy, BenchReceipt, DataTier, LeaseState, MicroUsd, MilliCu,
+    Provenance, Seconds, verified_rev21_plan,
+};
 use ultra_engine::{ClockSample, CockpitEngine, SleepDetection};
 use ultra_gates::{run_host_doctor, synthetic_doctor_report};
-use ultra_store::{LedgerReader, LedgerWriter, OpenMode};
+use ultra_store::{LedgerReader, LedgerWriter, OpenMode, search_rag_db};
 use ultra_tui::fixtures::{all_eleven_fixtures, fixture_both_lanes_active};
 use ultra_tui::{
     AppState, InspectorTab, KillFlowState, Theme, ThemeName, ThemeProfile, UiAction,
@@ -64,12 +70,14 @@ enum Commands {
     },
     /// Initialize `cockpit.db` outside Git worktrees using verified checksummed STRICT migrations.
     Init,
-    /// Show operational admission status, active lanes, and reserves (IPC or --offline-ro).
+    /// Show operational admission status, active lanes, and reserves (IPC, --fast mmap shm, or --offline-ro).
     Status {
         #[arg(long)]
         offline_ro: bool,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        fast: bool,
     },
     /// Show the reconciled twelve-owner monthly budget and verify exact conservation math.
     Budget,
@@ -84,6 +92,44 @@ enum Commands {
         lease_id: Option<String>,
         #[arg(long, default_value = "CLI operator kill")]
         reason: String,
+    },
+    /// Trigger an immediate live telemetry sync inside `ultra-daemon` and print updated status.
+    Sync {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run real read-only local verification probes (G9/G10/G12 + Mac doctor) via `ultra-daemon`.
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an observed Colab CU balance observation via `ultra-daemon`.
+    RecordBalance {
+        cu: f64,
+        #[arg(long, default_value_t = 1)]
+        oldest_age_days: u16,
+    },
+    /// Record Flow Video/Music credit consumption in `cockpit.db` via `ultra-daemon`.
+    RecordFlow {
+        #[arg(long)]
+        owner: String,
+        #[arg(long, default_value_t = 0)]
+        video: i64,
+        #[arg(long, default_value_t = 0)]
+        music: i64,
+        #[arg(long, default_value = "CLI usage record")]
+        note: String,
+    },
+    /// Record settled GCP spend against an owner project via `ultra-daemon`.
+    RecordGcp {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        route: String,
+        #[arg(long)]
+        usd: f64,
+        #[arg(long, default_value = "my-ai-searcher-1681174227601")]
+        project_id: String,
     },
     /// Run the offline acceptance proof: rejected unsafe leases + interrupted shutdown recovery.
     Demo,
@@ -100,7 +146,7 @@ enum Commands {
         #[arg(
             long,
             value_parser = clap::value_parser!(u16).range(i64::from(layout::MIN_WIDTH)..),
-            conflicts_with_all = ["export_html", "export_review_html"]
+            conflicts_with_all = ["export_html", "export_review_html", "export_live_html"]
         )]
         width: Option<u16>,
         /// Explicit read-only diagnostic mode directly against cockpit.db when daemon is stopped.
@@ -110,11 +156,14 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "04", conflicts_with = "offline_ro")]
         demo: Option<String>,
         /// Render deterministic TestBackend buffers to an HTML preview file and exit.
-        #[arg(long, conflicts_with = "export_review_html")]
+        #[arg(long, conflicts_with_all = ["export_review_html", "export_live_html"])]
         export_html: Option<PathBuf>,
-        /// Render 7 representative Orbit frames into a compact visual review HTML sheet and exit.
-        #[arg(long)]
+        /// Render 10 representative Orbit frames into a compact visual review HTML sheet and exit.
+        #[arg(long, conflicts_with_all = ["export_html", "export_live_html"])]
         export_review_html: Option<PathBuf>,
+        /// Render live (non-demo) snapshot frames from daemon or --offline-ro into HTML and exit.
+        #[arg(long, conflicts_with_all = ["export_html", "export_review_html", "demo"])]
+        export_live_html: Option<PathBuf>,
     },
 }
 
@@ -135,6 +184,12 @@ fn resolve_sock(opt: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| default_state_dir().join("daemon.sock"))
 }
 
+fn resolve_shm() -> PathBuf {
+    std::env::var_os("ULTRA_SHM_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_state_dir().join("status.shm"))
+}
+
 fn now_wall_s() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,30 +197,93 @@ fn now_wall_s() -> i64 {
         .unwrap_or(0)
 }
 
-fn send_ipc(sock: &Path, request: IpcRequest) -> Result<IpcResponse, String> {
+fn read_ipc_frame(
+    stream: &mut UnixStream,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<IpcResponse, String> {
+    let mut first1 = [0u8; 1];
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err("stopped".into());
+        }
+        match stream.read(&mut first1) {
+            Ok(0) => return Err("daemon closed IPC socket".into()),
+            Ok(_) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && stop_flag.is_some() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if stop_flag.is_some() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    }
+    let mut second1 = [0u8; 1];
+    stream.read_exact(&mut second1).map_err(|e| e.to_string())?;
+    let first2 = [first1[0], second1[0]];
+    if first2 == IPC_MAGIC {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_IPC_FRAME_BYTES {
+            return Err(format!("binary IPC frame out of bounds: {len} bytes"));
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        decode_postcard_payload::<IpcResponse>(&payload)
+    } else {
+        let mut line = Vec::with_capacity(512);
+        line.extend_from_slice(&first2);
+        if !first2.contains(&b'\n') {
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.len() >= MAX_IPC_FRAME_BYTES {
+                            return Err("JSON IPC response exceeds 1 MiB limit".into());
+                        }
+                        line.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        serde_json::from_slice(&line).map_err(|e| format!("invalid daemon response: {e}"))
+    }
+}
+
+fn send_ipc_with_timeout(
+    sock: &Path,
+    request: IpcRequest,
+    timeout: Duration,
+) -> Result<IpcResponse, String> {
     let mut stream = UnixStream::connect(sock)
         .map_err(|e| format!("cannot connect to ultra-daemon at {}: {e}", sock.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let env = IpcEnvelope {
         protocol_version: PROTOCOL_VERSION,
         idempotency_key: format!("cli-{}", Uuid::new_v4()),
         caller: "ultra-cli".to_string(),
         request,
     };
-    let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| e.to_string())?;
+    let frame = encode_postcard_frame(&env)?;
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
+    read_ipc_frame(&mut stream, None)
+}
 
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&resp_line).map_err(|e| format!("invalid daemon response: {e}"))
+fn send_ipc(sock: &Path, request: IpcRequest) -> Result<IpcResponse, String> {
+    send_ipc_with_timeout(sock, request, Duration::from_secs(5))
 }
 
 fn fetch_snapshot(sock: &Path, db: &Path, offline_ro: bool) -> Result<CockpitSnapshot, String> {
@@ -175,7 +293,7 @@ fn fetch_snapshot(sock: &Path, db: &Path, offline_ro: bool) -> Result<CockpitSna
                 ok: true,
                 payload: IpcPayload::Snapshot(s),
                 ..
-            }) => return Ok(*s),
+            }) => return Ok(Arc::unwrap_or_clone(s)),
             Ok(resp) => return Err(format!("daemon rejected snapshot request: {resp:?}")),
             Err(e) => {
                 return Err(format!(
@@ -232,41 +350,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 w.schema_version()
             );
         }
-        Commands::Status { offline_ro, json } => {
-            let snap = fetch_snapshot(&sock, &db, offline_ro)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
+        Commands::Status {
+            offline_ro,
+            json,
+            fast,
+        } => {
+            if fast
+                && !offline_ro
+                && let Ok(reader) = StatusShmReader::open_ro(&resolve_shm())
+                && let Some(copy) = reader.read_consistent()
+                && copy.daemon_pid > 0
+                && (0..=60).contains(&now_wall_s().saturating_sub(copy.captured_wall_s))
+                && unsafe { libc::kill(copy.daemon_pid as libc::pid_t, 0) } == 0
+            {
+                if json {
+                    let payload = serde_json::json!({
+                        "source": "mmap-shm",
+                        "daemon_pid": copy.daemon_pid,
+                        "snapshot_seq": copy.snapshot_seq,
+                        "captured_wall_s": copy.captured_wall_s,
+                        "ledger_age_s": copy.ledger_age_s,
+                        "admission_state": copy.admission_state,
+                        "combined_rate_mcu_h": copy.combined_rate_mcu_h,
+                        "max_combined_rate_mcu_h": copy.max_combined_rate_mcu_h,
+                        "colab_balance_recorded": copy.colab_balance_recorded,
+                        "colab_available_mcu": copy.colab_available_mcu,
+                        "colab_floor_mcu": copy.colab_floor_mcu,
+                        "gcp_spent_uusd": copy.gcp_spent_uusd,
+                        "gcp_hourly_uusd": copy.gcp_hourly_uusd,
+                        "colab_socket_evidence": copy.colab_socket_evidence,
+                        "reconciliation_pending": copy.reconciliation_pending,
+                        "active_lease_count": copy.active_lease_count,
+                        "outbox_pending_count": copy.outbox_pending_count,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    print_shm_status_summary(&copy);
+                }
             } else {
-                println!(
-                    "ADMISSION   {:?}   {}   (Ledger age {}s)",
-                    snap.admission_state, snap.admission_reason, snap.ledger_age_s
-                );
-                println!(
-                    "Mac: {}  |  Colab socket evidence: {:?}",
-                    snap.mac_binding_status, snap.colab_socket_evidence
-                );
-                println!(
-                    "Rate: {} / {} mCU/h  |  Outbox: {} pending  |  Settlement: {}",
-                    snap.combined_rate_mcu_h.0,
-                    snap.max_combined_rate_mcu_h.0,
-                    snap.outbox_pending.len(),
-                    snap.settlement.label
-                );
-                println!(
-                    "Colab: {} (floor {} CU)  |  GCP incl. holds: {} / {} (hr {})",
-                    if snap.allowances.colab_balance_recorded {
-                        format!(
-                            "{} CU",
-                            snap.allowances.colab_available_mcu.format_cu_short()
-                        )
-                    } else {
-                        "No balance on record".into()
-                    },
-                    snap.allowances.colab_floor_mcu.format_cu_short(),
-                    snap.allowances.gcp_spent_uusd.format_usd(),
-                    snap.allowances.gcp_active_cap_uusd.format_usd(),
-                    snap.allowances.gcp_hourly_uusd.format_usd(),
-                );
+                let snap = fetch_snapshot(&sock, &db, offline_ro)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&snap)?);
+                } else {
+                    print_status_summary(&snap);
+                }
             }
         }
         Commands::Budget => {
@@ -314,7 +441,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Gates { offline_ro } => {
             let snap = fetch_snapshot(&sock, &db, offline_ro)?;
-            println!("{:<6} {:<9} {:<38} {:>6}", "Gate", "Result", "Evidence", "Age");
+            println!(
+                "{:<6} {:<9} {:<38} {:>6}",
+                "Gate", "Result", "Evidence", "Age"
+            );
             for g in &snap.gates {
                 println!(
                     "{:<6} {:<9} {:<38} {:>6}",
@@ -332,6 +462,137 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Commands::Sync { json } => {
+            let resp = send_ipc_with_timeout(
+                &sock,
+                IpcRequest::SyncTelemetryWait,
+                Duration::from_secs(25),
+            )?;
+            let snap = match resp {
+                IpcResponse {
+                    ok: true,
+                    payload: IpcPayload::Snapshot(s),
+                    ..
+                } => Arc::unwrap_or_clone(s),
+                IpcResponse { ok: false, .. } => {
+                    let ack = send_ipc(&sock, IpcRequest::SyncTelemetry)?;
+                    if !ack.ok {
+                        eprintln!("{}", serde_json::to_string_pretty(&ack)?);
+                        std::process::exit(1);
+                    }
+                    fetch_snapshot(&sock, &db, false)?
+                }
+                other => {
+                    eprintln!("{}", serde_json::to_string_pretty(&other)?);
+                    std::process::exit(1);
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print_status_summary(&snap);
+            }
+        }
+        Commands::Probe { json } => {
+            let resp = send_ipc(&sock, IpcRequest::RunLocalProbes)?;
+            match resp {
+                IpcResponse {
+                    ok: true,
+                    payload: IpcPayload::Snapshot(snap),
+                    ..
+                } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&snap)?);
+                    } else {
+                        println!(
+                            "PROBES  ·  Mac loopback: {}  ·  Coding: {}",
+                            snap.mac_binding_status, snap.allowances.coding_window_label
+                        );
+                        for gid in ["G9", "G10", "G12"] {
+                            if let Some(g) = snap.gates.iter().find(|g| g.gate_id == gid) {
+                                println!(
+                                    "  [{:<7}] {:<4}  {}  ({} · {})",
+                                    g.status.as_str(),
+                                    g.gate_id,
+                                    g.evidence_summary,
+                                    g.detail,
+                                    g.age_label
+                                );
+                            }
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("{}", serde_json::to_string_pretty(&other)?);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::RecordBalance {
+            cu,
+            oldest_age_days,
+        } => {
+            if !cu.is_finite() || cu < 0.0 {
+                return Err("CU balance must be a finite non-negative number".into());
+            }
+            let balance_mcu = MilliCu((cu * 1_000.0).round() as i64);
+            let resp = send_ipc(
+                &sock,
+                IpcRequest::RecordBalanceRefresh {
+                    balance_mcu,
+                    observed_wall_s: now_wall_s(),
+                    oldest_tranche_age_days: oldest_age_days,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::RecordFlow {
+            owner,
+            video,
+            music,
+            note,
+        } => {
+            let resp = send_ipc(
+                &sock,
+                IpcRequest::RecordFlowUsage {
+                    owner_id: owner,
+                    video_delta: video,
+                    music_delta: music,
+                    note,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::RecordGcp {
+            owner,
+            route,
+            usd,
+            project_id,
+        } => {
+            if !usd.is_finite() || usd <= 0.0 {
+                return Err("GCP USD spend must be finite and strictly positive".into());
+            }
+            let cost_uusd = MicroUsd((usd * 1_000_000.0).round() as i64);
+            let resp = send_ipc(
+                &sock,
+                IpcRequest::RecordGcpSpend {
+                    owner_id: owner,
+                    project_id,
+                    route,
+                    cost_uusd,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
         Commands::Demo => {
             run_acceptance_demo()?;
         }
@@ -343,19 +604,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             demo,
             export_html,
             export_review_html,
+            export_live_html,
         } => {
             let tui_theme = Theme::with_name_str(theme.as_deref(), ascii);
 
             if let Some(html_path) = export_html {
                 export_tui_visual_sheet(&html_path, ascii)?;
-                println!("Exported Ratatui TestBackend visual sheet to {}", html_path.display());
+                println!(
+                    "Exported Ratatui TestBackend visual sheet to {}",
+                    html_path.display()
+                );
                 return Ok(());
             }
 
             if let Some(review_path) = export_review_html {
                 let requested_theme = theme.as_deref().and_then(ThemeName::parse);
                 export_tui_review_sheet(&review_path, ascii, requested_theme)?;
-                println!("Exported Orbit visual review sheet to {}", review_path.display());
+                println!(
+                    "Exported Orbit visual review sheet to {}",
+                    review_path.display()
+                );
+                return Ok(());
+            }
+
+            if let Some(live_path) = export_live_html {
+                let snap = fetch_snapshot(&sock, &db, offline_ro)?;
+                let mut state = AppState::new(snap);
+                state.offline_ro = offline_ro;
+                let requested_theme = theme.as_deref().and_then(ThemeName::parse);
+                export_live_tui_html(&live_path, state, ascii, requested_theme)?;
+                println!(
+                    "Exported live Orbit snapshot frames to {}",
+                    live_path.display()
+                );
                 return Ok(());
             }
 
@@ -483,9 +764,17 @@ fn run_acceptance_demo() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(prior.time, t0 + 625);
     assert_eq!(prior.rate, "12880 mCU/h");
     assert_eq!(view.snapshot.active_leases[0].state, LeaseState::Unknown);
-    assert_eq!(view.snapshot.active_leases[0].release_confirmed_wall_s, None);
-    assert_eq!(view.admission().0, ultra_contract::AdmissionBannerState::Hold);
-    println!("[4] macOS sleep gap detected ({det:?}): affected={affected:?} moved to UNKNOWN; admission HELD");
+    assert_eq!(
+        view.snapshot.active_leases[0].release_confirmed_wall_s,
+        None
+    );
+    assert_eq!(
+        view.admission().0,
+        ultra_contract::AdmissionBannerState::Hold
+    );
+    println!(
+        "[4] macOS sleep gap detected ({det:?}): affected={affected:?} moved to UNKNOWN; admission HELD"
+    );
 
     // Step 4: Verify admission blocked during reconciliation
     let (_, held_dec) = eng.request_lease(
@@ -499,7 +788,10 @@ fn run_acceptance_demo() -> Result<(), Box<dyn std::error::Error>> {
         t0 + 630,
     )?;
     assert!(!held_dec.allowed);
-    println!("[5] Admission blocked during reconciliation: {:?}", held_dec.reasons);
+    println!(
+        "[5] Admission blocked during reconciliation: {:?}",
+        held_dec.reasons
+    );
 
     // Step 5: Provider confirms teardown -> starts 1,200 s cooldown -> post-cooldown balance refresh -> RELEASED
     eng.confirm_release(&gpu_id, t0 + 640)?;
@@ -545,7 +837,15 @@ fn export_tui_visual_sheet(path: &Path, ascii: bool) -> Result<(), Box<dyn std::
         }
         let details = matches!(id, "03" | "04" | "07" | "09");
         for (page, mut state) in pages {
-            for (w, h) in [(64, 16), (80, 24), (88, 22), (108, 26), (110, 15), (120, 36), (160, 48)] {
+            for (w, h) in [
+                (64, 16),
+                (80, 24),
+                (88, 22),
+                (108, 26),
+                (110, 15),
+                (120, 36),
+                (160, 48),
+            ] {
                 for profile in ThemeProfile::ALL {
                     for suffix in ["", "-info"] {
                         state.show_diagnostics = !suffix.is_empty();
@@ -684,8 +984,7 @@ fn export_tui_review_sheet(
     for (fixture_id, tab, zoom, w, h, default_theme, base_caption) in specs {
         let theme_name = theme_override.unwrap_or(default_theme);
         let caption = format!("{base_caption} ({})", theme_name.label());
-        let mut state =
-            ultra_tui::fixtures::demo(fixture_id).ok_or("Unknown review fixture")?;
+        let mut state = ultra_tui::fixtures::demo(fixture_id).ok_or("Unknown review fixture")?;
         if let Some(tab) = tab {
             state.select_tab(tab);
         }
@@ -779,10 +1078,371 @@ pre {{ margin: 0; padding: 6px 8px; font: 11.5px/1.22 "Hack Nerd Font Mono", "Ma
     Ok(())
 }
 
+fn format_signed_uusd(micro: i64) -> String {
+    if micro < 0 {
+        format!("-{}", MicroUsd(micro.saturating_abs()).format_usd())
+    } else {
+        MicroUsd(micro).format_usd()
+    }
+}
+
+fn print_status_summary(snap: &CockpitSnapshot) {
+    println!(
+        "ADMISSION   {:?}   {}   (Ledger age {}s)",
+        snap.admission_state, snap.admission_reason, snap.ledger_age_s
+    );
+    println!(
+        "Mac: {}  |  Colab socket evidence: {:?}",
+        snap.mac_binding_status, snap.colab_socket_evidence
+    );
+    println!(
+        "Rate: {} / {} mCU/h  |  Outbox: {} pending  |  Settlement: {}",
+        snap.combined_rate_mcu_h.0,
+        snap.max_combined_rate_mcu_h.0,
+        snap.outbox_pending.len(),
+        snap.settlement.label
+    );
+    println!(
+        "Colab: {} (floor {} CU)  |  GCP incl. holds: {} / {} (hr {})",
+        if snap.allowances.colab_balance_recorded {
+            format!(
+                "{} CU",
+                snap.allowances.colab_available_mcu.format_cu_short()
+            )
+        } else {
+            "No balance on record".into()
+        },
+        snap.allowances.colab_floor_mcu.format_cu_short(),
+        snap.allowances.gcp_spent_uusd.format_usd(),
+        snap.allowances.gcp_active_cap_uusd.format_usd(),
+        snap.allowances.gcp_hourly_uusd.format_usd(),
+    );
+    println!("Coding window: {}", snap.allowances.coding_window_label);
+    if let Some(q) = &snap.agy_quota
+        && q.ok
+    {
+        for b in &q.buckets {
+            let reset = b.reset_iso.as_deref().unwrap_or("rolling/full");
+            println!(
+                "  agy  {:<22} {:<7} {:>3}% remaining (reset {})",
+                b.group, b.window, b.remaining_pct, reset
+            );
+        }
+    }
+    if let Some(b) = &snap.gcp_billing {
+        if let Some(err) = &b.error {
+            println!("BigQuery billing ({}): ERROR {err}", b.source_label);
+        } else {
+            println!(
+                "BigQuery ({}): gross {}  credits {}  net {}  (hr {}, export {})",
+                b.invoice_month,
+                b.gross_uusd.format_usd(),
+                format_signed_uusd(b.credits_uusd),
+                format_signed_uusd(b.net_uusd),
+                b.hourly_gross_uusd.format_usd(),
+                b.latest_export_time.as_deref().unwrap_or("n/a"),
+            );
+            for svc in b.top_services.iter().take(5) {
+                if svc.gross_uusd.0 > 0 || svc.credits_uusd != 0 {
+                    println!(
+                        "  bq   {:<22} gross {}  credits {}  ({})",
+                        svc.service_name,
+                        svc.gross_uusd.format_usd(),
+                        format_signed_uusd(svc.credits_uusd),
+                        svc.project_id
+                    );
+                }
+            }
+        }
+    }
+    if let Some(c) = &snap.colab_api {
+        println!(
+            "Colab APIs ({}): {}  [colaboratory={}, notebook={}, billingbudgets={}, cli={}]",
+            c.project_id,
+            c.summary,
+            c.colaboratory_enabled,
+            c.notebook_enabled,
+            c.billing_budgets_enabled,
+            c.colab_cli_installed
+        );
+    }
+    if !snap.local_services.is_empty() {
+        println!("Local services:");
+        for svc in &snap.local_services {
+            let state = if svc.ok { "UP" } else { "DOWN" };
+            let ms = svc
+                .latency_ms
+                .map(|m| format!("{m}ms"))
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "  [{:<4}] {:<16} {:<26} {} ({ms})",
+                state, svc.label, svc.endpoint, svc.status_text
+            );
+        }
+    }
+}
+
+fn export_live_tui_html(
+    path: &Path,
+    base_state: AppState,
+    ascii: bool,
+    theme_override: Option<ThemeName>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let theme_name = theme_override.unwrap_or(ThemeName::TokyoNight);
+    let theme = Theme::from_name(theme_name, ascii);
+    let mode_tag = if base_state.offline_ro {
+        "Read-only snapshot (--offline-ro)"
+    } else {
+        "Live daemon snapshot (IPC)"
+    };
+    let tabs = [
+        (InspectorTab::Overview, "1. Live Home (Orbit Mosaic)"),
+        (InspectorTab::Budget, "2. Live Usage & Allowances"),
+        (InspectorTab::Gates, "3. Live System & Local Service"),
+        (InspectorTab::Doctor, "4. Live Mac & Loopback Matrix"),
+    ];
+    let mut sections = String::new();
+    for (tab, caption) in tabs {
+        let mut st = base_state.clone();
+        st.select_tab(tab);
+        let mut term = Terminal::new(TestBackend::new(120, 36))?;
+        term.draw(|f| draw(f, &st, &theme))?;
+        let pre = buffer_to_html_preview(caption, term.backend().buffer(), theme.profile);
+        sections.push_str(&format!(
+            r#"<section><header><h2>{caption}</h2><span>120&times;36 &middot; {} &middot; {}</span></header>{pre}</section>"#,
+            theme_name.label(),
+            mode_tag
+        ));
+    }
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ultra Cockpit · Live Telemetry Frames</title>
+<style>
+:root {{ color-scheme: light dark; font: 13px/1.4 var(--font-sans, system-ui, -apple-system, sans-serif); font-variant-numeric: tabular-nums; }}
+body {{ margin: 0 auto; max-width: 1120px; padding: 16px 20px 28px; background: Canvas; color: CanvasText; }}
+h1 {{ font-size: 16px; font-weight: 600; margin: 0 0 4px; }}
+p.meta {{ margin: 0 0 14px; font-size: 12px; color: GrayText; }}
+section {{ margin: 0 0 18px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent); }}
+section header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }}
+h2 {{ font-size: 13px; font-weight: 600; margin: 0; }}
+section header span {{ font-size: 11px; color: GrayText; }}
+pre {{ margin: 0; padding: 6px 8px; font: 11.5px/1.22 "Hack Nerd Font Mono", "Maple Mono NF", ui-monospace, SFMono-Regular, Menlo, monospace; width: max-content; max-width: 100%; overflow-x: auto; direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none; }}
+</style>
+</head>
+<body>
+<h1>Ultra Cockpit &middot; Real Host &amp; Cloud Telemetry</h1>
+<p class="meta">Captured from live {mode_tag} &middot; {theme} theme.</p>
+{sections}
+</body>
+</html>
+"#,
+        theme = theme_name.label()
+    );
+    std::fs::write(path, html)?;
+    Ok(())
+}
+
+fn print_shm_status_summary(copy: &StatusShmCopy) {
+    let avail_cu = MilliCu(copy.colab_available_mcu).format_cu_short();
+    let floor_cu = MilliCu(copy.colab_floor_mcu).format_cu_short();
+    let spent = MicroUsd(copy.gcp_spent_uusd).format_usd();
+    let hourly = MicroUsd(copy.gcp_hourly_uusd).format_usd();
+    println!(
+        "ADMISSION   {:?}   pid={} seq={} age={}s  [mmap-shm]",
+        copy.admission_state, copy.daemon_pid, copy.snapshot_seq, copy.ledger_age_s
+    );
+    println!(
+        "Rate: {} / {} mCU/h  |  Active lanes: {}  |  Outbox: {} pending  |  Socket: {:?}  |  Reconcile: {}",
+        copy.combined_rate_mcu_h,
+        copy.max_combined_rate_mcu_h,
+        copy.active_lease_count,
+        copy.outbox_pending_count,
+        copy.colab_socket_evidence,
+        if copy.reconciliation_pending {
+            "pending"
+        } else {
+            "clear"
+        }
+    );
+    println!(
+        "Colab: {}  (floor {} CU)  |  GCP incl. holds: {} (hr {})",
+        if copy.colab_balance_recorded {
+            format!("{avail_cu} CU")
+        } else {
+            "No balance on record".into()
+        },
+        floor_cu,
+        spent,
+        hourly
+    );
+}
+
+fn local_search_fallback(snap: &CockpitSnapshot, query: &str, limit: usize) -> Vec<SearchHitView> {
+    let rag_path = std::env::var_os("ULTRA_RAG_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_state_dir().join("rag.db"));
+    let mut hits = search_rag_db(&rag_path, query, limit);
+    let needle = query.trim().to_ascii_lowercase();
+    if hits.len() < limit {
+        for g in &snap.gates {
+            if hits.len() >= limit {
+                break;
+            }
+            if needle.is_empty()
+                || g.gate_id.to_ascii_lowercase().contains(&needle)
+                || g.evidence_summary.to_ascii_lowercase().contains(&needle)
+                || g.detail.to_ascii_lowercase().contains(&needle)
+            {
+                hits.push(SearchHitView {
+                    hit_id: format!("gate:{}", g.gate_id),
+                    source_repo: "cockpit-gates".into(),
+                    title: format!("{} · {}", g.gate_id, g.evidence_summary),
+                    snippet: g.detail.clone(),
+                    rrf_score: 0.9,
+                    tier: DataTier::T1Workspace,
+                    provenance: Provenance::NONE,
+                });
+            }
+        }
+        for b in &snap.bench_receipts {
+            if hits.len() >= limit {
+                break;
+            }
+            if needle.is_empty()
+                || b.experiment.to_ascii_lowercase().contains(&needle)
+                || b.model_rev.to_ascii_lowercase().contains(&needle)
+            {
+                hits.push(SearchHitView {
+                    hit_id: format!("bench:{}", b.receipt_id),
+                    source_repo: "cockpit-bench".into(),
+                    title: format!("{} ({})", b.experiment, b.model_rev),
+                    snippet: format!(
+                        "KL {:.4} · PPL {:+.3}% · T4 {}/{}",
+                        b.kl_divergence, b.ppl_delta_pct, b.tier4_passed, b.tier4_total
+                    ),
+                    rrf_score: 0.85,
+                    tier: DataTier::T1Workspace,
+                    provenance: Provenance::NONE,
+                });
+            }
+        }
+        for e in &snap.recent_events {
+            if hits.len() >= limit {
+                break;
+            }
+            if needle.is_empty() || e.summary.to_ascii_lowercase().contains(&needle) {
+                hits.push(SearchHitView {
+                    hit_id: format!("event:{}", e.event_id),
+                    source_repo: "cockpit-audit".into(),
+                    title: e.summary.clone(),
+                    snippet: format!("Event #{} ({})", e.event_id, e.severity),
+                    rrf_score: 0.8,
+                    tier: DataTier::T1Workspace,
+                    provenance: Provenance::NONE,
+                });
+            }
+        }
+    }
+    hits
+}
+
 enum Update {
     Snapshot(Result<Box<CockpitSnapshot>, String>),
     Doctor(ultra_contract::DoctorReport),
+    Disconnected,
+    SearchResults(Vec<SearchHitView>),
     Stop(bool),
+}
+
+fn spawn_push_subscriber(
+    sock: PathBuf,
+    tx: mpsc::Sender<Update>,
+    stop_flag: Arc<AtomicBool>,
+    last_seq: Arc<AtomicU64>,
+) {
+    std::thread::Builder::new()
+        .name("ultra-tui-sub".into())
+        .spawn(move || {
+            let mut backoff_ms = 250u64;
+            while !stop_flag.load(Ordering::Relaxed) {
+                match UnixStream::connect(&sock) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let env = IpcEnvelope {
+                            protocol_version: PROTOCOL_VERSION,
+                            idempotency_key: format!("sub-{}", Uuid::new_v4()),
+                            caller: "ultra-tui".into(),
+                            request: IpcRequest::Subscribe {
+                                since_seq: last_seq.load(Ordering::Relaxed),
+                            },
+                        };
+                        let Ok(frame) = encode_postcard_frame(&env) else {
+                            break;
+                        };
+                        if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+                            let _ = tx.send(Update::Disconnected);
+                        } else {
+                            backoff_ms = 250;
+                            loop {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                                match read_ipc_frame(&mut stream, Some(&stop_flag)) {
+                                    Ok(IpcResponse {
+                                        ok: true,
+                                        payload: IpcPayload::Snapshot(s),
+                                        ..
+                                    }) => {
+                                        last_seq.store(s.snapshot_seq, Ordering::Relaxed);
+                                        if tx
+                                            .send(Update::Snapshot(Ok(Box::new(
+                                                Arc::unwrap_or_clone(s),
+                                            ))))
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Ok(IpcResponse {
+                                        ok: false,
+                                        payload: IpcPayload::Error { message, .. },
+                                        ..
+                                    }) => {
+                                        let _ = tx.send(Update::Snapshot(Err(message)));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) if e == "stopped" => return,
+                                    Err(_) => {
+                                        let _ = tx.send(Update::Disconnected);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Update::Snapshot(Err(format!(
+                            "cannot connect to ultra-daemon at {}: {e}",
+                            sock.display()
+                        ))));
+                    }
+                }
+                let mut slept = 0u64;
+                while slept < backoff_ms && !stop_flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    slept += 50;
+                }
+                backoff_ms = (backoff_ms * 2).min(1_000);
+            }
+        })
+        .ok();
 }
 
 fn check_mac(tx: &std::sync::mpsc::Sender<Update>) {
@@ -823,16 +1483,27 @@ fn run_interactive_tui(
     let (tx, rx) = mpsc::channel();
     let offline_ro = session.as_ref().is_some_and(|s| s.offline_ro);
     let live = session.is_none();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let last_seq = Arc::new(AtomicU64::new(0));
     let mut first_read = live;
     let mut dirty = !live;
     let connecting_at = Instant::now() + Duration::from_millis(150);
-    let mut fetching = false;
+    let mut fetching = live;
     let mut checking = false;
     let mut local_report = None;
-    let mut refresh = live;
-    let mut next_poll = Instant::now() + Duration::from_secs(1);
+    let mut refresh = false;
     let mut armed = None;
     let mut controls_visible = false;
+
+    if live {
+        spawn_push_subscriber(
+            sock.to_owned(),
+            tx.clone(),
+            stop_flag.clone(),
+            last_seq.clone(),
+        );
+    }
+
     loop {
         for update in rx.try_iter() {
             match update {
@@ -849,6 +1520,7 @@ fn run_interactive_tui(
                         }
                         (Some(state), Ok(snap)) => {
                             state.apply_snapshot(*snap);
+                            state.disconnected = false;
                             state.status_notice = None;
                         }
                         (Some(state), Err(_)) => {
@@ -867,6 +1539,18 @@ fn run_interactive_tui(
                         local_report = Some(report);
                     }
                 }
+                Update::Disconnected => {
+                    fetching = false;
+                    if let Some(state) = &mut session {
+                        state.disconnected = true;
+                        state.status_notice = Some("Daemon disconnected — reconnecting".into());
+                    }
+                }
+                Update::SearchResults(hits) => {
+                    if let Some(state) = &mut session {
+                        state.snapshot.search_results = hits;
+                    }
+                }
                 Update::Stop(ok) => {
                     let Some(state) = &mut session else { continue };
                     state.kill_flow = if ok {
@@ -880,14 +1564,22 @@ fn run_interactive_tui(
                             detail: "Stop unconfirmed. Check the jobs.".into(),
                         }
                     };
-                    refresh = true;
+                    if live {
+                        let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Update::Snapshot(
+                                fetch_snapshot(&sock, &db, false).map(Box::new),
+                            ));
+                        });
+                    } else {
+                        refresh = true;
+                    }
                 }
             }
             dirty = true;
         }
-        if !fetching && (refresh || (live && Instant::now() >= next_poll)) {
+        if !live && !fetching && refresh {
             fetching = true;
-            next_poll = Instant::now() + Duration::from_secs(1);
             refresh = false;
             let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
             std::thread::spawn(move || {
@@ -938,13 +1630,6 @@ fn run_interactive_tui(
             }
             continue;
         };
-        if live
-            && !state.disconnected
-            && !(0..=2).contains(&now_wall_s().saturating_sub(state.snapshot.captured_wall_s))
-        {
-            state.disconnected = true;
-            dirty = true;
-        }
         if state.disconnected && matches!(state.kill_flow, KillFlowState::ConfirmTarget(_)) {
             state.kill_flow = KillFlowState::Invalidated {
                 reason: "Lost the connection".into(),
@@ -1009,14 +1694,41 @@ fn run_interactive_tui(
             UiAction::Quit => break,
             UiAction::RefreshSnapshot => {
                 if state.demo {
-                    state.status_notice = Some("Demo data".into())
+                    state.status_notice = Some("Demo data".into());
+                } else if live {
+                    fetching = true;
+                    let (tx, sock, db) = (tx.clone(), sock.to_owned(), db.to_owned());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Update::Snapshot(
+                            fetch_snapshot(&sock, &db, false).map(Box::new),
+                        ));
+                    });
                 } else {
-                    refresh = true
+                    refresh = true;
                 }
             }
             UiAction::RunDoctor if !state.demo && !checking => {
                 checking = true;
-                check_mac(&tx);
+                if live {
+                    let (tx, sock) = (tx.clone(), sock.to_owned());
+                    std::thread::spawn(move || {
+                        let _ = send_ipc(&sock, IpcRequest::SyncTelemetry);
+                        if let Ok(IpcResponse {
+                            ok: true,
+                            payload: IpcPayload::Snapshot(snap),
+                            ..
+                        }) = send_ipc(&sock, IpcRequest::RunDoctor)
+                        {
+                            let owned = Arc::unwrap_or_clone(snap);
+                            let _ = tx.send(Update::Doctor(owned.doctor.clone()));
+                            let _ = tx.send(Update::Snapshot(Ok(Box::new(owned))));
+                        } else {
+                            let _ = tx.send(Update::Doctor(run_host_doctor()));
+                        }
+                    });
+                } else {
+                    check_mac(&tx);
+                }
             }
             UiAction::DispatchEmergencyStop { lease_ids, reason }
                 if live && !lease_ids.is_empty() =>
@@ -1048,10 +1760,40 @@ fn run_interactive_tui(
                     reason: "Read only. No command sent.".into(),
                 };
             }
-            UiAction::SubmitSearch(q) => state.snapshot.search_query = q,
+            UiAction::SubmitSearch(q) => {
+                state.snapshot.search_query = q.clone();
+                if q.trim().is_empty() {
+                    state.snapshot.search_results.clear();
+                } else {
+                    let (tx, sock, snap_clone) =
+                        (tx.clone(), sock.to_owned(), state.snapshot.clone());
+                    std::thread::spawn(move || {
+                        let hits = if live {
+                            match send_ipc(
+                                &sock,
+                                IpcRequest::Search {
+                                    query: q.clone(),
+                                    limit: 25,
+                                },
+                            ) {
+                                Ok(IpcResponse {
+                                    ok: true,
+                                    payload: IpcPayload::SearchResults(hits),
+                                    ..
+                                }) => hits,
+                                _ => local_search_fallback(&snap_clone, &q, 25),
+                            }
+                        } else {
+                            local_search_fallback(&snap_clone, &q, 25)
+                        };
+                        let _ = tx.send(Update::SearchResults(hits));
+                    });
+                }
+            }
             _ => {}
         }
         dirty = true;
     }
+    stop_flag.store(true, Ordering::Relaxed);
     Ok(())
 }

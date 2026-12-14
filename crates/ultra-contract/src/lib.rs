@@ -2,6 +2,10 @@
 //!
 //! No database connections, no network stacks, and no business mutations live here.
 
+pub mod shm;
+
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use ultra_domain::{
     Accelerator, AdmissionDecision, BenchVerdict, DataTier, FlowCredits, LaneKind, LeaseState,
@@ -9,6 +13,28 @@ use ultra_domain::{
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const IPC_MAGIC: [u8; 2] = [0x55, 0x43]; // "UC"
+pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
+
+pub fn encode_postcard_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let payload = postcard::to_allocvec(value).map_err(|e| format!("postcard encode error: {e}"))?;
+    if payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "IPC frame size {} exceeds max {} bytes",
+            payload.len(),
+            MAX_IPC_FRAME_BYTES
+        ));
+    }
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.extend_from_slice(&IPC_MAGIC);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn decode_postcard_payload<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, String> {
+    postcard::from_bytes(bytes).map_err(|e| format!("postcard decode error: {e}"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionBannerState {
@@ -184,6 +210,74 @@ pub struct AllowanceSummaryView {
     pub jules_deadline_note: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyQuotaBucketView {
+    pub id: String,
+    pub group: String,
+    pub window: String,
+    pub remaining_pct: u8,
+    pub reset_iso: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyQuotaView {
+    pub observed_wall_s: Option<i64>,
+    pub cli_version: String,
+    pub ok: bool,
+    pub summary_label: String,
+    pub buckets: Vec<AgyQuotaBucketView>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcpServiceSpendView {
+    pub service_name: String,
+    pub project_id: String,
+    pub gross_uusd: MicroUsd,
+    pub credits_uusd: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcpBillingView {
+    pub observed_wall_s: Option<i64>,
+    pub invoice_month: String,
+    pub latest_export_time: Option<String>,
+    pub gross_uusd: MicroUsd,
+    pub credits_uusd: i64,
+    pub net_uusd: i64,
+    pub hourly_gross_uusd: MicroUsd,
+    pub source_label: String,
+    pub top_services: Vec<GcpServiceSpendView>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveServiceProbeView {
+    pub service_id: String,
+    pub label: String,
+    pub endpoint: String,
+    pub ok: bool,
+    pub status_text: String,
+    pub detail: String,
+    pub latency_ms: Option<u32>,
+    pub checked_wall_s: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabApiStatusView {
+    pub project_id: String,
+    pub colaboratory_enabled: bool,
+    pub notebook_enabled: bool,
+    pub billing_budgets_enabled: bool,
+    pub colab_cli_installed: bool,
+    pub checked_wall_s: Option<i64>,
+    pub summary: String,
+    #[serde(default)]
+    pub live_rate_mcu_h: Option<MilliCu>,
+    #[serde(default)]
+    pub active_assignments: Option<u32>,
+}
+
 /// Immutable UI snapshot published over `tokio::sync::watch` (TUI never queries SQL directly).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
@@ -212,6 +306,14 @@ pub struct CockpitSnapshot {
     pub search_results: Vec<SearchHitView>,
     pub search_query: String,
     pub diagnostics_latency_ms_tenths: u32,
+    #[serde(default)]
+    pub agy_quota: Option<AgyQuotaView>,
+    #[serde(default)]
+    pub gcp_billing: Option<GcpBillingView>,
+    #[serde(default)]
+    pub local_services: Vec<LiveServiceProbeView>,
+    #[serde(default)]
+    pub colab_api: Option<ColabApiStatusView>,
 }
 
 /// Explicit kill-switch lifecycle outcomes (Astral TUI ergonomics spec).
@@ -272,6 +374,12 @@ pub enum IpcRequest {
         lease_id: String,
         confirmed_wall_s: i64,
     },
+    FinalizeSettlement {
+        lease_id: String,
+    },
+    ClearReconciliation {
+        note: String,
+    },
     RecordBalanceRefresh {
         balance_mcu: MilliCu,
         observed_wall_s: i64,
@@ -285,6 +393,28 @@ pub enum IpcRequest {
     },
     TriggerReconcile,
     RunDoctor,
+    SyncTelemetry,
+    SyncTelemetryWait,
+    RunLocalProbes,
+    Subscribe {
+        since_seq: u64,
+    },
+    Search {
+        query: String,
+        limit: usize,
+    },
+    RecordFlowUsage {
+        owner_id: String,
+        video_delta: i64,
+        music_delta: i64,
+        note: String,
+    },
+    RecordGcpSpend {
+        owner_id: String,
+        project_id: String,
+        route: String,
+        cost_uusd: MicroUsd,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,7 +431,7 @@ pub enum IpcPayload {
         daemon_pid: u32,
         ledger_version: i64,
     },
-    Snapshot(Box<CockpitSnapshot>),
+    Snapshot(Arc<CockpitSnapshot>),
     LeaseAdmitted {
         lease_id: String,
         decision: AdmissionDecision,
@@ -314,6 +444,7 @@ pub enum IpcPayload {
         affected_lease_ids: Vec<String>,
         outbox_ids: Vec<i64>,
     },
+    SearchResults(Vec<SearchHitView>),
     Ack {
         message: String,
     },

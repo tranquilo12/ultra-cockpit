@@ -9,8 +9,8 @@ use ultra_domain::{
 };
 
 use crate::{
-    NewOutboxEffect, OutboxStatus, StoreError, append_audit_event, enqueue_effect,
-    mark_effect_status, verify_and_apply_migrations,
+    NewOutboxEffect, OutboxStatus, PendingOutboxItem, StoreError, append_audit_event,
+    enqueue_effect, mark_effect_status, verify_and_apply_migrations,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,12 +63,15 @@ impl LedgerWriter {
         })
     }
 
-    fn configure_and_verify_pragmas(conn: &Connection, require_wal: bool) -> Result<(), StoreError> {
+    fn configure_and_verify_pragmas(
+        conn: &Connection,
+        require_wal: bool,
+    ) -> Result<(), StoreError> {
+        conn.set_prepared_statement_cache_capacity(64);
         conn.busy_timeout(std::time::Duration::from_millis(250))?;
         if require_wal {
-            let jm: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| {
-                r.get::<_, String>(0)
-            })?;
+            let jm: String = conn
+                .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
             if !jm.eq_ignore_ascii_case("wal") {
                 return Err(StoreError::PragmaVerificationFailed {
                     pragma: "journal_mode",
@@ -76,8 +79,11 @@ impl LedgerWriter {
                     actual: jm,
                 });
             }
+            conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16_000i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "recursive_triggers", "ON")?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
@@ -222,7 +228,7 @@ impl LedgerWriter {
 
         let mut active_leases = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT lease_id, lane, accelerator, state, rate_max_mcu_h, reserved_mcu, release_confirmed_wall_s 
                  FROM leases WHERE state <> 'RELEASED'",
             )?;
@@ -403,7 +409,9 @@ impl LedgerWriter {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let rel_wall = rel_wall.ok_or_else(|| {
-                    StoreError::Domain("cannot release lease without release_confirmed_wall_s".into())
+                    StoreError::Domain(
+                        "cannot release lease without release_confirmed_wall_s".into(),
+                    )
                 })?;
                 let bal_wall: i64 = tx.query_row(
                     "SELECT balance_observed_wall_s FROM ledger_state WHERE id = 1",
@@ -480,9 +488,11 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lease_ids: Vec<String> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT lease_id FROM leases
                  WHERE state IN ('RESERVED','STARTING','ACTIVE','UNKNOWN','STOP_REQUESTED')
                    AND (?1 IS NULL OR lease_id = ?1) ORDER BY lease_id",
@@ -494,7 +504,9 @@ impl LedgerWriter {
             let mut frozen = ids.to_vec();
             frozen.sort_unstable();
             if frozen.is_empty() || frozen != lease_ids {
-                return Err(StoreError::Domain("Stop targets changed. Review the leases again.".into()));
+                return Err(StoreError::Domain(
+                    "Stop targets changed. Review the leases again.".into(),
+                ));
             }
         }
 
@@ -520,7 +532,9 @@ impl LedgerWriter {
                 NewOutboxEffect {
                     idempotency_key: &format!("stop:{idempotency_key}:{lid}"),
                     lease_id: lid,
-                    effect_kind: if target_lease_id.is_none() && !(expected.is_some() && lease_ids.len() == 1) {
+                    effect_kind: if target_lease_id.is_none()
+                        && !(expected.is_some() && lease_ids.len() == 1)
+                    {
                         "EMERGENCY_KILL"
                     } else {
                         "UNASSIGN_RUNTIME"
@@ -587,7 +601,7 @@ impl LedgerWriter {
         let mut previous = Vec::new();
         let mut rate = 0i64;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT lease_id, lane, state, rate_max_mcu_h FROM leases
                  WHERE state IN ('RESERVED','STARTING','ACTIVE','STOP_REQUESTED','UNKNOWN') ORDER BY lane",
             )?;
@@ -595,16 +609,24 @@ impl LedgerWriter {
             while let Some(row) = rows.next()? {
                 let lane: String = row.get(1)?;
                 let state: String = row.get(2)?;
-                rate += row.get::<_,i64>(3)?;
+                rate += row.get::<_, i64>(3)?;
                 previous.push(format!("{lane} {state}"));
                 if matches!(state.as_str(), "STARTING" | "ACTIVE" | "STOP_REQUESTED") {
-                    affected.push(row.get::<_,String>(0)?);
+                    affected.push(row.get::<_, String>(0)?);
                 }
             }
         }
-        let before = if previous.is_empty() { "Idle".into() } else { previous.join(", ") };
-        append_audit_event(&tx, wall_s, "INFO",
-            &format!("Before interruption: {before} | {rate} mCU/h"))?;
+        let before = if previous.is_empty() {
+            "Idle".into()
+        } else {
+            previous.join(", ")
+        };
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Before interruption: {before} | {rate} mCU/h"),
+        )?;
 
         for lid in &affected {
             tx.execute(
@@ -628,7 +650,11 @@ impl LedgerWriter {
             )?;
         }
 
-        let kind = if rebooted { "reboot" } else { "macOS sleep gap" };
+        let kind = if rebooted {
+            "reboot"
+        } else {
+            "macOS sleep gap"
+        };
         append_audit_event(
             &tx,
             wall_s,
@@ -649,15 +675,163 @@ impl LedgerWriter {
         monotonic_ns: u64,
         wall_s: i64,
     ) -> Result<(), StoreError> {
+        // Routine heartbeat checkpoint uses WAL NORMAL sync; interruption/financial tx stay FULL.
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let res = (|| -> Result<(), StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE ledger_state SET boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
+                params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        res
+    }
+
+    /// Return `(lease_id, release_confirmed_wall_s)` for all leases currently in `SETTLING`.
+    pub fn settling_leases(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT lease_id, release_confirmed_wall_s
+             FROM leases
+             WHERE state = 'SETTLING' AND release_confirmed_wall_s IS NOT NULL
+             ORDER BY release_confirmed_wall_s ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Finalize every `SETTLING` lease whose `release_confirmed_wall_s + cooldown_s` has elapsed
+    /// AND whose `balance_observed_wall_s >= release_confirmed_wall_s + cooldown_s`.
+    pub fn auto_finalize_settled_leases(
+        &mut self,
+        now_wall_s: i64,
+        cooldown_s: u64,
+    ) -> Result<Vec<String>, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bal_wall: i64 = tx.query_row(
+            "SELECT balance_observed_wall_s FROM ledger_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let cooldown = cooldown_s as i64;
+        let ready: Vec<(String, String, i64, i64)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT lease_id, owner_id, reserved_mcu, release_confirmed_wall_s
+                 FROM leases
+                 WHERE state = 'SETTLING' AND release_confirmed_wall_s IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (lid, owner, res, rel_wall) = row?;
+                let ready_at = rel_wall.saturating_add(cooldown);
+                if now_wall_s >= ready_at && bal_wall >= ready_at {
+                    out.push((lid, owner, res, rel_wall));
+                }
+            }
+            out
+        };
+        if ready.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let mut finalized = Vec::with_capacity(ready.len());
+        for (lid, owner_id, reserved_mcu, _rel_wall) in ready {
+            tx.execute(
+                "UPDATE leases SET state = 'RELEASED', settled_wall_s = ?1 WHERE lease_id = ?2",
+                params![now_wall_s, lid],
+            )?;
+            tx.execute(
+                "UPDATE owner_budgets SET colab_used_mcu = colab_used_mcu + ?1 WHERE owner_id = ?2",
+                params![reserved_mcu, owner_id],
+            )?;
+            append_audit_event(
+                &tx,
+                now_wall_s,
+                "INFO",
+                &format!("Lease {lid} -> RELEASED: Cooldown elapsed and post-release balance verified"),
+            )?;
+            finalized.push(lid);
+        }
+        tx.commit()?;
+        Ok(finalized)
+    }
+
+    /// Reconcile `UNKNOWN` / `STOP_REQUESTED` leases when live provider probe confirms zero active
+    /// runtimes, advancing them cleanly `-> RELEASE_CONFIRMED -> SETTLING` and clearing
+    /// `reconciliation_pending`.
+    pub fn reconcile_unknown_leases_zero_active(
+        &mut self,
+        wall_s: i64,
+        note: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT lease_id FROM leases WHERE state IN ('UNKNOWN', 'STOP_REQUESTED') ORDER BY lease_id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for lid in &targets {
+            tx.execute(
+                "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = ?1 WHERE lease_id = ?2",
+                params![wall_s, lid],
+            )?;
+            tx.execute(
+                "UPDATE ledger_state SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1) WHERE id = 1",
+                params![wall_s],
+            )?;
+            tx.execute(
+                "UPDATE leases SET state = 'SETTLING' WHERE lease_id = ?1",
+                params![lid],
+            )?;
+            tx.execute(
+                "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?1 WHERE lease_id = ?2 AND status IN ('PENDING','DISPATCHED','FAILED')",
+                params![wall_s, lid],
+            )?;
+            append_audit_event(
+                &tx,
+                wall_s,
+                "INFO",
+                &format!("Lease {lid} -> SETTLING: {note}"),
+            )?;
+        }
         tx.execute(
-            "UPDATE ledger_state SET boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
-            params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
+            "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
+            [],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Reconciliation complete: {note}"),
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(targets)
     }
 
     pub fn clear_reconciliation_flag(&mut self, wall_s: i64, note: &str) -> Result<(), StoreError> {
@@ -678,7 +852,12 @@ impl LedgerWriter {
             "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
             [],
         )?;
-        append_audit_event(&tx, wall_s, "INFO", &format!("Reconciliation complete: {note}"))?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Reconciliation complete: {note}"),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -693,7 +872,7 @@ impl LedgerWriter {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE ledger_state SET observed_balance_mcu = ?1, balance_observed_wall_s = ?2, oldest_tranche_age_days = ?3 WHERE id = 1",
+            "UPDATE ledger_state SET observed_balance_mcu = ?1, balance_observed_wall_s = ?2, oldest_tranche_age_days = ?3, colab_balance_recorded = 1 WHERE id = 1",
             params![balance_mcu.0, observed_wall_s, i64::from(oldest_tranche_age_days)],
         )?;
         append_audit_event(
@@ -755,7 +934,10 @@ impl LedgerWriter {
             } else {
                 "INFO"
             },
-            &format!("Gate {gate_id} -> {} (#seq {seq}): {evidence_summary}", status.as_str()),
+            &format!(
+                "Gate {gate_id} -> {} (#seq {seq}): {evidence_summary}",
+                status.as_str()
+            ),
         )?;
         tx.commit()?;
         Ok(seq)
@@ -795,7 +977,10 @@ impl LedgerWriter {
             &tx,
             wall_s,
             if verdict == "PASS" { "INFO" } else { "WARN" },
-            &format!("Bench receipt {} ({}) -> {}", receipt.receipt_id, receipt.experiment, verdict),
+            &format!(
+                "Bench receipt {} ({}) -> {}",
+                receipt.receipt_id, receipt.experiment, verdict
+            ),
         )?;
         tx.commit()?;
         Ok(verdict)
@@ -817,11 +1002,210 @@ impl LedgerWriter {
             "INSERT INTO gcp_spend_ledger( 
                 idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s 
              ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6)",
-            params![idempotency_key, owner_id, project_id, route, max_cost_uusd.0, wall_s],
+            params![
+                idempotency_key,
+                owner_id,
+                project_id,
+                route,
+                max_cost_uusd.0,
+                wall_s
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
+    }
+
+    pub fn record_gcp_spend_settled(
+        &mut self,
+        idempotency_key: &str,
+        owner_id: &str,
+        project_id: &str,
+        route: &str,
+        cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<i64, StoreError> {
+        if cost_uusd.0 <= 0 {
+            return Err(StoreError::Domain(
+                "GCP spend delta must be strictly positive".to_string(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE owner_budgets SET gcp_used_uusd = gcp_used_uusd + ?1 WHERE owner_id = ?2",
+            params![cost_uusd.0, owner_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::OwnerNotFound(owner_id.to_string()));
+        }
+        tx.execute(
+            "INSERT INTO gcp_spend_ledger(
+                idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'SETTLED', ?6, ?6)",
+            params![idempotency_key, owner_id, project_id, route, cost_uusd.0, wall_s],
+        )?;
+        let id = tx.last_insert_rowid();
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!(
+                "GCP spend settled ({owner_id} · {route}): {}",
+                cost_uusd.format_usd()
+            ),
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn record_flow_usage(
+        &mut self,
+        owner_id: &str,
+        video_delta: i64,
+        music_delta: i64,
+        wall_s: i64,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        if video_delta < 0 || music_delta < 0 || (video_delta == 0 && music_delta == 0) {
+            return Err(StoreError::Domain(
+                "Flow usage delta must have non-negative values with at least one positive credit"
+                    .to_string(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE owner_budgets
+             SET flow_video_used = flow_video_used + ?1,
+                 flow_music_used = flow_music_used + ?2
+             WHERE owner_id = ?3",
+            params![video_delta, music_delta, owner_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::OwnerNotFound(owner_id.to_string()));
+        }
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!(
+                "Flow credits recorded ({owner_id}): +{video_delta} video, +{music_delta} music ({note})"
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_telemetry_cache(
+        &mut self,
+        source_key: &str,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+        audit_note: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let res = (|| -> Result<(), StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source_key) DO UPDATE SET
+                     observed_wall_s = excluded.observed_wall_s,
+                     ok = excluded.ok,
+                     payload_json = excluded.payload_json",
+            )?;
+            stmt.execute(params![
+                source_key,
+                observed_wall_s,
+                i64::from(ok),
+                payload_json
+            ])?;
+            drop(stmt);
+            if let Some(note) = audit_note {
+                append_audit_event(&tx, observed_wall_s, if ok { "INFO" } else { "WARN" }, note)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        res
+    }
+
+    pub fn upsert_telemetry_batch(
+        &mut self,
+        items: &[(&str, i64, bool, &str, Option<&str>)],
+    ) -> Result<(), StoreError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let res = (|| -> Result<(), StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(source_key) DO UPDATE SET
+                         observed_wall_s = excluded.observed_wall_s,
+                         ok = excluded.ok,
+                         payload_json = excluded.payload_json",
+                )?;
+                for &(source_key, observed_wall_s, ok, payload_json, _) in items {
+                    stmt.execute(params![
+                        source_key,
+                        observed_wall_s,
+                        i64::from(ok),
+                        payload_json
+                    ])?;
+                }
+            }
+            for &(_, observed_wall_s, ok, _, audit_note) in items {
+                if let Some(note) = audit_note {
+                    append_audit_event(
+                        &tx,
+                        observed_wall_s,
+                        if ok { "INFO" } else { "WARN" },
+                        note,
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        res
+    }
+
+    pub fn pending_outbox_items(&self, limit: usize) -> Result<Vec<PendingOutboxItem>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT outbox_id, lease_id, effect_kind, payload_json, attempts
+             FROM effect_outbox
+             WHERE status IN ('PENDING', 'FAILED') AND attempts < 5
+             ORDER BY outbox_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(PendingOutboxItem {
+                outbox_id: r.get(0)?,
+                lease_id: r.get(1)?,
+                effect_kind: r.get(2)?,
+                payload_json: r.get(3)?,
+                attempts: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn insert_artifact(
@@ -892,7 +1276,7 @@ impl LedgerWriter {
     }
 
     fn read_gate_readiness(tx: &rusqlite::Transaction<'_>) -> Result<(bool, bool), StoreError> {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT g.gate_id, g.status 
              FROM gate_audit_seq g 
              INNER JOIN (SELECT gate_id, MAX(seq) AS max_seq FROM gate_audit_seq GROUP BY gate_id) m 
@@ -939,6 +1323,55 @@ impl LedgerWriter {
         Ok(())
     }
 
+    /// Seed deterministic aged rows inside one transaction strictly for `ultra-bench` (M5).
+    pub fn seed_aged_bench_data(&mut self, base_wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for i in 0..10_000i64 {
+            tx.execute(
+                "INSERT INTO audit_events(wall_s, severity, summary) VALUES (?1, 'INFO', ?2)",
+                params![base_wall_s + i, format!("Aged event #{i}")],
+            )?;
+        }
+        for i in 0..1_000i64 {
+            let gid = format!("G{}", (i % 12) + 1);
+            tx.execute(
+                "INSERT INTO gate_audit_seq(gate_id, status, tail_s_unlocked, evidence_summary, detail, verified_wall_s)
+                 VALUES (?1, 'PASS', 960, 'verified', 'aged gate row', ?2)",
+                params![gid, base_wall_s + i],
+            )?;
+        }
+        for i in 0..200i64 {
+            tx.execute(
+                "INSERT INTO bench_receipts(receipt_id, model_rev, experiment, kl_divergence, ppl_delta_pct, delta_nll, tier4_passed, tier4_total, created_wall_s)
+                 VALUES (?1, 'rev1', 'exp', 0.001, 0.1, 0.01, 22, 22, ?2)",
+                params![format!("rec-{i}"), base_wall_s + i],
+            )?;
+        }
+        for i in 0..500i64 {
+            tx.execute(
+                "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s)
+                 VALUES (?1, 'TPSExperiments', 'proj', 'batch', 10000, 10000, 'SETTLED', ?2, ?2)",
+                params![format!("gcp-aged-{i}"), base_wall_s + i],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label)
+             VALUES ('lease-aged-0', 'k-aged-0', 'TPSExperiments', 'GPU', 'G4', 'ACTIVE', 12880, 3600, 960, 16315, ?1, 'aged')",
+            params![base_wall_s],
+        )?;
+        for i in 0..500i64 {
+            tx.execute(
+                "INSERT INTO effect_outbox(idempotency_key, lease_id, effect_kind, payload_json, status, attempts, created_wall_s, updated_wall_s)
+                 VALUES (?1, 'lease-aged-0', 'START_RUNTIME', '{}', 'ACKED', 1, ?2, ?2)",
+                params![format!("ob-aged-{i}"), base_wall_s + i],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Seed synthetic `taint` helper without failing on valid states.
     pub fn validate_label_against_sql(
         &mut self,
@@ -979,21 +1412,44 @@ mod tests {
              ('gpu','x','TPSExperiments','GPU','G4','RESERVED',12880,3600,960,16315,1796000000,'first'),
              ('tpu','y','TPSExperiments','TPU','TPU v5e-1','RESERVED',3554,3600,960,4502,1796000000,'second')"
         ).unwrap();
-        for ids in [vec![], vec!["gpu".into()], vec!["gpu".into(),"gpu".into()], vec!["old".into(),"tpu".into()]] {
-            assert!(w.stop_targets("wrong", &ids, "test", 1_796_000_001).is_err());
+        for ids in [
+            vec![],
+            vec!["gpu".into()],
+            vec!["gpu".into(), "gpu".into()],
+            vec!["old".into(), "tpu".into()],
+        ] {
+            assert!(
+                w.stop_targets("wrong", &ids, "test", 1_796_000_001)
+                    .is_err()
+            );
         }
-        for query in ["SELECT count(*) FROM effect_outbox", "SELECT count(*) FROM leases WHERE state != 'RESERVED'"] {
-            assert_eq!(w.raw_connection().query_row(query, [], |row| row.get::<_,i64>(0)).unwrap(),0);
+        for query in [
+            "SELECT count(*) FROM effect_outbox",
+            "SELECT count(*) FROM leases WHERE state != 'RESERVED'",
+        ] {
+            assert_eq!(
+                w.raw_connection()
+                    .query_row(query, [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
         }
-        let (_, ids, outbox) = w.stop_targets("right", &["tpu".into(),"gpu".into()], "test", 1_796_000_002).unwrap();
-        assert_eq!(ids, ["gpu","tpu"]);
-        assert_eq!(outbox.len(),2);
+        let (_, ids, outbox) = w
+            .stop_targets(
+                "right",
+                &["tpu".into(), "gpu".into()],
+                "test",
+                1_796_000_002,
+            )
+            .unwrap();
+        assert_eq!(ids, ["gpu", "tpu"]);
+        assert_eq!(outbox.len(), 2);
     }
 
     #[test]
     fn ddl_core_invariants_and_no_delete_replace_guards() {
         let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
-        assert_eq!(w.schema_version(), 1);
+        assert_eq!(w.schema_version(), 3);
         pass_all_12_gates(&mut w, 1_796_000_000);
 
         // 1. P0-1 exact SQLite ceiling CHECK rejects 19,323 for (12880, 1, 5400)
@@ -1002,7 +1458,10 @@ mod tests {
              VALUES ('l-bad-ceil','k-bad-ceil','TPSExperiments','GPU','G4','RESERVED',12880,1,5400,19323,1796000000,'bad')",
             [],
         );
-        assert!(under.is_err(), "SQLite CHECK MUST reject truncated ceiling 19323");
+        assert!(
+            under.is_err(),
+            "SQLite CHECK MUST reject truncated ceiling 19323"
+        );
 
         // 2. Exact 19,324 passes CHECK
         w.raw_connection()
@@ -1019,7 +1478,10 @@ mod tests {
              VALUES ('l-gpu-2','k-gpu-2','TPSExperiments','GPU','L4','RESERVED',2588,600,960,1122,1796000000,'dup')",
             [],
         );
-        assert!(dup_gpu.is_err(), "leases_one_active_per_lane must block second active GPU");
+        assert!(
+            dup_gpu.is_err(),
+            "leases_one_active_per_lane must block second active GPU"
+        );
 
         // 4. Combined rate trigger blocks G4 (12880) + TPU v6e-1 (7004) = 19884 > 18000
         let over_rate = w.raw_connection().execute(
@@ -1027,7 +1489,10 @@ mod tests {
              VALUES ('l-tpu-v6e','k-tpu-v6e','TPSExperiments','TPU','TPU v6e-1','RESERVED',7004,600,960,3036,1796000000,'burst')",
             [],
         );
-        assert!(over_rate.is_err(), "combined rate trigger must block 19884 > 18000");
+        assert!(
+            over_rate.is_err(),
+            "combined rate trigger must block 19884 > 18000"
+        );
 
         // 5. INSERT OR REPLACE blocked by BEFORE DELETE trigger on leases
         let replace_attempt = w.raw_connection().execute(
@@ -1035,14 +1500,20 @@ mod tests {
              VALUES ('l-ok-ceil','k-ok-ceil','TPSExperiments','GPU','G4','RELEASED',12880,1,5400,19324,1796000000,'hijack')",
             [],
         );
-        assert!(replace_attempt.is_err(), "INSERT OR REPLACE on leases must be blocked");
+        assert!(
+            replace_attempt.is_err(),
+            "INSERT OR REPLACE on leases must be blocked"
+        );
 
         // 6. cs_monotone blocks jumping RESERVED -> RELEASED directly
         let bad_jump = w.raw_connection().execute(
             "UPDATE leases SET state = 'RELEASED', release_confirmed_wall_s = 1796000010, settled_wall_s = 1796002000 WHERE lease_id = 'l-ok-ceil'",
             [],
         );
-        assert!(bad_jump.is_err(), "cs_monotone must reject RESERVED -> RELEASED");
+        assert!(
+            bad_jump.is_err(),
+            "cs_monotone must reject RESERVED -> RELEASED"
+        );
 
         // 7. Immutable audit_events rejects UPDATE and DELETE
         assert!(
@@ -1050,7 +1521,11 @@ mod tests {
                 .execute("UPDATE audit_events SET summary = 'tampered'", [])
                 .is_err()
         );
-        assert!(w.raw_connection().execute("DELETE FROM audit_events", []).is_err());
+        assert!(
+            w.raw_connection()
+                .execute("DELETE FROM audit_events", [])
+                .is_err()
+        );
 
         // 8. bench_receipts generated verdict matches Exp 12 FAIL and Turbo v3 PASS
         let exp12 = BenchReceipt {
@@ -1063,7 +1538,10 @@ mod tests {
             tier4_passed: 21,
             tier4_total: 22,
         };
-        assert_eq!(w.record_bench_receipt(&exp12, 1_796_000_005).unwrap(), "FAIL");
+        assert_eq!(
+            w.record_bench_receipt(&exp12, 1_796_000_005).unwrap(),
+            "FAIL"
+        );
 
         let ok = BenchReceipt {
             receipt_id: "r-v3".into(),
@@ -1078,8 +1556,15 @@ mod tests {
         assert_eq!(w.record_bench_receipt(&ok, 1_796_000_006).unwrap(), "PASS");
 
         // 9. GCP ceiling trigger enforces $36.00 (36,000,000 uUSD)
-        w.reserve_gcp_spend("g1", "mag-collector", "p1", "batch", MicroUsd(36_000_000), 1_796_000_010)
-            .unwrap();
+        w.reserve_gcp_spend(
+            "g1",
+            "mag-collector",
+            "p1",
+            "batch",
+            MicroUsd(36_000_000),
+            1_796_000_010,
+        )
+        .unwrap();
         assert!(
             w.reserve_gcp_spend("g2", "spice-pdf", "p2", "batch", MicroUsd(1), 1_796_000_011)
                 .is_err()
@@ -1097,9 +1582,17 @@ mod tests {
         for (i, &from) in states.iter().enumerate() {
             let aid = format!("a-{i}");
             let rust_valid_from = from.validate().is_ok();
-            let sql_insert =
-                w.try_raw_artifact_insert(&aid, from.tier.rank(), from.provenance.bits_i64(), 1_796_000_000);
-            assert_eq!(sql_insert.is_ok(), rust_valid_from, "insert mismatch for {from:?}");
+            let sql_insert = w.try_raw_artifact_insert(
+                &aid,
+                from.tier.rank(),
+                from.provenance.bits_i64(),
+                1_796_000_000,
+            );
+            assert_eq!(
+                sql_insert.is_ok(),
+                rust_valid_from,
+                "insert mismatch for {from:?}"
+            );
 
             for &to in &states {
                 checked += 1;
@@ -1109,7 +1602,9 @@ mod tests {
                 }
                 let rust_ok = TaintLabel::validate_transition(from, to).is_ok();
                 // Use a savepoint so each transition starts cleanly from `from`.
-                w.raw_connection().execute_batch("SAVEPOINT sp_taint;").unwrap();
+                w.raw_connection()
+                    .execute_batch("SAVEPOINT sp_taint;")
+                    .unwrap();
                 let sql_ok = w
                     .try_raw_artifact_update(&aid, to.tier.rank(), to.provenance.bits_i64())
                     .is_ok();
@@ -1139,7 +1634,8 @@ mod tests {
             1_796_000_002,
         )
         .unwrap();
-        w.add_lineage("parent-clean", "child-clean", 1_796_000_003).unwrap();
+        w.add_lineage("parent-clean", "child-clean", 1_796_000_003)
+            .unwrap();
 
         // Attempting to taint parent with GOOGLE_AI while child lacks GOOGLE_AI MUST be blocked!
         let reclassify = w.update_artifact_label(
@@ -1150,5 +1646,76 @@ mod tests {
             reclassify.is_err(),
             "art_no_launder MUST reject parent reclassification that under-classifies an existing child"
         );
+    }
+
+    #[test]
+    fn live_telemetry_cache_flow_and_gcp_settled_writers_roundtrip() {
+        let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
+        let agy_view = ultra_contract::AgyQuotaView {
+            observed_wall_s: Some(1_796_000_010),
+            cli_version: "1.5.30".into(),
+            ok: true,
+            summary_label: "Gemini 93% 5h · 87% 7d | 3P 100%".into(),
+            buckets: vec![ultra_contract::AgyQuotaBucketView {
+                id: "gemini-5h".into(),
+                group: "Gemini Models".into(),
+                window: "5h".into(),
+                remaining_pct: 93,
+                reset_iso: Some("2026-12-13T13:37:58Z".into()),
+            }],
+            error: None,
+        };
+        let payload = serde_json::to_string(&agy_view).unwrap();
+        w.upsert_telemetry_cache(
+            "agy_quota",
+            1_796_000_010,
+            true,
+            &payload,
+            Some("Live Agy synced"),
+        )
+        .unwrap();
+        w.record_flow_usage("TPSExperiments", 25, 10, 1_796_000_020, "veo clip")
+            .unwrap();
+        assert!(
+            w.record_flow_usage("TPSExperiments", -1, 0, 1_796_000_021, "bad")
+                .is_err()
+        );
+        assert!(
+            w.record_flow_usage("nonexistent", 1, 0, 1_796_000_021, "bad")
+                .is_err()
+        );
+
+        w.record_gcp_spend_settled(
+            "gcp-settle-1",
+            "TPSExperiments",
+            "my-ai-searcher-1681174227601",
+            "batch",
+            MicroUsd(250_000),
+            1_796_000_030,
+        )
+        .unwrap();
+
+        let snap = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            1_796_000_035,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: 1_796_000_035,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            snap.allowances.coding_window_label,
+            "Gemini 93% 5h · 87% 7d | 3P 100%"
+        );
+        assert_eq!(snap.allowances.flow_video_used.0, 25);
+        assert_eq!(snap.allowances.flow_music_used.0, 10);
+        assert_eq!(snap.allowances.gcp_spent_uusd.0, 250_000);
+        assert_eq!(snap.agy_quota.unwrap().buckets[0].remaining_pct, 93);
     }
 }

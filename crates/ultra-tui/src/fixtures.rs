@@ -203,6 +203,10 @@ fn base_snapshot() -> CockpitSnapshot {
         search_results: vec![],
         search_query: String::new(),
         diagnostics_latency_ms_tenths: 14,
+        agy_quota: None,
+        gcp_billing: None,
+        local_services: Vec::new(),
+        colab_api: None,
     }
 }
 

@@ -117,7 +117,13 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
                 state.viz_style,
             );
         }
-        p.right(0, p.w(), p.w().saturating_sub(23), summary(state), t.secondary());
+        p.right(
+            0,
+            p.w(),
+            p.w().saturating_sub(23),
+            summary(state),
+            t.secondary(),
+        );
         y = 1 + u16::from(p.h() >= 13);
     }
 
@@ -297,8 +303,7 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
         }
     }
 
-    if (s.colab_socket_evidence != SocketEvidenceState::Pass || !state.show_all_checks)
-        && y < p.h()
+    if (s.colab_socket_evidence != SocketEvidenceState::Pass || !state.show_all_checks) && y < p.h()
     {
         if state.show_all_checks && y + 1 < p.h() {
             y += 1;
@@ -341,10 +346,26 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
             cu(s.combined_rate_mcu_h),
             cu(s.max_combined_rate_mcu_h)
         );
-        let pass_n = s.gates.iter().filter(|g| g.status == GateStatus::Pass).count();
-        let stale_n = s.gates.iter().filter(|g| g.status == GateStatus::Stale).count();
-        let fail_n = s.gates.iter().filter(|g| g.status == GateStatus::Fail).count();
-        let pend_n = s.gates.iter().filter(|g| g.status == GateStatus::Pending).count();
+        let pass_n = s
+            .gates
+            .iter()
+            .filter(|g| g.status == GateStatus::Pass)
+            .count();
+        let stale_n = s
+            .gates
+            .iter()
+            .filter(|g| g.status == GateStatus::Stale)
+            .count();
+        let fail_n = s
+            .gates
+            .iter()
+            .filter(|g| g.status == GateStatus::Fail)
+            .count();
+        let pend_n = s
+            .gates
+            .iter()
+            .filter(|g| g.status == GateStatus::Pending)
+            .count();
         let mut parts = vec![format!("{pass_n} passed")];
         if stale_n > 0 {
             parts.push(format!("{stale_n} out of date"));
@@ -364,14 +385,26 @@ fn render_checks_body(p: &mut Panel<'_>, state: &AppState, primary: bool, framed
                 p.text(ry, 3, 12, "Balance", t.secondary());
                 p.text(ry, 16, mid.saturating_sub(18), &balance_val, t.body());
                 p.text(ry, mid + 1, 13, "Hourly rate", t.secondary());
-                p.right(ry, p.w(), p.w().saturating_sub(mid + 15), &rate_val, t.body());
+                p.right(
+                    ry,
+                    p.w(),
+                    p.w().saturating_sub(mid + 15),
+                    &rate_val,
+                    t.body(),
+                );
                 ry += 1;
             }
             if ry < p.h() {
                 p.text(ry, 3, 12, "Check tally", t.secondary());
                 p.text(ry, 16, mid.saturating_sub(18), &tally_val, t.body());
                 p.text(ry, mid + 1, 14, "Settlement", t.secondary());
-                p.right(ry, p.w(), p.w().saturating_sub(mid + 16), settle_val, t.body());
+                p.right(
+                    ry,
+                    p.w(),
+                    p.w().saturating_sub(mid + 16),
+                    settle_val,
+                    t.body(),
+                );
             }
         } else if ry < p.h() {
             p.text(ry, 3, 12, "Check tally", t.secondary());
@@ -403,13 +436,33 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
                 "No balance on record".into()
             };
             let tenths = s.diagnostics_latency_ms_tenths;
+            let svc_summary = if !s.local_services.is_empty() {
+                let up = s.local_services.iter().filter(|x| x.ok).count();
+                let total = s.local_services.len();
+                let mlx = s
+                    .local_services
+                    .iter()
+                    .find(|x| x.service_id == "mlx-dspark")
+                    .map(|x| x.status_text.as_str())
+                    .unwrap_or("checked");
+                format!("{up}/{total} up · {mlx}")
+            } else {
+                s.colab_socket_detail.clone()
+            };
+            let bq_or_proto = match s.gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+                Some(b) => (
+                    "BigQuery billing",
+                    format!("{} gross ({})", b.gross_uusd.format_usd(), b.invoice_month),
+                ),
+                None => ("Protocol", format!("v{}", s.protocol_version)),
+            };
             let facts: [(&str, String); 6] = [
                 ("Colab balance", age),
                 ("Last read", format!("{}.{} ms", tenths / 10, tenths % 10)),
                 ("Mac binding", s.mac_binding_status.clone()),
-                ("Network check", s.colab_socket_detail.clone()),
+                ("Local live", svc_summary),
                 ("Coding window", s.allowances.coding_window_label.clone()),
-                ("Protocol", format!("v{}", s.protocol_version)),
+                bq_or_proto,
             ];
             let mut y = 0u16;
             for (label, val) in facts {
@@ -426,7 +479,11 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
                 y += 1;
                 p.line(y, "Recent service events", t.heading());
                 y += 1;
-                for event in s.recent_events.iter().take(p.h().saturating_sub(y) as usize) {
+                for event in s
+                    .recent_events
+                    .iter()
+                    .take(p.h().saturating_sub(y) as usize)
+                {
                     let dot_style = if t.is_mono() {
                         t.body()
                     } else {
@@ -437,7 +494,8 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
                         }
                     };
                     p.text(y, 0, 1, p.dot(), dot_style);
-                    let ev_age = elapsed(s.captured_wall_s.saturating_sub(event.wall_s).max(0) as u64);
+                    let ev_age =
+                        elapsed(s.captured_wall_s.saturating_sub(event.wall_s).max(0) as u64);
                     p.right(y, 9, 7, &ev_age, t.secondary());
                     p.text(y, 11, p.w().saturating_sub(11), &event.summary, t.body());
                     y += 1;
@@ -513,7 +571,10 @@ fn render_service_panels(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
     } else if has_mac && rect.height >= 9 {
         let top_h = 4u16;
         draw_local(p, Rect::new(rect.x, rect.y, rect.width, top_h));
-        draw_mac(p, Rect::new(rect.x, rect.y + top_h, rect.width, rect.height - top_h));
+        draw_mac(
+            p,
+            Rect::new(rect.x, rect.y + top_h, rect.width, rect.height - top_h),
+        );
     } else {
         draw_local(p, rect);
     }

@@ -209,7 +209,13 @@ impl Columns {
             p.text(y + 1, p.w() - 21, 9, "Device", t.secondary());
             p.text(y + 1, p.w() - 12, 12, device(job), t.body());
         }
-        p.text(y, self.status, 15, status(job), status_style(p, job, selected));
+        p.text(
+            y,
+            self.status,
+            15,
+            status(job),
+            status_style(p, job, selected),
+        );
         p.right(y, self.rate_end, 9, maximum_rate(job).format_cu(), ink);
         p.right(y, p.w(), 12, job.reserved_mcu.format_cu(), ink);
         if selected {
@@ -315,14 +321,12 @@ fn render_selected_inspector(
             |age| format!("Stop requested {age}; awaiting Colab"),
         ),
         LeaseState::Unknown => "Status unknown; check Colab".to_owned(),
-        _ if job.release_confirmed_wall_s.is_none() => "No release confirmation on record".to_owned(),
+        _ if job.release_confirmed_wall_s.is_none() => {
+            "No release confirmation on record".to_owned()
+        }
         _ => "Released by Colab".to_owned(),
     };
-    let started_age = elapsed(
-        s.captured_wall_s
-            .saturating_sub(job.created_wall_s)
-            .max(0) as u64,
-    );
+    let started_age = elapsed(s.captured_wall_s.saturating_sub(job.created_wall_s).max(0) as u64);
     let (adm_state, _) = state.admission();
     let (admission_posture, adm_style) = match adm_state {
         AdmissionBannerState::Allow => (
@@ -429,7 +433,11 @@ fn render_inline_gpu_comparison(p: &mut Panel<'_>, state: &AppState, mut y: u16)
             .active_leases
             .iter()
             .any(|l| l.accelerator == gpu && l.state.potentially_burning());
-        let verdict = if margin < 0 { "Over limit" } else { "Fits rate" };
+        let verdict = if margin < 0 {
+            "Over limit"
+        } else {
+            "Fits rate"
+        };
         let summary = format!(
             "{} CU/h {sep} {} {} {sep} {verdict}{}",
             cu(MilliCu(total)),
@@ -693,9 +701,7 @@ fn render_rate_telemetry(p: &mut Panel<'_>, state: &AppState, rect: Rect) {
                     cu(MilliCu(held)),
                     cu(s.allowances.colab_available_mcu)
                 )
-            } else if s.allowances.colab_balance_recorded
-                && !balance_is_current(state)
-                && rw >= 48
+            } else if s.allowances.colab_balance_recorded && !balance_is_current(state) && rw >= 48
             {
                 format!(
                     "Set aside: {} CU {sep} Colab: Prior balance (stale)",
@@ -839,11 +845,7 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
     }
 
     let rem_h = usable_h.saturating_sub(tele_h + panel_gap);
-    let table_h = if show_telemetry {
-        rem_h.min(23)
-    } else {
-        rem_h
-    };
+    let table_h = if show_telemetry { rem_h.min(23) } else { rem_h };
     let table_rect = Rect::new(p.area.x, p.area.y + tele_h + panel_gap, p.w(), table_h);
     let inner = p.panel_box(
         table_rect,

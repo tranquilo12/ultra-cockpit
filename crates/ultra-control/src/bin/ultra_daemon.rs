@@ -1,15 +1,15 @@
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tracing::{info, warn};
+use ultra_control::colab::{run_outbox_worker, run_settlement_watcher};
+use ultra_control::collectors::{CollectorConfig, run_telemetry_loop};
 use ultra_control::ipc::serve_unix_ipc;
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
 use ultra_control::reaper::run_reaper_loop;
 use ultra_control::runtime::DaemonHandle;
-use ultra_control::{default_db_path, default_socket_path};
+use ultra_control::{default_db_path, default_shm_path, default_socket_path};
 use ultra_domain::AdmissionPolicy;
 use ultra_engine::{CockpitEngine, read_host_clock};
 use ultra_store::{LedgerWriter, OpenMode};
@@ -30,21 +30,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sock_path = std::env::var_os("ULTRA_SOCKET_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+    let shm_path = std::env::var_os("ULTRA_SHM_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_shm_path);
     let kill_token = std::env::var("ULTRA_OPERATOR_KILL_TOKEN")
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
 
     let now = read_host_clock();
     let writer = LedgerWriter::open_file(&db_path, OpenMode::CreateOrOpen, now.wall_s)?;
     let engine = CockpitEngine::new(writer, AdmissionPolicy::default());
-    let daemon = DaemonHandle::spawn(engine)?;
+    let daemon = DaemonHandle::spawn_with_shm(engine, Some(&shm_path))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let http_state = HttpControlState {
-        daemon: daemon.clone(),
-        expected_kill_token: kill_token,
-        seen_kill_nonces: Arc::new(Mutex::new(HashSet::new())),
-    };
+    let http_state = HttpControlState::new(daemon.clone(), kill_token);
 
     // Strict 127.0.0.1 loopback-only listeners (NEVER 0.0.0.0!)
     let bind_http = std::env::var("ULTRA_BIND_HTTP").unwrap_or_else(|_| "1".into()) == "1";
@@ -82,6 +81,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let reaper_handle = tokio::spawn(run_reaper_loop(daemon.clone(), shutdown_rx.clone()));
+    let collector_cfg = CollectorConfig::from_env();
+    let telemetry_handle = tokio::spawn(run_telemetry_loop(
+        daemon.clone(),
+        collector_cfg.clone(),
+        daemon.sync_notifier(),
+        shutdown_rx.clone(),
+    ));
+    let outbox_handle = (!collector_cfg.disabled)
+        .then(|| tokio::spawn(run_outbox_worker(daemon.clone(), shutdown_rx.clone())));
+    let settlement_handle = (!collector_cfg.disabled).then(|| {
+        tokio::spawn(run_settlement_watcher(
+            daemon.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
     let ipc_sock = sock_path.clone();
     let ipc_daemon = daemon.clone();
     let ipc_rx = shutdown_rx.clone();
@@ -100,6 +114,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::signal::ctrl_c().await?;
     let _ = shutdown_tx.send(true);
     let _ = reaper_handle.await;
+    let _ = telemetry_handle.await;
+    if let Some(h) = outbox_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = settlement_handle {
+        let _ = h.await;
+    }
     let _ = ipc_handle.await;
     Ok(())
 }

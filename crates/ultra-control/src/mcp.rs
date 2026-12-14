@@ -38,7 +38,13 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
                     "ttl_s": {"type": "integer", "minimum": 60, "maximum": 21600},
                     "job_label": {"type": "string", "minLength": 1, "maxLength": 120}
                 }),
-                &["idempotency_key", "owner_id", "accelerator", "ttl_s", "job_label"],
+                &[
+                    "idempotency_key",
+                    "owner_id",
+                    "accelerator",
+                    "ttl_s",
+                    "job_label",
+                ],
             ),
         },
         McpToolDef {
@@ -69,7 +75,13 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
                     "data_tier": {"type": "integer", "enum": [1, 2, 3]},
                     "provenance_bits": {"type": "integer", "minimum": 0, "maximum": 31}
                 }),
-                &["idempotency_key", "lease_id", "manifest_sha256", "data_tier", "provenance_bits"],
+                &[
+                    "idempotency_key",
+                    "lease_id",
+                    "manifest_sha256",
+                    "data_tier",
+                    "provenance_bits",
+                ],
             ),
         },
         McpToolDef {
@@ -105,7 +117,10 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
 
 /// Policy guard for `ultra_manifest_dispatch`: validates taint label against Zero-Port Colab sink
 /// before any execution payload is allowed (P0-5).
-pub fn validate_colab_dispatch_policy(tier_rank: i64, prov_bits: i64) -> Result<TaintLabel, String> {
+pub fn validate_colab_dispatch_policy(
+    tier_rank: i64,
+    prov_bits: i64,
+) -> Result<TaintLabel, String> {
     let tier = DataTier::from_rank(tier_rank).map_err(|e| e.to_string())?;
     let prov = Provenance::from_bits(prov_bits).map_err(|e| e.to_string())?;
     let label = TaintLabel::new(tier, prov);

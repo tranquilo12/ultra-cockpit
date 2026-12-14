@@ -421,8 +421,7 @@ fn draw_page(pane: &mut Panel<'_>, state: &AppState, height: u16) {
             pane.indent(start, &notice.reason, pane.theme.body());
             start += 1;
         }
-        if (height >= 20 && !(home && notice.check) && !check_page)
-            || (check_page && height >= 26)
+        if (height >= 20 && !(home && notice.check) && !check_page) || (check_page && height >= 26)
         {
             start += 1;
         }

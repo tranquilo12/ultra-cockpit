@@ -10,11 +10,23 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_live_telemetry",
+        sql: include_str!("../migrations/0002_live_telemetry.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "0003_frontier_indexes",
+        sql: include_str!("../migrations/0003_frontier_indexes.sql"),
+    },
+];
 
 pub fn sha256_hex(content: &str) -> String {
     let mut hasher = Sha256::new();
@@ -36,9 +48,8 @@ pub fn verify_and_apply_migrations(
 
     let mut applied: Vec<(i64, String, String)> = Vec::new();
     if has_table {
-        let mut stmt = conn.prepare(
-            "SELECT version, name, sha256 FROM schema_migrations ORDER BY version ASC",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT version, name, sha256 FROM schema_migrations ORDER BY version ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         for row in rows {
             applied.push(row?);

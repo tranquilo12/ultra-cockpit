@@ -76,11 +76,7 @@ pub(super) fn balance(p: &mut Panel<'_>, state: &AppState, y: u16) -> u16 {
             cu(MilliCu(above.saturating_abs())),
             if above < 0 { "below" } else { "above" }
         ),
-        if above < 0 {
-            t.danger()
-        } else {
-            t.secondary()
-        },
+        if above < 0 { t.danger() } else { t.secondary() },
     );
     if p.h() < 10 && !state.offline() && state.active_tab == crate::InspectorTab::Budget {
         return y + 2;
@@ -156,8 +152,58 @@ fn render_diagnostics_body(p: &mut Panel<'_>, state: &AppState) {
         t.body(),
     );
     p.line(6, format!("Coding   {}", a.coding_window_label), t.body());
-    if let Some(note) = &a.jules_deadline_note {
-        p.line(7, note, t.secondary());
+    let mut extra_y = 7u16;
+    if let Some(b) = s.gcp_billing.as_ref().filter(|x| x.error.is_none())
+        && extra_y < p.h()
+    {
+        let net_str = if b.net_uusd < 0 {
+            format!(
+                "-{}",
+                ultra_domain::MicroUsd(b.net_uusd.saturating_abs()).format_usd()
+            )
+        } else {
+            ultra_domain::MicroUsd(b.net_uusd).format_usd()
+        };
+        let cr_str = if b.credits_uusd < 0 {
+            format!(
+                "-{}",
+                ultra_domain::MicroUsd(b.credits_uusd.saturating_abs()).format_usd()
+            )
+        } else {
+            ultra_domain::MicroUsd(b.credits_uusd).format_usd()
+        };
+        p.line(
+            extra_y,
+            format!(
+                "BQ {}   gross {}   credits {}   net {}",
+                b.invoice_month,
+                b.gross_uusd.format_usd(),
+                cr_str,
+                net_str
+            ),
+            t.secondary(),
+        );
+        extra_y += 1;
+        let top: Vec<String> = b
+            .top_services
+            .iter()
+            .filter(|x| x.gross_uusd.0 > 0)
+            .take(3)
+            .map(|x| format!("{} {}", x.service_name, x.gross_uusd.format_usd()))
+            .collect();
+        if !top.is_empty() && extra_y < p.h() {
+            p.line(
+                extra_y,
+                format!("Services {}", top.join(" · ")),
+                t.secondary(),
+            );
+            extra_y += 1;
+        }
+    }
+    if let Some(note) = &a.jules_deadline_note
+        && extra_y < p.h()
+    {
+        p.line(extra_y, note, t.secondary());
     }
 }
 
@@ -250,7 +296,11 @@ fn render_summary_body(p: &mut Panel<'_>, state: &AppState, show_arcs: bool) -> 
     let column = ((end.saturating_sub(16)) / 3).min(15);
     let rows = [
         (
-            "Local records".to_owned(),
+            if s.gcp_billing.is_some() {
+                "Live & local".to_owned()
+            } else {
+                "Local records".to_owned()
+            },
             "Used".into(),
             "Limit".into(),
             "Left".into(),
@@ -319,7 +369,8 @@ pub fn render(p: &mut Panel<'_>, state: &AppState) {
 
     if state.show_diagnostics {
         if p.h() >= 10 {
-            let rect = Rect::new(p.area.x, p.area.y, p.w(), p.h().min(12));
+            let max_box = if s.gcp_billing.is_some() { 14 } else { 12 };
+            let rect = Rect::new(p.area.x, p.area.y, p.w(), p.h().min(max_box));
             let inner = p.panel_box(
                 rect,
                 &PanelSpec {
