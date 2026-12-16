@@ -1339,15 +1339,16 @@ impl Orchestrator {
     }
 
     /// What shows that a calibration runs away since its first sighting. `Some(Some(rate))` is a
-    /// rate above the cap with no other runtime, so it belongs to this lease. `Some(None)` is a
-    /// second runtime.
+    /// rate above the cap from a reading that lists only this runtime, so G11 is blamed.
+    /// `Some(None)` is shared, external or unlisted runaway burn, so the lease stops without blaming
+    /// G11.
     async fn runaway(
         &self,
         lease: &RuntimeLeaseRecord,
         from: i64,
         now: i64,
     ) -> Option<Option<MilliCu>> {
-        let subject = lease.verified_subject_id.clone()?;
+        let (subject, name) = (lease.verified_subject_id.clone()?, lease.runtime_name()?);
         let (profile, cap) = (lease.profile_id.clone(), lease.rate_max_mcu_h);
         let readings = self
             .daemon
@@ -1356,13 +1357,20 @@ impl Orchestrator {
             .ok()?;
         let above = readings
             .iter()
-            .filter(|r| !is_shared(r) && r.rate_mcu_h > cap)
+            .filter(|r| !is_shared(r) && r.lists(&name) && r.rate_mcu_h > cap)
             .map(|r| r.rate_mcu_h)
             .max();
         if above.is_some() {
             return Some(above);
         }
-        readings.iter().any(is_shared).then_some(None)
+        readings
+            .iter()
+            .any(|r| {
+                is_shared(r)
+                    || r.lists_another(&name)
+                    || (r.listed_runtimes.is_none() && r.rate_mcu_h > cap)
+            })
+            .then_some(None)
     }
 
     /// End a calibration as soon as its sample shows the burn rate, or at once if it runs away.
@@ -1426,19 +1434,29 @@ impl Orchestrator {
             return self.watch_shared_burn(lease, &running).await;
         }
         let now = self.daemon.now().wall_s;
-        let Some(mut burn) = measure_burn(&self.daemon, lease, now).await else {
-            return false;
-        };
-        // Another open lease can have late charges, or a runtime that nothing saw yet. Its use
-        // moves the balance too, so only the live rate counts then.
-        if !others.is_empty() {
-            burn.sample.delta_mcu = 0;
+        if let Some(mut burn) = measure_burn(&self.daemon, lease, now).await {
+            // Another open lease can have late charges, or a runtime that nothing saw yet. Its use
+            // moves the balance too, so only the live rate counts then.
+            if !others.is_empty() {
+                burn.sample.delta_mcu = 0;
+            }
+            if let G11Verdict::Exceeded(rate) = g11_verdict(lease, &burn) {
+                return self
+                    .stop_for_rate(lease, rate, "the runtime burns faster than its plan")
+                    .await;
+            }
         }
-        let G11Verdict::Exceeded(rate) = g11_verdict(lease, &burn) else {
-            return false;
-        };
-        self.stop_for_rate(lease, rate, "the runtime burns faster than its plan")
-            .await
+        // Without another running lease, an unlisted live rate above the plan still stops the
+        // spend, without writing a G11 failure that no list proved.
+        if running.is_empty() && self.unlisted_rate_above_plan(lease).await {
+            return self
+                .stop(
+                    lease,
+                    "the account burns faster than this lease plan without a runtime list",
+                )
+                .await;
+        }
+        false
     }
 
     /// True if the newest reading since the first sighting of this lease lists its runtime and
@@ -1461,6 +1479,28 @@ impl Orchestrator {
             })
             .await
             .unwrap_or(false)
+    }
+
+    /// True if the newest reading since the first sighting has no runtime list and still burns
+    /// faster than this lease alone planned for.
+    async fn unlisted_rate_above_plan(&self, lease: &RuntimeLeaseRecord) -> bool {
+        let (Some(from), Some(subject)) = (
+            lease.runtime_first_seen_wall_s,
+            lease.verified_subject_id.clone(),
+        ) else {
+            return false;
+        };
+        let (profile, now) = (lease.profile_id.clone(), self.daemon.now().wall_s);
+        self.daemon
+            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .await
+            .is_ok_and(|readings| {
+                readings.last().is_some_and(|r| {
+                    r.listed_runtimes.is_none()
+                        && !is_shared(r)
+                        && r.rate_mcu_h > lease.rate_max_mcu_h
+                })
+            })
     }
 
     /// With other runtimes of Cockpit on the account, only the sum of the planned rates is a

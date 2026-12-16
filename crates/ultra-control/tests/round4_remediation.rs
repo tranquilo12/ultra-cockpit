@@ -278,6 +278,78 @@ async fn a_calibration_without_a_listed_reading_proves_no_rate() {
     assert_eq!(g11_rows(&harness, &lease).len(), 1);
 }
 
+#[tokio::test]
+async fn an_unlisted_rate_above_plan_stops_a_production_lease_without_blaming_g11() {
+    for with_settling in [false, true] {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        if with_settling {
+            harness
+                .with_ledger(|writer| {
+                    seed_active_tpu_lease(writer, TPU_RUNTIME);
+                    writer
+                        .raw_connection()
+                        .execute_batch(
+                            "UPDATE leases
+                             SET state = 'RELEASE_CONFIRMED',
+                                 release_confirmed_wall_s = created_wall_s + 1
+                             WHERE lease_id = 'tpu';
+                             UPDATE leases SET state = 'SETTLING' WHERE lease_id = 'tpu';",
+                        )
+                        .unwrap();
+                })
+                .await;
+        }
+        harness.clock.advance(20);
+        harness.record_reading(742_400, 9_000, None);
+        judge_stored_readings(&harness).await;
+        assert_eq!(
+            harness.state(&lease),
+            Some(LeaseState::StopRequested),
+            "with_settling: {with_settling}"
+        );
+        assert_eq!(
+            g11_rows(&harness, &lease),
+            Vec::<String>::new(),
+            "with_settling: {with_settling}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unlisted_rate_above_cap_stops_a_calibration_without_blaming_g11() {
+    let harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+
+    harness.clock.advance(20);
+    harness.record_reading(742_400, 18_001, None);
+    judge_stored_readings(&harness).await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(g11_rows(&harness, &lease), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_unrelated_runtime_above_cap_stops_a_calibration_without_blaming_g11() {
+    let harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+
+    harness.clock.advance(20);
+    harness.record_reading(
+        742_400,
+        18_001,
+        Some(&["uc-0000000000000000000000000000beef"]),
+    );
+    judge_stored_readings(&harness).await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(g11_rows(&harness, &lease), Vec::<String>::new());
+}
+
 // ---------------------------------------------------------------------------
 // M2: a removal count that the ledger cannot read
 // ---------------------------------------------------------------------------
