@@ -2002,6 +2002,31 @@ impl LedgerWriter {
         )?)
     }
 
+    /// True if this lease itself produced a failure of this gate.
+    pub fn lease_failed_gate(&self, lease_id: &str, gate_id: &str) -> Result<bool, StoreError> {
+        self.lease_has_gate_row(lease_id, gate_id, GateStatus::Fail)
+    }
+
+    /// True if this lease itself produced a pass of this gate. The pass can be expired.
+    pub fn lease_passed_gate(&self, lease_id: &str, gate_id: &str) -> Result<bool, StoreError> {
+        self.lease_has_gate_row(lease_id, gate_id, GateStatus::Pass)
+    }
+
+    fn lease_has_gate_row(
+        &self,
+        lease_id: &str,
+        gate_id: &str,
+        status: GateStatus,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_gate_audit_seq
+             WHERE gate_id = ?1 AND detail = ?2 AND status = ?3
+               AND source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR'))",
+            params![gate_id, lease_gate_detail(lease_id), status.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// True if this lease itself passed G4 with this image, and that pass is still current. A
     /// pass of another lease with the same image does not count.
     pub fn lease_passed_g4(

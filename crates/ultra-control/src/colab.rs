@@ -14,7 +14,9 @@ use tracing::{info, warn};
 use ultra_contract::CockpitSnapshot;
 use ultra_store::OutboxStatus;
 
-use ultra_domain::{G11Sample, LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile};
+use ultra_domain::{
+    G11Sample, G11Verdict, LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile,
+};
 use ultra_store::{RuntimeLeaseRecord, SettlementWindow};
 
 use crate::collectors::ColabUsageReading;
@@ -213,33 +215,29 @@ impl SettlementWatcher {
 /// An isolated run of at least 600 s with a balance that only fell proves G11 again, or shows
 /// that the plan was too low. A settlement never renews G1: that needs the timed delete.
 async fn renew_g11(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, sample: G11Sample) {
-    if lease.workload == WorkloadProfile::Calibration {
-        // A calibration that stopped on its own sample already recorded it.
-        let (profile, subject, hardware) = (
-            lease.profile_id.clone(),
-            lease.verified_subject_id.clone().unwrap_or_default(),
-            lease.hardware_key.clone(),
-        );
-        let now = daemon.now().wall_s;
-        let current = daemon
-            .ledger_read(move |writer| {
-                writer.is_gate_current_v6(
-                    &profile,
-                    "G11",
-                    &subject,
-                    Some(&hardware),
-                    None,
-                    ultra_store::GATE_POLICY_REV,
-                    now,
-                )
-            })
+    let verdict = g11_verdict(lease, &sample);
+    let exceeded = matches!(verdict, G11Verdict::Exceeded(_));
+    // A failure of this lease stays: a longer window can only dilute it.
+    let id = lease.lease_id.clone();
+    let failed = daemon
+        .ledger_read(move |writer| writer.lease_failed_gate(&id, "G11"))
+        .await
+        .unwrap_or(true);
+    if failed && !exceeded {
+        return;
+    }
+    // A calibration that stopped on its own sample already recorded it. A pass of an earlier
+    // calibration does not count, so a deposit or a high rate of this one is never skipped.
+    if lease.workload == WorkloadProfile::Calibration && !sample.balance_increased && !exceeded {
+        let id = lease.lease_id.clone();
+        let passed = daemon
+            .ledger_read(move |writer| writer.lease_passed_gate(&id, "G11"))
             .await
             .unwrap_or(false);
-        if current {
+        if passed {
             return;
         }
     }
-    let verdict = g11_verdict(lease, &sample);
     record_g11(daemon, lease, &sample, verdict, None).await;
 }
 

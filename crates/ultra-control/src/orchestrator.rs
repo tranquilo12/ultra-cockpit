@@ -27,9 +27,9 @@ use ultra_provider::{
     canonical_c1_diagnostic_sha256,
 };
 use ultra_store::{
-    CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord, ObservedRuntime,
-    ProviderOpKind, ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord,
-    TrustedGateSource, evidence_hash, lease_gate_detail,
+    AuditSeverity, CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord,
+    ObservedRuntime, ProviderOpKind, ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord,
+    TrustedGateSource, VerifiedColabReading, evidence_hash, lease_gate_detail,
 };
 use uuid::Uuid;
 
@@ -50,6 +50,9 @@ const RPC_RESOURCE_EXHAUSTED: i32 = 8;
 pub const G1_VALID_S: i64 = 30 * 86_400;
 pub const G4_VALID_S: i64 = 30 * 86_400;
 pub const G11_VALID_S: i64 = 7 * 86_400;
+/// A first sighting this long after the earlier reading leaves time in which the runtime can
+/// have run unseen.
+const LATE_SIGHTING_S: i64 = 90;
 const LOOP_INTERVAL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
@@ -368,10 +371,16 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
 // Burn measurement and gate evidence
 // ---------------------------------------------------------------------------
 
+/// The live rate of such a reading belongs to more than one runtime.
+fn is_shared(reading: &VerifiedColabReading) -> bool {
+    reading.active_assignments > 1 || reading.runtimes_listed_count.is_some_and(|n| n > 1)
+}
+
 /// The burn sample of one lease from the verified readings up to `to_wall_s`.
 ///
 /// `None` without a sighted runtime and a reading from before its first sighting. The time that
-/// the provider needed to create the runtime does not count.
+/// the provider needed to create the runtime does not count as active time. After a late first
+/// sighting the balance change can hold use from before it, so it covers that time too.
 pub(crate) async fn measure_burn(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
@@ -401,20 +410,24 @@ pub(crate) async fn measure_burn(
     let window_to = lease
         .release_confirmed_wall_s
         .unwrap_or(latest.checked_wall_s);
-    let seconds = |to: i64| u64::try_from(to.saturating_sub(from)).unwrap_or(0);
+    let seconds = |since: i64, to: i64| u64::try_from(to.saturating_sub(since)).unwrap_or(0);
+    let window_from = if from - first.checked_wall_s > LATE_SIGHTING_S {
+        lease.created_wall_s.max(first.checked_wall_s)
+    } else {
+        from
+    };
     Some(G11Sample {
-        active_s: seconds(active_to),
-        window_s: seconds(window_to),
+        active_s: seconds(from, active_to),
+        window_s: seconds(window_from, window_to),
         delta_mcu: first.balance_mcu.0 - latest.balance_mcu.0,
         live_rate_max_mcu_h: window
             .iter()
             .filter(|r| r.checked_wall_s >= from && r.checked_wall_s <= active_to)
+            .filter(|r| !is_shared(r))
             .map(|r| r.rate_mcu_h)
             .max()
             .unwrap_or(MilliCu::ZERO),
-        external_activity: window
-            .iter()
-            .any(|r| r.active_assignments > 1 || r.runtimes_listed_count.is_some_and(|n| n > 1)),
+        external_activity: window.iter().any(is_shared),
         balance_increased: window
             .windows(2)
             .any(|pair| pair[1].balance_mcu > pair[0].balance_mcu),
@@ -536,8 +549,31 @@ fn gate_source(lease: &RuntimeLeaseRecord) -> TrustedGateSource {
     }
 }
 
-/// Record what `verdict` says about G11 and, for a calibration, store the rate. False if nothing
-/// was recorded.
+/// True if this account and hardware hold a G11 pass that admission still accepts.
+async fn holds_current_g11_pass(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord) -> bool {
+    let Some(subject) = lease.verified_subject_id.clone() else {
+        return false;
+    };
+    let (profile, hardware) = (lease.profile_id.clone(), lease.hardware_key.clone());
+    let now = daemon.now().wall_s;
+    daemon
+        .ledger_read(move |writer| {
+            writer.is_gate_current_v6(
+                &profile,
+                "G11",
+                &subject,
+                Some(&hardware),
+                None,
+                GATE_POLICY_REV,
+                now,
+            )
+        })
+        .await
+        .unwrap_or(false)
+}
+
+/// Record what `verdict` says about G11 and, for a calibration, store the rate. False if no gate
+/// result was recorded.
 pub(crate) async fn record_g11(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
@@ -570,11 +606,28 @@ pub(crate) async fn record_g11(
                 rate.0, lease.rate_max_mcu_h.0
             ),
         ),
-        // The gate statuses have no "inconclusive": not passed and not failed is pending.
-        G11Verdict::Inconclusive => (
-            GateStatus::Pending,
-            "INCONCLUSIVE: the balance rose during the sample".into(),
-        ),
+        G11Verdict::Inconclusive => {
+            // A purchase of units during a lease proves nothing against an earlier pass.
+            if holds_current_g11_pass(daemon, lease).await {
+                let (summary, now) = (
+                    format!(
+                        "INCONCLUSIVE: balance rose during lease {}; preserving existing G11 pass",
+                        lease.lease_id
+                    ),
+                    daemon.now().wall_s,
+                );
+                let _ = daemon
+                    .ledger(move |writer| writer.record_audit(AuditSeverity::Warn, &summary, now))
+                    .await
+                    .inspect_err(|error| warn!(%error, "audit event not saved"));
+                return false;
+            }
+            // The gate statuses have no "inconclusive": not passed and not failed is pending.
+            (
+                GateStatus::Pending,
+                "INCONCLUSIVE: the balance rose during the sample".into(),
+            )
+        }
         G11Verdict::NotMeasurable => return false,
     };
     record_gate(
@@ -1165,8 +1218,8 @@ impl Orchestrator {
         false
     }
 
-    /// The states of the other open leases of the same account. They share its balance change.
-    async fn other_leases(&self, lease: &RuntimeLeaseRecord) -> Vec<LeaseState> {
+    /// The other open leases of the same account. They share its balance change.
+    async fn other_leases(&self, lease: &RuntimeLeaseRecord) -> Vec<RuntimeLeaseRecord> {
         self.leases()
             .await
             .into_iter()
@@ -1174,7 +1227,6 @@ impl Orchestrator {
                 other.lease_id != lease.lease_id
                     && other.verified_subject_id == lease.verified_subject_id
             })
-            .map(|other| other.state)
             .collect()
     }
 
@@ -1188,11 +1240,7 @@ impl Orchestrator {
         self.daemon
             .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
             .await
-            .is_ok_and(|readings| {
-                readings
-                    .iter()
-                    .any(|r| r.active_assignments > 1 || r.rate_mcu_h > cap)
-            })
+            .is_ok_and(|readings| readings.iter().any(|r| is_shared(r) || r.rate_mcu_h > cap))
     }
 
     /// End a calibration as soon as its sample shows the burn rate, or at once if it runs away.
@@ -1229,12 +1277,18 @@ impl Orchestrator {
     /// Stop a production runtime that burns faster than the rate that its lease reserved for.
     async fn watch_burn(&mut self, lease: &RuntimeLeaseRecord) -> bool {
         let others = self.other_leases(lease).await;
-        // Another runtime adds to the live rate, so no rate then belongs to this lease alone.
-        if others
+        let running: Vec<&RuntimeLeaseRecord> = others
             .iter()
-            .any(|s| !matches!(s, LeaseState::ReleaseConfirmed | LeaseState::Settling))
-        {
-            return false;
+            .filter(|other| {
+                !matches!(
+                    other.state,
+                    LeaseState::ReleaseConfirmed | LeaseState::Settling
+                )
+            })
+            .collect();
+        // Another runtime adds to the live rate, so no rate then belongs to this lease alone.
+        if !running.is_empty() {
+            return self.watch_shared_burn(lease, &running).await;
         }
         let now = self.daemon.now().wall_s;
         let Some(mut sample) = measure_burn(&self.daemon, lease, now).await else {
@@ -1255,6 +1309,44 @@ impl Orchestrator {
             .await;
         record_g11(&self.daemon, lease, &sample, verdict, None).await;
         stopped
+    }
+
+    /// With other runtimes of Cockpit on the account, only the sum of the planned rates is a
+    /// limit. A reading that shows more runtimes than the open leases proves nothing.
+    async fn watch_shared_burn(
+        &self,
+        lease: &RuntimeLeaseRecord,
+        running: &[&RuntimeLeaseRecord],
+    ) -> bool {
+        let (Some(from), Some(subject)) = (
+            lease.runtime_first_seen_wall_s,
+            lease.verified_subject_id.clone(),
+        ) else {
+            return false;
+        };
+        let planned = running.iter().fold(lease.rate_max_mcu_h.0, |sum, other| {
+            sum.saturating_add(other.rate_max_mcu_h.0)
+        });
+        let own = u32::try_from(running.len() + 1).unwrap_or(u32::MAX);
+        let (profile, now) = (lease.profile_id.clone(), self.daemon.now().wall_s);
+        let above = self
+            .daemon
+            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .await
+            .is_ok_and(|readings| {
+                readings.last().is_some_and(|r| {
+                    r.active_assignments <= own
+                        && r.runtimes_listed_count.is_none_or(|n| n <= own)
+                        && r.rate_mcu_h.0 > planned
+                })
+            });
+        above
+            && self
+                .stop(
+                    lease,
+                    "the runtimes of this account burn faster than their plans",
+                )
+                .await
     }
 
     /// A sleep or restart hid the runtime. Read it again before anything else.

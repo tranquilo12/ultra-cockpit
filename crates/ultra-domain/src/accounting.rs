@@ -139,9 +139,10 @@ pub struct G11Sample {
     pub window_s: u64,
     /// Balance decrease over the window. A negative value is an increase.
     pub delta_mcu: i64,
-    /// Highest live rate of a reading while the runtime was up.
+    /// Highest live rate of a reading while the runtime was up that no other runtime shared.
     pub live_rate_max_mcu_h: MilliCu,
-    /// Another runtime used the account, so no rate belongs to this one alone.
+    /// Another runtime used the account in the window, so no balance change belongs to this one
+    /// alone.
     pub external_activity: bool,
     /// The balance rose between two consecutive readings.
     pub balance_increased: bool,
@@ -163,15 +164,16 @@ pub enum G11Verdict {
 /// The one rule for a G11 sample. `planned_max_mcu_h` is the rate that a production lease
 /// reserved for; a calibration has none, because it measures the rate.
 ///
-/// A live rate above the plan counts at once. All other results need
-/// [`G11_MIN_DURATION_S`] of verified run time.
+/// A live rate above the plan counts at once, also after a reading that another runtime shared:
+/// the sample holds only the rates of readings that no other runtime shared. All other results
+/// need [`G11_MIN_DURATION_S`] of verified run time.
 pub fn evaluate_g11_sample(sample: &G11Sample, planned_max_mcu_h: Option<MilliCu>) -> G11Verdict {
-    if sample.external_activity {
-        return G11Verdict::NotMeasurable;
-    }
     let above_plan = |rate: MilliCu| planned_max_mcu_h.is_some_and(|max| rate > max);
     if above_plan(sample.live_rate_max_mcu_h) {
         return G11Verdict::Exceeded(sample.live_rate_max_mcu_h);
+    }
+    if sample.external_activity {
+        return G11Verdict::NotMeasurable;
     }
     if sample.active_s < G11_MIN_DURATION_S {
         return G11Verdict::NotMeasurable;
@@ -460,7 +462,15 @@ mod tests {
             external_activity: true,
             ..good
         };
-        assert_eq!(verdict(shared, Some(MilliCu(1))), G11Verdict::NotMeasurable);
+        assert_eq!(
+            verdict(shared, Some(MilliCu(2_588))),
+            G11Verdict::NotMeasurable
+        );
+        // The sample holds only unshared rates, so one above the plan is this runtime's own.
+        assert_eq!(
+            verdict(shared, Some(MilliCu(1))),
+            G11Verdict::Exceeded(MilliCu(2_588))
+        );
 
         // The plan is a maximum: equal passes, one more fails.
         let plan = Some(MilliCu(2_588));

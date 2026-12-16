@@ -254,7 +254,7 @@ async fn the_time_to_create_a_runtime_does_not_count_for_g11() {
 }
 
 #[tokio::test]
-async fn a_deposit_in_the_settlement_window_holds_the_estimate_and_g11_is_inconclusive() {
+async fn a_deposit_after_a_g11_pass_holds_the_estimate_and_keeps_the_pass() {
     let mut harness = Harness::calibrated().await;
     let lease = harness.active_lease(3_600).await;
     harness.clock.advance(700);
@@ -274,12 +274,13 @@ async fn a_deposit_in_the_settlement_window_holds_the_estimate_and_g11_is_inconc
     assert_eq!(settlement.observed_delta_mcu, Some(MilliCu::ZERO));
     assert_eq!(settlement.settled_mcu, MilliCu::ZERO);
     assert_eq!(settlement.unresolved_mcu, settlement.estimated_mcu);
-    assert!(!harness.snapshot().accounts[0].g11_passed);
+    // A purchase of units does not cancel the pass that the account holds.
+    assert!(harness.snapshot().accounts[0].g11_passed);
+    assert_eq!(gate_rows(&mut harness, "G11", &lease).await, []);
     assert_eq!(
-        gate_rows(&mut harness, "G11", &lease).await,
-        [(
-            "PENDING".to_string(),
-            "INCONCLUSIVE: the balance rose during the sample".to_string()
+        audit_events(&mut harness, "preserving existing G11 pass").await,
+        [format!(
+            "WARN: INCONCLUSIVE: balance rose during lease {lease}; preserving existing G11 pass"
         )]
     );
 }
@@ -1073,4 +1074,171 @@ async fn an_admission_that_is_on_its_way_when_the_doors_close_adds_no_lease() {
     };
     assert!(message.contains("shutting down"), "{message}");
     assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// G11: a failure stays, a deposit proves nothing, and shared readings hide no runaway
+// ---------------------------------------------------------------------------
+
+/// Summaries of the audit events that hold `needle`.
+async fn audit_events(harness: &mut Harness, needle: &str) -> Vec<String> {
+    let like = format!("%{needle}%");
+    harness
+        .with_ledger(move |writer| {
+            let mut statement = writer
+                .raw_connection()
+                .prepare(
+                    "SELECT severity || ': ' || summary FROM audit_events WHERE summary LIKE ?1",
+                )
+                .unwrap();
+            statement
+                .query_map([&like], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_deposit_without_an_earlier_g11_pass_records_inconclusive() {
+    let mut harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    harness.orchestrator().step().await;
+    harness.clock.advance(700);
+    harness.sim.set_usage(743.0, 2.0, 1);
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    harness.sim.set_usage(742.2, 0.0, 0);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+
+    let settlement = harness.snapshot().settlements[0].clone();
+    assert_eq!(settlement.unresolved_mcu, settlement.estimated_mcu);
+    assert!(!harness.snapshot().accounts[0].g11_passed);
+    assert_eq!(
+        gate_rows(&mut harness, "G11", &lease).await,
+        [(
+            "PENDING".to_string(),
+            "INCONCLUSIVE: the balance rose during the sample".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_g11_failure_stays_through_a_late_removal_and_the_settlement() {
+    // A 60 s teardown, and a Mac that sleeps for two hours before the removal is confirmed.
+    for delay_s in [60, 7_200] {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        harness.clock.advance(700);
+        harness.sim.set_usage(741.9, 2.0, 1);
+        harness.orchestrator().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+        harness.clock.sleep(delay_s);
+        harness.stop_worker().step().await;
+        harness.clock.advance(1_200);
+        harness.sim.set_usage(741.9, 0.0, 0);
+        assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+        assert!(!harness.snapshot().accounts[0].g11_passed, "{delay_s} s");
+        assert_eq!(
+            gate_rows(&mut harness, "G11", &lease).await,
+            [(
+                "FAIL".to_string(),
+                "burned 3086 mCU/h, above the planned 2977 mCU/h".to_string()
+            )],
+            "{delay_s} s"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_shared_reading_does_not_hide_a_later_runaway_of_a_single_lease() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let mut orchestrator = harness.orchestrator();
+    // Another assignment shows one time, at a low rate.
+    harness.clock.advance(20);
+    harness.sim.set_usage(742.45, 1.0, 2);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    harness.clock.advance(20);
+    harness.sim.set_usage(742.4, 10.0, 1);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(
+        gate_rows(&mut harness, "G11", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "burned 10000 mCU/h, above the planned 2977 mCU/h".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn two_leases_of_one_account_stop_above_the_sum_of_their_plans() {
+    // The plans are 2,977 and 3,554 mCU/h. A third assignment belongs to no lease, so then no
+    // rate is a proof about these two.
+    for (rate, assignments, stopped) in [
+        (6.531, 2, false),
+        (6.532, 2, true),
+        (60.0, 2, true),
+        (60.0, 3, false),
+    ] {
+        let (harness, gpu, _) = two_runtimes().await;
+        harness.clock.advance(1_200);
+        harness.sim.set_usage(742.0, rate, assignments);
+        harness.orchestrator().step().await;
+        let expected = if stopped {
+            LeaseState::StopRequested
+        } else {
+            LeaseState::Active
+        };
+        assert_eq!(
+            harness.state(&gpu),
+            Some(expected),
+            "{rate} CU/h, {assignments} assignments"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_calibration_stops_when_the_inventory_lists_a_second_runtime() {
+    let harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    harness
+        .sim
+        .add_runtime("uc-0000000000000000000000000000beef", "VARIANT_GPU", "L4");
+    harness.clock.advance(30);
+    harness.sim.set_usage(742.4, 2.0, 1);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+}
+
+#[tokio::test]
+async fn a_late_first_sighting_does_not_turn_the_creation_time_into_a_high_rate() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    harness
+        .sim
+        .inject_once(Route::CreateRuntime, Fault::LoseReply);
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    // The runtime burns from its creation, but it is seen 500 s later. The account read fails
+    // then, so the newest reading from before the sighting is the one of the admission.
+    harness.clock.advance(500);
+    harness.sim.inject_once(Route::CcuInfo, Fault::Unavailable);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    harness.clock.advance(600);
+    // 886 mCU is 2,900 mCU/h over 1,100 s, and 5,316 mCU/h over the last 600 s.
+    harness.sim.set_usage(741.614, 2.0, 1);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
 }
