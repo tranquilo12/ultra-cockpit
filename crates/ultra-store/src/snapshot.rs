@@ -20,8 +20,8 @@ use ultra_domain::{
 use crate::StoreError;
 use crate::monitor::parse_auth_key;
 use crate::runtime_control::{
-    RuntimeLeaseRecord, STOP_ALERT_FAILURES, budget_period_utc, read_runtime_leases,
-    stop_effects_in,
+    GATE_POLICY_REV, RuntimeLeaseRecord, STOP_ALERT_FAILURES, budget_period_utc,
+    read_runtime_leases, stop_effects_in,
 };
 
 /// Blindness age that shows in the alert.
@@ -136,6 +136,12 @@ pub fn read_snapshot_with_in_memory_telemetry(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts')",
         )?
         .query_row([], |r| r.get(0))?;
+    let has_v6_account_gates: bool = has_accounts_table
+        && conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_gate_audit_seq') WHERE name='source')",
+            )?
+            .query_row([], |r| r.get(0))?;
 
     // Every non-terminal lease, for the totals. `unnamed` are those with hardware that v3 cannot
     // name: they count everywhere and appear only in `runtime_leases`.
@@ -464,7 +470,38 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 }
             }
         }
-        {
+        if has_v6_account_gates {
+            let mut stmt = conn.prepare_cached(
+                "SELECT g.profile_id, g.gate_id, g.status, g.expires_wall_s
+                 FROM account_gate_audit_seq g
+                 INNER JOIN accounts a ON a.profile_id = g.profile_id
+                 INNER JOIN (
+                     SELECT ag.profile_id, ag.gate_id, MAX(ag.seq) AS max_seq
+                     FROM account_gate_audit_seq ag
+                     INNER JOIN accounts aa ON aa.profile_id = ag.profile_id
+                     WHERE ag.source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
+                       AND ag.policy_rev = ?1
+                       AND ag.verified_subject_id IS NOT NULL
+                       AND ag.verified_subject_id != ''
+                       AND COALESCE(ag.evidence_hash, '') != ''
+                       AND (aa.verified_subject_id IS NULL OR ag.verified_subject_id = aa.verified_subject_id)
+                     GROUP BY ag.profile_id, ag.gate_id
+                 ) m ON g.profile_id = m.profile_id AND g.gate_id = m.gate_id AND g.seq = m.max_seq",
+            )?;
+            let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, gid, st, exp) = row?;
+                let passed = st == "PASS" && exp.is_none_or(|e| e > now_wall_s);
+                account_gates_passed.insert((pid, gid), passed);
+            }
+        } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT g.profile_id, g.gate_id, g.status
                  FROM account_gate_audit_seq g
@@ -762,6 +799,73 @@ pub fn read_snapshot_with_in_memory_telemetry(
             let (gid, seq, st_s, sum, det, ts) = row?;
             let st = GateStatus::parse(&st_s).unwrap_or(GateStatus::Pending);
             latest_by_gate.insert(gid, (seq, st, sum, det, ts));
+        }
+    }
+    if has_accounts_table {
+        if has_v6_account_gates {
+            let mut stmt = conn.prepare_cached(
+                "SELECT g.gate_id, g.seq, g.status, g.evidence_summary, g.detail, g.verified_wall_s, g.expires_wall_s
+                 FROM account_gate_audit_seq g
+                 INNER JOIN accounts a ON a.profile_id = g.profile_id
+                 INNER JOIN (
+                     SELECT ag.gate_id, MAX(ag.seq) AS max_seq
+                     FROM account_gate_audit_seq ag
+                     INNER JOIN accounts aa ON aa.profile_id = ag.profile_id
+                     WHERE ag.source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
+                       AND ag.policy_rev = ?1
+                       AND ag.verified_subject_id IS NOT NULL
+                       AND ag.verified_subject_id != ''
+                       AND COALESCE(ag.evidence_hash, '') != ''
+                       AND (aa.verified_subject_id IS NULL OR ag.verified_subject_id = aa.verified_subject_id)
+                     GROUP BY ag.gate_id
+                 ) m ON g.gate_id = m.gate_id AND g.seq = m.max_seq",
+            )?;
+            let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (gid, seq, st_s, sum, det, ts, exp) = row?;
+                let mut st = GateStatus::parse(&st_s).unwrap_or(GateStatus::Pending);
+                if st == GateStatus::Pass && exp.is_some_and(|e| e <= now_wall_s) {
+                    st = GateStatus::Stale;
+                }
+                if latest_by_gate.get(&gid).is_none_or(|e| ts >= e.4) {
+                    latest_by_gate.insert(gid, (seq, st, sum, det, ts));
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT g.gate_id, g.seq, g.status, g.evidence_summary, g.detail, g.verified_wall_s
+                 FROM account_gate_audit_seq g
+                 INNER JOIN (
+                     SELECT gate_id, MAX(seq) AS max_seq FROM account_gate_audit_seq GROUP BY gate_id
+                 ) m ON g.gate_id = m.gate_id AND g.seq = m.max_seq",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (gid, seq, st_s, sum, det, ts) = row?;
+                let st = GateStatus::parse(&st_s).unwrap_or(GateStatus::Pending);
+                if latest_by_gate.get(&gid).is_none_or(|e| ts >= e.4) {
+                    latest_by_gate.insert(gid, (seq, st, sum, det, ts));
+                }
+            }
         }
     }
 

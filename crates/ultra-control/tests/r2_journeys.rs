@@ -579,6 +579,12 @@ async fn journey_a_calibrate_launch_connect_stop_and_settle() {
         [CANONICAL_C1_DIAGNOSTIC_SCRIPT]
     );
     assert_eq!(evidence(harness, "G4"), "PASS CALIBRATION_EXECUTOR");
+    let refused_connect = world
+        .request(PublicIpcRequest::ConnectRuntime {
+            lease_id: c1.clone(),
+        })
+        .await;
+    assert_eq!(error_code(&refused_connect), "rejected");
 
     // 800 mCU in 620 s is 4,646 mCU/h. With the 15 % margin it is 5,343 mCU/h.
     harness.clock.advance(620);
@@ -592,6 +598,11 @@ async fn journey_a_calibrate_launch_connect_stop_and_settle() {
     assert_eq!(harness.state(&c1), Some(LeaseState::Settling));
     assert_eq!(evidence(harness, "G1"), "PASS CALIBRATION_EXECUTOR");
     assert!(harness.snapshot().accounts[0].g1_passed);
+    let gates = harness.snapshot().gates;
+    for id in ["G1", "G4", "G11"] {
+        let gate = gates.iter().find(|g| g.gate_id == id).unwrap();
+        assert_eq!(gate.status, GateStatus::Pass, "{id}: {gate:?}");
+    }
     harness.clock.advance(1_200);
     harness.sim.set_usage(741.5, 0.0, 0);
     assert_eq!(harness.settle().await, std::slice::from_ref(&c1));

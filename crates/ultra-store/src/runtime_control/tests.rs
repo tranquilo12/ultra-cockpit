@@ -1590,3 +1590,115 @@ fn a_queued_stop_of_a_released_lease_is_closed() {
     w.close_stop_effect(stop, T0 + 7).unwrap();
     assert!(w.pending_stop_effects().unwrap().is_empty());
 }
+
+#[test]
+fn snapshot_surfaces_trusted_v6_account_gates_and_marks_expired_ones_stale() {
+    let mut w = simulation();
+    let alice = subject('a');
+    w.raw_connection()
+        .execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+            [&alice],
+        )
+        .unwrap();
+
+    for (gate_id, hw, img, exp, src) in [
+        (
+            "G1",
+            Some(L4),
+            None,
+            Some(T0 + 30 * 86_400),
+            TrustedGateSource::CalibrationExecutor,
+        ),
+        (
+            "G4",
+            Some(L4),
+            Some("image-7"),
+            Some(T0 + 3_600),
+            TrustedGateSource::DaemonInternal,
+        ),
+        (
+            "G11",
+            Some(L4),
+            None,
+            Some(T0 + 100),
+            TrustedGateSource::CalibrationExecutor,
+        ),
+    ] {
+        w.record_gate_evidence_v6(&GateEvidenceRecord {
+            profile_id: "per",
+            gate_id,
+            status: GateStatus::Pass,
+            tail_s_unlocked: None,
+            evidence_summary: "verified",
+            detail: "trusted v6 gate",
+            verified_wall_s: T0,
+            verified_subject_id: &alice,
+            hardware_key: hw,
+            image_version: img,
+            policy_rev: GATE_POLICY_REV,
+            expires_wall_s: exp,
+            evidence_hash: "sha256-hash",
+            source: src,
+        })
+        .unwrap();
+    }
+
+    // Wrong policy_rev and legacy row without source must not alter snapshot gates.
+    w.record_gate_evidence_v6(&GateEvidenceRecord {
+        profile_id: "per",
+        gate_id: "G2",
+        status: GateStatus::Pass,
+        tail_s_unlocked: None,
+        evidence_summary: "wrong rev",
+        detail: "wrong rev",
+        verified_wall_s: T0 + 1,
+        verified_subject_id: &alice,
+        hardware_key: None,
+        image_version: None,
+        policy_rev: GATE_POLICY_REV + 1,
+        expires_wall_s: Some(T0 + 1_000),
+        evidence_hash: "sha256-hash",
+        source: TrustedGateSource::DaemonInternal,
+    })
+    .unwrap();
+    w.record_account_gate("per", "G3", GateStatus::Pass, None, "legacy", "legacy", T0 + 2)
+        .unwrap();
+
+    let read_at = |wall_s: i64| {
+        crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            wall_s,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: wall_s,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap()
+    };
+
+    let live = read_at(T0 + 10);
+    let gate_status = |snap: &ultra_contract::CockpitSnapshot, id: &str| {
+        snap.gates.iter().find(|g| g.gate_id == id).unwrap().status
+    };
+    assert_eq!(gate_status(&live, "G1"), GateStatus::Pass);
+    assert_eq!(gate_status(&live, "G4"), GateStatus::Pass);
+    assert_eq!(gate_status(&live, "G11"), GateStatus::Pass);
+    assert_eq!(gate_status(&live, "G2"), GateStatus::Pending);
+    assert_eq!(gate_status(&live, "G3"), GateStatus::Pending);
+    assert!(live.accounts[0].g1_passed);
+    assert!(live.accounts[0].g11_passed);
+
+    // Once G11 reaches expires_wall_s, snapshot projects it as Stale and clears g11_passed.
+    let expired = read_at(T0 + 100);
+    assert_eq!(gate_status(&expired, "G1"), GateStatus::Pass);
+    assert_eq!(gate_status(&expired, "G4"), GateStatus::Pass);
+    assert_eq!(gate_status(&expired, "G11"), GateStatus::Stale);
+    assert!(expired.accounts[0].g1_passed);
+    assert!(!expired.accounts[0].g11_passed);
+}

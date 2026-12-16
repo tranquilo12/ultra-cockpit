@@ -29,7 +29,7 @@ use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 use tracing::warn;
 use ultra_contract::RuntimeConnectionView;
-use ultra_domain::LeaseState;
+use ultra_domain::{LeaseState, WorkloadProfile};
 use ultra_engine::ClockSample;
 use ultra_provider::{
     Attacher, AuthError, JupyterClient, ProviderError, ProxyHttpReply, ProxyWebSocket,
@@ -152,6 +152,11 @@ impl AttachProxyRegistry {
                 Ok((lease, gate_current))
             })
             .await?;
+        if lease.workload == WorkloadProfile::Calibration {
+            return Err(AttachError::Rejected(
+                "Interactive proxy is disabled during calibration.",
+            ));
+        }
         if !is_usable(&lease, &daemon.now()) {
             return Err(AttachError::Rejected("The runtime is not active."));
         }
@@ -223,6 +228,7 @@ impl AttachProxyRegistry {
 /// True if a request can go to the runtime of this lease.
 fn is_usable(lease: &RuntimeLeaseRecord, now: &ClockSample) -> bool {
     !lease.quarantined
+        && lease.workload != WorkloadProfile::Calibration
         && lease.state == LeaseState::Active
         && lease.stop_requested_wall_s.is_none()
         && !past_deadline(lease, now.wall_s, now.monotonic_ns)
