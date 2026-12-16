@@ -90,6 +90,32 @@ final class IpcV4ClientTests: XCTestCase {
             return XCTFail("Expected Snapshot, got \(response.payload)")
         }
         XCTAssertEqual(snapshot.accounts.count, 2)
+        // A new ledger has the 13 project budgets and no runtime.
+        XCTAssertEqual(snapshot.ownerMonthlyUsage.count, 13)
+        XCTAssertEqual(snapshot.owners.count, 13)
+        XCTAssertEqual(snapshot.runtimeLeases, [])
+        XCTAssertEqual(snapshot.pendingApprovals, [])
+        XCTAssertNil(snapshot.stopWorkerAlert)
+    }
+
+    func testReadOnlyProbesAnswerWithASnapshotAndSyncNeedsASignature() throws {
+        let doctor = try client.sendCommandV4(.runDoctor, timeoutSec: 15.0)
+        guard doctor.ok, case .snapshot = doctor.payload else {
+            return XCTFail("Expected Snapshot, got \(doctor.payload)")
+        }
+
+        let sync = try client.sendCommandV4(.syncTelemetryWait)
+        XCTAssertFalse(sync.ok)
+        XCTAssertEqual(errorCode(sync), "peer_not_trusted")
+    }
+
+    func testStopAllRefusesASetThatDiffersFromTheLedger() throws {
+        let stop = try client.sendCommandV4(
+            .stopAllConfirmed(
+                StopAllConfirmedRequest(expected_lease_ids: ["lease-unknown"], reason: "test")))
+
+        XCTAssertFalse(stop.ok)
+        XCTAssertEqual(errorCode(stop), "rejected")
     }
 
     func testUnsignedCallerIsRefusedForGatedRequestsButCanStop() throws {

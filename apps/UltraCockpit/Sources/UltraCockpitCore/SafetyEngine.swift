@@ -873,6 +873,353 @@ public enum SafetyEngine {
     }
 }
 
+// MARK: - Release 2.0 runtime control
+
+/// One condition about a stop that the operator must see until it ends or they dismiss it.
+public struct StopAlertItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let message: String
+
+    public init(id: String, message: String) {
+        self.id = id
+        self.message = message
+    }
+}
+
+/// The persistent stop alert. Only a resolved condition or the operator removes a message.
+/// A timer never removes one.
+public struct StopAlertState: Equatable, Sendable {
+    private struct FailedStop: Equatable, Sendable {
+        let id: String
+        let leaseIds: [String]
+        let message: String
+    }
+
+    private var failures: [FailedStop] = []
+    private var conditions: [StopAlertItem] = []
+    private var dismissed: Set<String> = []
+
+    public init() {}
+
+    public var items: [StopAlertItem] {
+        let failed = failures.map { StopAlertItem(id: $0.id, message: $0.message) }
+        return failed + conditions.filter { !dismissed.contains($0.id) }
+    }
+
+    public var message: String? {
+        items.isEmpty ? nil : items.map(\.message).joined(separator: "\n")
+    }
+
+    /// A stop request was refused, or its result is unknown.
+    public mutating func recordFailure(leaseIds: [String], message: String) {
+        let ids = leaseIds.sorted()
+        let id = "failed:" + ids.joined(separator: ",")
+        failures.removeAll { $0.id == id }
+        failures.append(FailedStop(id: id, leaseIds: ids, message: message))
+    }
+
+    /// The daemon recorded a stop for these leases.
+    public mutating func recordAccepted(leaseIds: [String]) {
+        let accepted = Set(leaseIds)
+        failures.removeAll { $0.leaseIds.allSatisfy(accepted.contains) }
+    }
+
+    /// Take the conditions of a current snapshot. A failed stop ends when each of its leases is
+    /// gone or has a recorded stop.
+    public mutating func ingest(_ snapshot: CockpitSnapshot) {
+        conditions = SafetyEngine.stopAlertConditions(snapshot)
+        failures.removeAll { failed in
+            !failed.leaseIds.isEmpty && failed.leaseIds.allSatisfy { id in
+                guard let lease = snapshot.runtimeLeases.first(where: { $0.lease_id == id }) else {
+                    return true
+                }
+                return lease.stop_requested_wall_s != nil
+            }
+        }
+        // A condition that ends and then returns must show again.
+        dismissed.formIntersection(conditions.map(\.id))
+    }
+
+    /// The operator read the alert and closed it.
+    public mutating func dismiss() {
+        failures = []
+        dismissed.formUnion(conditions.map(\.id))
+    }
+}
+
+/// The lease set of one Stop All confirmation. The request sends exactly this set.
+public struct FrozenStopAll: Equatable, Identifiable, Sendable {
+    /// The idempotency key of this confirmation, so that a second try replays the first.
+    public let id: String
+    public let leaseIds: [String]
+    public let lines: [String]
+}
+
+/// How the open leases changed after a confirmation froze them.
+public struct LeaseSetDrift: Equatable, Sendable {
+    public let added: [String]
+    public let removed: [String]
+    public var isEmpty: Bool { added.isEmpty && removed.isEmpty }
+}
+
+/// Idempotency keys of requests whose result is unknown.
+public struct RetryKeys: Sendable {
+    private var keys: [String: String] = [:]
+
+    public init() {}
+
+    /// The kept key of this exact request, else a new one.
+    public mutating func key(for request: PublicIpcRequest) -> String {
+        let hash = (try? request.canonicalRequestHash()) ?? UUID().uuidString
+        if let key = keys[hash] { return key }
+        let key = UUID().uuidString.lowercased()
+        keys[hash] = key
+        return key
+    }
+
+    /// The daemon answered, so the next try is a new command.
+    public mutating func settle(_ request: PublicIpcRequest) {
+        guard let hash = try? request.canonicalRequestHash() else { return }
+        keys[hash] = nil
+    }
+}
+
+/// A local forecast of one launch. The daemon decides admission; this only helps the operator.
+public struct RuntimeLaunchEstimate: Equatable, Sendable {
+    public let rateMcuH: Int64
+    public let tailS: UInt64
+    public let reservedMcu: Int64
+    public let combinedRateMcuH: Int64
+    public let maxCombinedRateMcuH: Int64
+    public let balanceMcu: Int64?
+    public let openReservedMcu: Int64
+    public let postAdmissionMcu: Int64?
+    public let floorMcu: Int64
+    public let ownerRemainingAfterMcu: Int64?
+
+    public var warnings: [String] {
+        var found: [String] = []
+        if combinedRateMcuH > maxCombinedRateMcuH {
+            found.append("The combined rate is above the cap.")
+        }
+        if let post = postAdmissionMcu {
+            if post < floorMcu { found.append("The balance goes below the reserve floor.") }
+        } else {
+            found.append("No current balance for this account.")
+        }
+        if let owner = ownerRemainingAfterMcu, owner < 0 {
+            found.append("The reservation is above the remaining budget of this owner.")
+        }
+        return found
+    }
+}
+
+public extension SafetyEngine {
+    /// Tail that the daemon adds to a reservation before and after gates G1 to G3 pass.
+    static let preGateTailS: UInt64 = 5_400
+    static let postGateTailS: UInt64 = 960
+
+    // MARK: Ledger age
+
+    /// Age of the newest balance reading, or `nil` if no reading supports an age.
+    ///
+    /// `ledger_age_s` is 0 without a history, which does not mean "fresh". IPC v4 also does not
+    /// advance it on a read, so the age comes from the reading time.
+    static func knownLedgerAgeS(
+        snapshot: CockpitSnapshot,
+        accountId: String? = nil,
+        nowWallS: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> UInt64? {
+        let primary = snapshot.accounts.first { $0.profile.profileId == "per" }
+            ?? snapshot.accounts.first
+        let account = accountId.flatMap { id in
+            snapshot.accounts.first { $0.profile.profileId == id }
+        } ?? primary
+        guard let account, let monitor = account.monitor ?? account.colabApi?.monitor,
+              let observed = monitor.history.first?.observedWallS
+        else { return nil }
+        let fromReading = nowWallS > observed ? UInt64(nowWallS - observed) : 0
+        guard account.profile.profileId == primary?.profile.profileId else { return fromReading }
+        return max(fromReading, effectiveLedgerAgeS(snapshot: snapshot, nowWallS: nowWallS))
+    }
+
+    // MARK: Stop alerts and frozen targets
+
+    static func stopAlertConditions(_ snapshot: CockpitSnapshot) -> [StopAlertItem] {
+        var items: [StopAlertItem] = []
+        if let alert = snapshot.stopWorkerAlert, !alert.isEmpty {
+            // The elapsed time and the attempt count change in each snapshot. They must not
+            // make a dismissed alert new.
+            let identity = alert.replacingOccurrences(
+                of: #"\b\d+ (s|attempts)\b"#, with: "# $1", options: .regularExpression)
+            items.append(StopAlertItem(id: "worker:" + identity, message: alert))
+        }
+        for timeline in snapshot.stopTimelines where timeline.manual_action_required {
+            items.append(StopAlertItem(
+                id: "manual:" + timeline.lease_id,
+                message: "Manual action is necessary for \(timeline.lease_id). "
+                    + "The daemon cannot confirm its state. Check it in Google Colab."))
+        }
+        return items
+    }
+
+    /// Each lease that is not terminal. `StopAllConfirmed` must name exactly this set, also the
+    /// leases that wait for a settlement.
+    static func openLeaseIds(_ snapshot: CockpitSnapshot) -> [String] {
+        snapshot.runtimeLeases.filter { !$0.state.isTerminal }.map(\.lease_id).sorted()
+    }
+
+    static func freezeStopAll(
+        _ snapshot: CockpitSnapshot,
+        idempotencyKey: String = UUID().uuidString.lowercased()
+    ) -> FrozenStopAll? {
+        let open = snapshot.runtimeLeases
+            .filter { !$0.state.isTerminal }
+            .sorted { $0.lease_id < $1.lease_id }
+        guard !open.isEmpty else { return nil }
+        return FrozenStopAll(
+            id: idempotencyKey,
+            leaseIds: open.map(\.lease_id),
+            lines: open.map {
+                "\($0.lease_id) · \($0.profile_id) · \($0.owner_id) · "
+                    + "\(hardwareLabel($0.hardware_key)) · \($0.state.shortLabel)"
+            })
+    }
+
+    static func stopAllDrift(_ frozen: FrozenStopAll, _ snapshot: CockpitSnapshot) -> LeaseSetDrift {
+        let open = Set(openLeaseIds(snapshot))
+        let seen = Set(frozen.leaseIds)
+        return LeaseSetDrift(added: open.subtracting(seen).sorted(), removed: seen.subtracting(open).sorted())
+    }
+
+    /// A loopback proxy lives only while its lease is active and has no stop.
+    static func liveConnections(
+        _ connections: [String: RuntimeConnectionView],
+        snapshot: CockpitSnapshot
+    ) -> [String: RuntimeConnectionView] {
+        connections.filter { entry in
+            snapshot.runtimeLeases.contains {
+                $0.lease_id == entry.key && $0.state == .active && $0.stop_requested_wall_s == nil
+            }
+        }
+    }
+
+    // MARK: Hardware and launch forecast
+
+    /// `VARIANT_GPU/L4/SHAPE_STANDARD` becomes `L4`. An unknown text stays whole.
+    static func hardwareLabel(_ key: String) -> String {
+        let parts = key.split(separator: "/").map(String.init)
+        guard parts.count == 3 else { return key }
+        let lane = parts[0] == "VARIANT_TPU" ? "TPU " : ""
+        let shape = parts[2] == "SHAPE_STANDARD"
+            ? ""
+            : " " + parts[2].replacingOccurrences(of: "SHAPE_", with: "")
+        return lane + parts[1] + shape
+    }
+
+    /// Planning rate of the Rust `Accelerator` table, for reference only. Admission uses only a
+    /// measured rate from the hardware catalogue.
+    static func planningRateMcuH(_ key: String) -> Int64? {
+        switch key {
+        case "VARIANT_GPU/G4/SHAPE_STANDARD": return 12_880
+        case "VARIANT_GPU/A100/SHAPE_STANDARD": return 15_157
+        case "VARIANT_GPU/L4/SHAPE_STANDARD": return 2_588
+        case "VARIANT_TPU/V6E1/SHAPE_STANDARD": return 7_004
+        case "VARIANT_TPU/V5E1/SHAPE_STANDARD": return 3_554
+        default: return nil
+        }
+    }
+
+    static func gatePassed(_ gateId: String, in snapshot: CockpitSnapshot) -> Bool {
+        snapshot.gates.contains { $0.gateId == gateId && $0.status == .pass }
+    }
+
+    static func expectedTailS(_ snapshot: CockpitSnapshot, profileId: String) -> UInt64 {
+        let account = snapshot.accounts.first { $0.profile.profileId == profileId }
+        let passed = account?.g1Passed == true
+            && ["G1", "G2", "G3"].allSatisfy { gatePassed($0, in: snapshot) }
+        return passed ? postGateTailS : preGateTailS
+    }
+
+    /// `ceil(rate * (ttl + tail) / 3600)`, the reservation formula of the daemon.
+    static func reservationMcu(rateMcuH: Int64, ttlS: UInt64, tailS: UInt64) -> Int64 {
+        let (total, sumOverflow) = ttlS.addingReportingOverflow(tailS)
+        let (product, overflow) = UInt64(max(0, rateMcuH)).multipliedReportingOverflow(by: total)
+        guard !sumOverflow, !overflow else { return Int64.max }
+        return Int64(clamping: product / 3_600 + (product % 3_600 == 0 ? 0 : 1))
+    }
+
+    static func estimateLaunch(
+        snapshot: CockpitSnapshot,
+        profileId: String,
+        ownerId: String,
+        rateMcuH: Int64,
+        ttlS: UInt64,
+        nowWallS: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> RuntimeLaunchEstimate {
+        let account = snapshot.accounts.first { $0.profile.profileId == profileId }
+        let open = snapshot.runtimeLeases.filter { !$0.state.isTerminal }
+        let tail = expectedTailS(snapshot, profileId: profileId)
+        let reserved = reservationMcu(rateMcuH: rateMcuH, ttlS: ttlS, tailS: tail)
+        let openReserved = open.filter { $0.profile_id == profileId }
+            .reduce(Int64(0)) { $0 + $1.reserved_mcu }
+        let monitor = account.flatMap { $0.monitor ?? $0.colabApi?.monitor }
+        let balance = monitor?.current(at: nowWallS, connected: snapshot.daemonConnected)?.balanceMcu
+        let ownerRemaining = snapshot.ownerMonthlyUsage.first { $0.owner_id == ownerId }?.colab_remaining_mcu
+            ?? snapshot.owners.first { $0.ownerId == ownerId }?.colabRemainingMcu
+        return RuntimeLaunchEstimate(
+            rateMcuH: rateMcuH,
+            tailS: tail,
+            reservedMcu: reserved,
+            combinedRateMcuH: open.reduce(rateMcuH) { $0 + $1.rate_max_mcu_h },
+            maxCombinedRateMcuH: snapshot.maxCombinedRateMcuH,
+            balanceMcu: balance,
+            openReservedMcu: openReserved,
+            postAdmissionMcu: balance.map { $0 - openReserved - reserved },
+            floorMcu: account?.colabFloorMcu ?? snapshot.allowances.colabFloorMcu,
+            ownerRemainingAfterMcu: ownerRemaining.map { $0 - reserved }
+        )
+    }
+
+    // MARK: Operator input
+
+    /// Each refusal reason with the daemon's own names and values.
+    static func refusalLines(_ decision: RuntimeAdmissionDecision) -> [String] {
+        decision.reasons.map { reason in
+            let values = reason.details.sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: ", ")
+            return values.isEmpty ? reason.code : "\(reason.code) · \(values)"
+        }
+    }
+
+    /// The same limits as the ledger, so that a wrong value stops before the Touch ID prompt.
+    static func accountFormProblems(_ request: AccountUpsertRequest) -> [String] {
+        func asciiAlnum(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
+        var problems: [String] = []
+        let id = request.profile_id
+        if id.isEmpty || id.count > 32
+            || !id.allSatisfy({ (asciiAlnum($0) && !$0.isUppercase) || $0 == "-" || $0 == "_" }) {
+            problems.append("Profile ID: 1 to 32 lowercase letters, digits, '-' or '_'.")
+        }
+        if request.alias.trimmingCharacters(in: .whitespaces).isEmpty || request.alias.utf8.count > 32 {
+            problems.append("Alias: 1 to 32 characters.")
+        }
+        if request.short_code.isEmpty || request.short_code.count > 6
+            || !request.short_code.allSatisfy(asciiAlnum) {
+            problems.append("Short code: 1 to 6 letters or digits.")
+        }
+        if request.keychain_service.trimmingCharacters(in: .whitespaces).isEmpty
+            || request.keychain_account.trimmingCharacters(in: .whitespaces).isEmpty {
+            problems.append("Keychain service and account are necessary.")
+        }
+        if request.colab_auth != "oauth" && request.colab_auth != "adc" {
+            problems.append("Colab sign-in must be oauth or adc.")
+        }
+        return problems
+    }
+}
+
 private extension UInt64 {
     func saturatingAdd(_ rhs: UInt64) -> UInt64 {
         let (sum, overflow) = self.addingReportingOverflow(rhs)

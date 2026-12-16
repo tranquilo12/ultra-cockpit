@@ -938,6 +938,16 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
     public let localServices: [LiveServiceProbeView]
     public let colabApi: ColabApiStatusView?
     public let accounts: [AccountSnapshotView]
+    // Release 2.0 (IPC v4) views. A v3 daemon does not send them.
+    /// Every lease that is not terminal.
+    public let runtimeLeases: [RuntimeLeaseV4View]
+    public let stopTimelines: [StopTimelineView]
+    public let settlements: [SettlementRecordView]
+    public let ownerMonthlyUsage: [OwnerMonthlyUsageView]
+    public let hardwareCatalog: [HardwareCatalogItemView]
+    public let pendingApprovals: [ApprovalSummaryView]
+    /// A stop that the daemon cannot confirm, or an account that it cannot read.
+    public let stopWorkerAlert: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -970,6 +980,13 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
         case localServices = "local_services"
         case colabApi = "colab_api"
         case accounts
+        case runtimeLeases = "runtime_leases"
+        case stopTimelines = "stop_timelines"
+        case settlements
+        case ownerMonthlyUsage = "owner_monthly_usage"
+        case hardwareCatalog = "hardware_catalog"
+        case pendingApprovals = "pending_approvals"
+        case stopWorkerAlert = "stop_worker_alert"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1004,6 +1021,13 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
         localServices = try c.decodeIfPresent([LiveServiceProbeView].self, forKey: .localServices) ?? []
         colabApi = try c.decodeIfPresent(ColabApiStatusView.self, forKey: .colabApi)
         accounts = try c.decodeIfPresent([AccountSnapshotView].self, forKey: .accounts) ?? []
+        runtimeLeases = try c.decodeIfPresent([RuntimeLeaseV4View].self, forKey: .runtimeLeases) ?? []
+        stopTimelines = try c.decodeIfPresent([StopTimelineView].self, forKey: .stopTimelines) ?? []
+        settlements = try c.decodeIfPresent([SettlementRecordView].self, forKey: .settlements) ?? []
+        ownerMonthlyUsage = try c.decodeIfPresent([OwnerMonthlyUsageView].self, forKey: .ownerMonthlyUsage) ?? []
+        hardwareCatalog = try c.decodeIfPresent([HardwareCatalogItemView].self, forKey: .hardwareCatalog) ?? []
+        pendingApprovals = try c.decodeIfPresent([ApprovalSummaryView].self, forKey: .pendingApprovals) ?? []
+        stopWorkerAlert = try c.decodeIfPresent(String.self, forKey: .stopWorkerAlert)
     }
 
     public init(
@@ -1036,7 +1060,14 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
         gcpBilling: GcpBillingView? = nil,
         localServices: [LiveServiceProbeView] = [],
         colabApi: ColabApiStatusView? = nil,
-        accounts: [AccountSnapshotView] = []
+        accounts: [AccountSnapshotView] = [],
+        runtimeLeases: [RuntimeLeaseV4View] = [],
+        stopTimelines: [StopTimelineView] = [],
+        settlements: [SettlementRecordView] = [],
+        ownerMonthlyUsage: [OwnerMonthlyUsageView] = [],
+        hardwareCatalog: [HardwareCatalogItemView] = [],
+        pendingApprovals: [ApprovalSummaryView] = [],
+        stopWorkerAlert: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.snapshotSeq = snapshotSeq
@@ -1068,7 +1099,25 @@ public struct CockpitSnapshot: Codable, Equatable, Sendable {
         self.localServices = localServices
         self.colabApi = colabApi
         self.accounts = accounts
+        self.runtimeLeases = runtimeLeases
+        self.stopTimelines = stopTimelines
+        self.settlements = settlements
+        self.ownerMonthlyUsage = ownerMonthlyUsage
+        self.hardwareCatalog = hardwareCatalog
+        self.pendingApprovals = pendingApprovals
+        self.stopWorkerAlert = stopWorkerAlert
     }
+}
+
+// MARK: - Calibration C1
+
+/// The bounds of the one calibration that this build can approve. The daemon enforces them.
+public enum CanonicalCalibrationDiagnostic {
+    /// SHA-256 of `crates/ultra-provider/src/c1_diagnostic.py`. A test compares them.
+    public static let sha256 = "d474e485e0e863eaed686ecc2a9cbf6844f995fbc00273ad33f45c9c30c5a907"
+    public static let maxTtlS: UInt64 = 1_200
+    public static let maxReservationMcu: Int64 = 33_000
+    public static let defaultHardwareKey = "VARIANT_GPU/L4/SHAPE_STANDARD"
 }
 
 // MARK: - IPC Protocol v3
