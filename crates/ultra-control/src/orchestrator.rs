@@ -12,12 +12,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use ultra_contract::{
-    AccountProfileView, AccountReading, ColabAuth, ColabCheck, ColabInventory, ColabIssue,
-    ColabStage, DEFAULT_PROFILE_ID, ExternalRuntime, GateStatus,
+    AccountProfileView, AccountReading, ApprovalKind, ColabAuth, ColabCheck, ColabInventory,
+    ColabIssue, ColabStage, DEFAULT_PROFILE_ID, ExternalRuntime, GateStatus,
 };
 use ultra_domain::{
-    HardwareSpecKey, LeaseState, SleepPolicy, WorkloadProfile, compute_g11_calibrated_rate,
-    evaluate_attach_g4,
+    G11Sample, G11Verdict, HardwareSpecKey, LeaseState, MilliCu, SleepPolicy, WorkloadProfile,
+    evaluate_attach_g4, evaluate_g11_sample,
 };
 use ultra_provider::{
     AccountCheck, AuthError, AuthSource, CalibrationDiagnosticReport, CalibrationError,
@@ -27,8 +27,9 @@ use ultra_provider::{
     canonical_c1_diagnostic_sha256,
 };
 use ultra_store::{
-    CreateResolution, GATE_POLICY_REV, GateEvidenceRecord, ObservedRuntime, ProviderOpKind,
-    ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord, TrustedGateSource, evidence_hash,
+    CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord, ObservedRuntime,
+    ProviderOpKind, ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord,
+    TrustedGateSource, evidence_hash, lease_gate_detail,
 };
 use uuid::Uuid;
 
@@ -44,6 +45,8 @@ pub const ABSENT_CHECK_SPACING_S: i64 = 15;
 /// Shortest time between two account reads for an open lease.
 const OBSERVE_SPACING_S: i64 = 20;
 const MAX_PROBE_FAILURES: u32 = 3;
+/// `google.rpc.Code.RESOURCE_EXHAUSTED`: the create operation found no capacity.
+const RPC_RESOURCE_EXHAUSTED: i32 = 8;
 pub const G1_VALID_S: i64 = 30 * 86_400;
 pub const G4_VALID_S: i64 = 30 * 86_400;
 pub const G11_VALID_S: i64 = 7 * 86_400;
@@ -147,6 +150,12 @@ impl ProviderRuntime {
                 expected_subject_id: expected_subject.map(str::to_string),
             })
             .await
+    }
+
+    /// Drop the cached token of a profile, so that the next session reads its credential again.
+    /// The Google account that the profile is bound to stays.
+    pub async fn invalidate_session(&self, profile_id: &str) {
+        self.sessions.invalidate(profile_id).await;
     }
 
     /// Drop the cached token after the provider rejected it.
@@ -326,9 +335,10 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
                 if let Some(specs) = specs {
                     writer.upsert_hardware_eligibility(&specs, wall_s)?;
                 }
+                let mut reappeared = false;
                 for runtime in &runtimes {
                     if let Some(id) = runtime.name.strip_prefix("runtimes/") {
-                        writer.record_unowned_runtime(
+                        reappeared |= writer.record_unowned_runtime(
                             &profile,
                             &subject,
                             id,
@@ -337,10 +347,16 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
                         )?;
                     }
                 }
-                Ok(())
+                Ok(reappeared)
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+            .map(|reappeared| {
+                if reappeared {
+                    warn!(profile_id, "a removed runtime appeared again; deleting it");
+                    daemon.stop_notifier().notify_one();
+                }
+            })?;
     }
     match failure {
         None => Ok(()),
@@ -352,51 +368,46 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
 // Burn measurement and gate evidence
 // ---------------------------------------------------------------------------
 
-/// Balance change over the active time of one lease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Burn {
-    pub duration_s: i64,
-    pub delta_mcu: i64,
-    pub rate_max_mcu_h: ultra_domain::MilliCu,
-    /// Another runtime used the account during the sample.
-    pub external_activity: bool,
-    pub balance_increased: bool,
-}
-
-/// `None` without a reading from before the lease and one after `from + CALIBRATION_SAMPLE_S`.
+/// The burn sample of one lease from the verified readings up to `to_wall_s`.
+///
+/// `None` without a sighted runtime and a reading from before its first sighting. The time that
+/// the provider needed to create the runtime does not count.
 pub(crate) async fn measure_burn(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
-    from_wall_s: i64,
     to_wall_s: i64,
-) -> Option<Burn> {
+) -> Option<G11Sample> {
     let subject = lease.verified_subject_id.clone()?;
+    // An absence check also writes a first-seen time, so ask for the runtime itself.
+    lease.runtime_id.as_ref()?;
+    let from = lease.runtime_first_seen_wall_s?;
     let profile = lease.profile_id.clone();
-    let created = lease.created_wall_s;
     let readings = daemon
         .ledger_read(move |writer| writer.verified_readings(&profile, &subject, 0, to_wall_s))
         .await
         .ok()?;
-    let baseline = readings
-        .iter()
-        .rev()
-        .find(|r| r.checked_wall_s <= created)?;
-    let latest = readings
-        .iter()
-        .rev()
-        .find(|r| r.checked_wall_s >= from_wall_s + CALIBRATION_SAMPLE_S)?;
-    let window: Vec<_> = readings
-        .iter()
-        .filter(|r| r.checked_wall_s >= baseline.checked_wall_s)
-        .collect();
-    Some(Burn {
-        duration_s: latest.checked_wall_s - from_wall_s,
-        delta_mcu: baseline.balance_mcu.0 - latest.balance_mcu.0,
-        rate_max_mcu_h: window
+    let baseline = readings.iter().rposition(|r| r.checked_wall_s <= from)?;
+    let window = &readings[baseline..];
+    let (first, latest) = (window.first()?, window.last()?);
+    // The runtime did its work until the stop. Its balance change runs until the removal.
+    let active_to = lease
+        .stop_requested_wall_s
+        .or(lease.release_confirmed_wall_s)
+        .map_or(latest.checked_wall_s, |at| at.min(latest.checked_wall_s));
+    let window_to = lease
+        .release_confirmed_wall_s
+        .unwrap_or(latest.checked_wall_s);
+    let seconds = |to: i64| u64::try_from(to.saturating_sub(from)).unwrap_or(0);
+    Some(G11Sample {
+        active_s: seconds(active_to),
+        window_s: seconds(window_to),
+        delta_mcu: first.balance_mcu.0 - latest.balance_mcu.0,
+        live_rate_max_mcu_h: window
             .iter()
+            .filter(|r| r.checked_wall_s >= from && r.checked_wall_s <= active_to)
             .map(|r| r.rate_mcu_h)
             .max()
-            .unwrap_or(ultra_domain::MilliCu::ZERO),
+            .unwrap_or(MilliCu::ZERO),
         external_activity: window
             .iter()
             .any(|r| r.active_assignments > 1 || r.runtimes_listed_count.is_some_and(|n| n > 1)),
@@ -404,6 +415,12 @@ pub(crate) async fn measure_burn(
             .windows(2)
             .any(|pair| pair[1].balance_mcu > pair[0].balance_mcu),
     })
+}
+
+/// The one G11 rule for a sample of this lease: a production lease has a planned maximum rate.
+pub(crate) fn g11_verdict(lease: &RuntimeLeaseRecord, sample: &G11Sample) -> G11Verdict {
+    let planned = (lease.workload != WorkloadProfile::Calibration).then_some(lease.rate_max_mcu_h);
+    evaluate_g11_sample(sample, planned)
 }
 
 /// One gate result about the runtime of `lease`.
@@ -447,7 +464,7 @@ pub(crate) async fn record_gate(
                 status: evidence.status,
                 tail_s_unlocked: None,
                 evidence_summary: &evidence.summary,
-                detail: &format!("lease {lease_id}"),
+                detail: &lease_gate_detail(&lease_id),
                 verified_wall_s: now,
                 verified_subject_id: &subject,
                 hardware_key: Some(&hardware),
@@ -464,6 +481,8 @@ pub(crate) async fn record_gate(
         .is_ok()
 }
 
+/// G1 is the time from the stop request to the confirmed removal. It counts only if the provider
+/// accepted a delete of this lease: a `404` shows no teardown.
 pub(crate) async fn record_g1_teardown(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
@@ -475,12 +494,16 @@ pub(crate) async fn record_g1_teardown(
     if lease.runtime_id.is_none() {
         return;
     }
+    let id = lease.lease_id.clone();
+    let accepted = daemon
+        .ledger_read(move |writer| writer.delete_was_accepted(&id))
+        .await
+        .inspect_err(|error| warn!(%error, "cannot read the delete record"))
+        .unwrap_or(false);
+    if !accepted {
+        return;
+    }
     let teardown_s = confirmed_wall_s.saturating_sub(req_s);
-    let source = if lease.workload == WorkloadProfile::Calibration {
-        TrustedGateSource::CalibrationExecutor
-    } else {
-        TrustedGateSource::DaemonInternal
-    };
     let status = if teardown_s <= 900 {
         GateStatus::Pass
     } else {
@@ -492,7 +515,7 @@ pub(crate) async fn record_g1_teardown(
         Evidence {
             gate_id: "G1",
             status,
-            source,
+            source: gate_source(lease),
             image_version: lease.image_version.clone(),
             valid_s: G1_VALID_S,
             summary: format!("runtime teardown confirmed in {teardown_s}s"),
@@ -501,55 +524,68 @@ pub(crate) async fn record_g1_teardown(
     .await;
 }
 
-/// Renew G11 from a measured sample and, for a calibration, store the rate. Returns the rate.
-pub(crate) async fn record_burn_sample(
+fn gate_source(lease: &RuntimeLeaseRecord) -> TrustedGateSource {
+    if lease.workload == WorkloadProfile::Calibration {
+        TrustedGateSource::CalibrationExecutor
+    } else {
+        TrustedGateSource::DaemonInternal
+    }
+}
+
+/// Record what `verdict` says about G11 and, for a calibration, store the rate. False if nothing
+/// was recorded.
+pub(crate) async fn record_g11(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
-    burn: Burn,
+    sample: &G11Sample,
+    verdict: G11Verdict,
     vram_mb: Option<u64>,
-) -> Option<ultra_domain::MilliCu> {
-    let duration = u64::try_from(burn.duration_s).ok()?;
-    if burn.delta_mcu <= 0 {
-        return None;
-    }
-    let rate = compute_g11_calibrated_rate(
-        duration,
-        burn.rate_max_mcu_h,
-        burn.delta_mcu,
-        burn.external_activity,
-        burn.balance_increased,
-    )
-    .ok()?;
-    let calibration = lease.workload == WorkloadProfile::Calibration;
-    if calibration {
-        let (key, now) = (lease.hardware_key.clone(), daemon.now().wall_s);
-        daemon
-            .ledger(move |writer| writer.record_calibrated_rate(&key, rate, vram_mb, now))
-            .await
-            .inspect_err(|error| warn!(%error, "calibrated rate not saved"))
-            .ok()?;
-    }
+) -> bool {
+    let (status, summary) = match verdict {
+        G11Verdict::Proven(rate) => {
+            if lease.workload == WorkloadProfile::Calibration {
+                let (key, now) = (lease.hardware_key.clone(), daemon.now().wall_s);
+                let saved = daemon
+                    .ledger(move |writer| writer.record_calibrated_rate(&key, rate, vram_mb, now))
+                    .await
+                    .inspect_err(|error| warn!(%error, "calibrated rate not saved"));
+                if saved.is_err() {
+                    return false;
+                }
+            }
+            let summary = format!(
+                "{} mCU over {} s, calibrated {} mCU/h",
+                sample.delta_mcu, sample.window_s, rate.0
+            );
+            (GateStatus::Pass, summary)
+        }
+        G11Verdict::Exceeded(rate) => (
+            GateStatus::Fail,
+            format!(
+                "burned {} mCU/h, above the planned {} mCU/h",
+                rate.0, lease.rate_max_mcu_h.0
+            ),
+        ),
+        // The gate statuses have no "inconclusive": not passed and not failed is pending.
+        G11Verdict::Inconclusive => (
+            GateStatus::Pending,
+            "INCONCLUSIVE: the balance rose during the sample".into(),
+        ),
+        G11Verdict::NotMeasurable => return false,
+    };
     record_gate(
         daemon,
         lease,
         Evidence {
             gate_id: "G11",
-            status: GateStatus::Pass,
-            source: if calibration {
-                TrustedGateSource::CalibrationExecutor
-            } else {
-                TrustedGateSource::DaemonInternal
-            },
+            status,
+            source: gate_source(lease),
             image_version: lease.image_version.clone(),
             valid_s: G11_VALID_S,
-            summary: format!(
-                "{} mCU over {duration} s, calibrated {} mCU/h",
-                burn.delta_mcu, rate.0
-            ),
+            summary,
         },
     )
     .await
-    .then_some(rate)
 }
 
 // ---------------------------------------------------------------------------
@@ -677,10 +713,16 @@ impl Orchestrator {
                 self.send_create(lease).await
             }
             (Some(Op::Accepted | Op::Ambiguous), false, _) => self.recover(lease).await,
+            // The create made nothing and the stop is not recorded yet.
+            (Some(Op::Failed), false, L::Reserved | L::Starting | L::Unknown) => {
+                self.stop(lease, "the create failed").await;
+                false
+            }
             (_, true, L::Starting) => self.probe(lease).await,
             (_, true, L::Active) if lease.workload == WorkloadProfile::Calibration => {
                 self.sample_calibration(lease).await
             }
+            (_, true, L::Active) => self.watch_burn(lease).await,
             (_, true, L::Unknown) => self.reconcile(lease).await,
             _ => false,
         }
@@ -728,6 +770,11 @@ impl Orchestrator {
         let Some(spec) = HardwareSpecKey::parse_canonical(&lease.hardware_key) else {
             return false;
         };
+        if lease.workload == WorkloadProfile::Calibration
+            && self.approved_program(lease).await.is_none()
+        {
+            return false;
+        }
         if lease.create.is_none() {
             let (request_id, runtime_id) = (
                 Uuid::new_v4().to_string(),
@@ -754,23 +801,70 @@ impl Orchestrator {
                 return false;
             }
         }
-        let (id, now) = (lease.lease_id.clone(), self.daemon.now().wall_s);
+        let (id, daemon) = (lease.lease_id.clone(), self.daemon.clone());
         let sent = self
             .daemon
             .ledger(move |writer| {
-                writer.begin_create_send(&id, now)?;
-                writer.runtime_lease(&id)
+                // Sampled on the writer thread: the session and the intent took time.
+                let now = daemon.now();
+                match writer.begin_create_send(&id, now.wall_s, now.monotonic_ns)? {
+                    CreateSend::Send => writer.runtime_lease(&id).map(Some),
+                    CreateSend::PastDeadline => Ok(None),
+                }
             })
             .await;
-        let lease = match sent {
-            Ok(lease) => lease,
+        match sent {
+            Ok(Some(lease)) => self.create_request(&lease, &session, spec, true).await,
+            Ok(None) => {
+                warn!(lease_id = %lease.lease_id, "past its deadline: nothing was sent");
+                false
+            }
             Err(error) => {
                 // A stop arrived between the read and here. Nothing goes out.
                 info!(%error, "create cancelled before it was sent");
-                return false;
+                false
             }
+        }
+    }
+
+    /// The hash of the diagnostic that the person approved for this calibration. `None` refuses
+    /// each create and each run; a lease whose approval does not fit is stopped.
+    async fn approved_program(&self, lease: &RuntimeLeaseRecord) -> Option<String> {
+        let approval = match &lease.approval_id {
+            Some(id) => {
+                let id = id.clone();
+                self.daemon
+                    .ledger_read(move |writer| writer.approval_record(&id))
+                    .await
+                    .inspect_err(|error| warn!(%error, "cannot read the approval"))
+                    // Nothing is proven either way: try again at the next step.
+                    .ok()?
+            }
+            None => None,
         };
-        self.create_request(&lease, &session, spec, true).await
+        let program = approval
+            .filter(|a| {
+                a.kind == ApprovalKind::Calibration
+                    && a.profile_id == lease.profile_id
+                    && Some(&a.verified_subject_id) == lease.verified_subject_id.as_ref()
+                    && a.owner_id == lease.owner_id
+                    && a.hardware_key == lease.hardware_key
+                    && a.workload == lease.workload
+                    && a.revoked_wall_s.is_none()
+                    && a.consumed_by_lease_id
+                        .as_ref()
+                        .is_none_or(|by| *by == lease.lease_id)
+            })
+            .and_then(|a| a.diagnostic_sha256)
+            .filter(|sha| *sha == canonical_c1_diagnostic_sha256());
+        if program.is_none() {
+            self.stop(
+                lease,
+                "no approval for this lease and the diagnostic of this build",
+            )
+            .await;
+        }
+        program
     }
 
     /// Send the create request of `lease` and record the answer.
@@ -804,12 +898,8 @@ impl Orchestrator {
                     false
                 }
             }
-            Ok(CreateOutcome::DefiniteNonCreatingRefusal {
-                status,
-                reason,
-                detail,
-            }) => {
-                warn!(status, %reason, %detail, "the provider refused the create");
+            Ok(CreateOutcome::DefiniteNonCreatingRefusal { status, reason }) => {
+                warn!(status, %reason, "the provider refused the create");
                 if first {
                     self.refuse(lease, Some(status)).await
                 } else {
@@ -817,11 +907,19 @@ impl Orchestrator {
                     self.resolve(lease, ambiguous(Some(status))).await
                 }
             }
-            Ok(CreateOutcome::Ambiguous { reason }) => {
-                // The provider client reports a capacity refusal (429) as ambiguous. It counts
-                // as a refusal only if the runtime is also absent by name and from the list.
-                let throttled = first && reason == "HTTP 429";
-                if throttled {
+            Ok(CreateOutcome::Ambiguous {
+                reason,
+                http_status,
+                rpc_status,
+            }) => {
+                // A `429 RESOURCE_EXHAUSTED` is the synchronous capacity answer of the API. It
+                // counts as a refusal if the runtime is also absent by name and from the list.
+                // Each other `429` proves nothing, and a list can lag behind a create, so one
+                // empty list never voids it.
+                let no_capacity = first
+                    && http_status == Some(429)
+                    && rpc_status.as_deref() == Some("RESOURCE_EXHAUSTED");
+                if no_capacity {
                     let name = format!("runtimes/{}", request.runtime_id);
                     if sight(&provider, session, &name).await == Sighting::Absent {
                         return self.refuse(lease, Some(429)).await;
@@ -893,11 +991,22 @@ impl Orchestrator {
                     Ok(OperationState::Succeeded(Some(runtime))) => {
                         return self.observed(lease, runtime).await;
                     }
-                    Ok(OperationState::Failed { code, .. }) => {
+                    Ok(OperationState::Failed { code }) => {
                         warn!(code, "the create operation failed");
-                        return self
-                            .resolve(lease, CreateResolution::Ambiguous { http_status: None })
-                            .await;
+                        if code != RPC_RESOURCE_EXHAUSTED {
+                            return self
+                                .resolve(lease, CreateResolution::Ambiguous { http_status: None })
+                                .await;
+                        }
+                        // No capacity, so no runtime. With its absence also confirmed, nothing
+                        // is sent again and the stop path releases the lease.
+                        if sighting != Sighting::Absent
+                            || !self.resolve(lease, CreateResolution::NoCapacity).await
+                        {
+                            return false;
+                        }
+                        self.stop(lease, "the provider had no capacity").await;
+                        return false;
                     }
                     Ok(_) | Err(_) => {}
                 }
@@ -919,18 +1028,30 @@ impl Orchestrator {
             let Some(spec) = HardwareSpecKey::parse_canonical(&lease.hardware_key) else {
                 return false;
             };
-            let id = lease.lease_id.clone();
+            if lease.workload == WorkloadProfile::Calibration
+                && self.approved_program(lease).await.is_none()
+            {
+                return false;
+            }
+            let (id, daemon) = (lease.lease_id.clone(), self.daemon.clone());
             let retry = self
                 .daemon
                 .ledger(move |writer| {
-                    writer.record_create_retry(&id, now)?;
-                    writer.runtime_lease(&id)
+                    let now = daemon.now();
+                    match writer.record_create_retry(&id, now.wall_s, now.monotonic_ns)? {
+                        CreateSend::Send => writer.runtime_lease(&id).map(Some),
+                        CreateSend::PastDeadline => Ok(None),
+                    }
                 })
                 .await;
-            let Ok(lease) = retry else {
-                return false;
+            return match retry {
+                Ok(Some(lease)) => self.create_request(&lease, &session, spec, false).await,
+                Ok(None) => {
+                    self.stop(lease, "the lease passed its deadline").await;
+                    false
+                }
+                Err(_) => false,
             };
-            return self.create_request(&lease, &session, spec, false).await;
         }
         if sighting == Sighting::Absent {
             record_absence(&self.daemon, lease).await;
@@ -947,8 +1068,17 @@ impl Orchestrator {
             return false;
         };
         let calibration = lease.workload == WorkloadProfile::Calibration;
+        // A calibration runs the program that the person approved, and no other.
+        let program = if calibration {
+            match self.approved_program(lease).await {
+                Some(program) => program,
+                None => return false,
+            }
+        } else {
+            canonical_c1_diagnostic_sha256()
+        };
         let result = CalibrationExecutor::new(&provider.attacher)
-            .run(&session, &name, &canonical_c1_diagnostic_sha256())
+            .run(&session, &name, &program)
             .await;
         let report: CalibrationDiagnosticReport = match result {
             Ok(report) => report,
@@ -970,11 +1100,7 @@ impl Orchestrator {
                 .probe_failed(lease, "the image version is unknown")
                 .await;
         }
-        let source = if calibration {
-            TrustedGateSource::CalibrationExecutor
-        } else {
-            TrustedGateSource::DaemonInternal
-        };
+        let source = gate_source(lease);
         let recorded = record_gate(
             &self.daemon,
             lease,
@@ -1007,9 +1133,14 @@ impl Orchestrator {
                 .insert(lease.lease_id.clone(), report.vram_mb);
         }
         self.probe_failures.remove(&lease.lease_id);
+        self.activate(lease, image).await
+    }
+
+    /// `ACTIVE`, with the image that G4 verified, in one transaction.
+    async fn activate(&self, lease: &RuntimeLeaseRecord, image: Option<String>) -> bool {
         let (id, now) = (lease.lease_id.clone(), self.daemon.now().wall_s);
         self.daemon
-            .ledger(move |writer| writer.mark_runtime_active(&id, now))
+            .ledger(move |writer| writer.mark_runtime_active(&id, image.as_deref(), now))
             .await
             .inspect_err(|error| warn!(%error, "lease did not become active"))
             .is_ok()
@@ -1030,38 +1161,81 @@ impl Orchestrator {
         false
     }
 
-    /// End a calibration as soon as its sample shows the burn rate.
+    /// Another open lease of the same account shares the balance change.
+    async fn shares_account(&self, lease: &RuntimeLeaseRecord) -> bool {
+        self.leases().await.iter().any(|other| {
+            other.lease_id != lease.lease_id
+                && other.verified_subject_id == lease.verified_subject_id
+        })
+    }
+
+    /// True if a reading since the first sighting shows a second runtime, or a rate above the
+    /// cap that the calibration reserved for.
+    async fn runs_away(&self, lease: &RuntimeLeaseRecord, from: i64, now: i64) -> bool {
+        let Some(subject) = lease.verified_subject_id.clone() else {
+            return false;
+        };
+        let (profile, cap) = (lease.profile_id.clone(), lease.rate_max_mcu_h);
+        self.daemon
+            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .await
+            .is_ok_and(|readings| {
+                readings
+                    .iter()
+                    .any(|r| r.active_assignments > 1 || r.rate_mcu_h > cap)
+            })
+    }
+
+    /// End a calibration as soon as its sample shows the burn rate, or at once if it runs away.
     async fn sample_calibration(&mut self, lease: &RuntimeLeaseRecord) -> bool {
         let Some(from) = lease.runtime_first_seen_wall_s else {
             return false;
         };
         let now = self.daemon.now().wall_s;
-        if now - from < CALIBRATION_SAMPLE_S {
+        if self.runs_away(lease, from, now).await {
+            return self.stop(lease, "the calibration runs away").await;
+        }
+        if now - from < CALIBRATION_SAMPLE_S || self.shares_account(lease).await {
             return false;
         }
-        // Another open lease of the same account would share the balance change.
-        let shared = self.leases().await.iter().any(|other| {
-            other.lease_id != lease.lease_id
-                && other.verified_subject_id == lease.verified_subject_id
-        });
-        if shared {
-            return false;
-        }
-        let Some(burn) = measure_burn(&self.daemon, lease, from, now).await else {
+        let Some(sample) = measure_burn(&self.daemon, lease, now).await else {
             return false;
         };
+        // The settlement records the other results, one time.
+        let verdict = g11_verdict(lease, &sample);
+        if !matches!(verdict, G11Verdict::Proven(_)) {
+            return false;
+        }
         let vram = self
             .calibration_vram
             .get(&lease.lease_id)
             .copied()
             .flatten();
-        if record_burn_sample(&self.daemon, lease, burn, vram)
-            .await
-            .is_none()
-        {
+        if !record_g11(&self.daemon, lease, &sample, verdict, vram).await {
             return false;
         }
         self.stop(lease, "calibration sample complete").await
+    }
+
+    /// Stop a production runtime that burns faster than the rate that its lease reserved for.
+    async fn watch_burn(&mut self, lease: &RuntimeLeaseRecord) -> bool {
+        if self.shares_account(lease).await {
+            return false;
+        }
+        let now = self.daemon.now().wall_s;
+        let Some(sample) = measure_burn(&self.daemon, lease, now).await else {
+            return false;
+        };
+        let verdict = g11_verdict(lease, &sample);
+        if !matches!(verdict, G11Verdict::Exceeded(_)) {
+            return false;
+        }
+        // Stop first: the record of the failure must not delay it.
+        let stopped = self
+            .stop(lease, "the runtime burns faster than its plan")
+            .await;
+        record_g11(&self.daemon, lease, &sample, verdict, None).await;
+        stopped
     }
 
     /// A sleep or restart hid the runtime. Read it again before anything else.
@@ -1080,14 +1254,42 @@ impl Orchestrator {
                 self.stop(lease, "the Mac slept and this lease stops on sleep")
                     .await
             }
-            Sighting::Present(_) => {
-                let (id, now) = (lease.lease_id.clone(), self.daemon.now().wall_s);
-                self.daemon
-                    .ledger(move |writer| writer.mark_runtime_active(&id, now))
-                    .await
-                    .is_ok()
+            Sighting::Present(runtime) => self.resume(lease, runtime).await,
+        }
+    }
+
+    /// Take a runtime that kept running over a sleep back into use. It becomes active only with
+    /// a G4 pass of this lease for the image that it has now; else G4 runs first.
+    async fn resume(&mut self, lease: &RuntimeLeaseRecord, runtime: RuntimeResource) -> bool {
+        let wrong_device = runtime.spec.canonical_key() != lease.hardware_key;
+        let image = runtime
+            .version
+            .clone()
+            .filter(|v| !v.is_empty())
+            .or_else(|| lease.image_version.clone());
+        // This stops a runtime with other hardware.
+        if !record_sighting(&self.daemon, lease, runtime).await || wrong_device {
+            return false;
+        }
+        let Some(lease) = self.lease(&lease.lease_id).await else {
+            return false;
+        };
+        if let Some(image) = image {
+            let (id, version, now) = (
+                lease.lease_id.clone(),
+                image.clone(),
+                self.daemon.now().wall_s,
+            );
+            let passed = self
+                .daemon
+                .ledger_read(move |writer| writer.lease_passed_g4(&id, &version, now))
+                .await
+                .unwrap_or(false);
+            if passed {
+                return self.activate(&lease, Some(image)).await;
             }
         }
+        self.probe(&lease).await
     }
 }
 

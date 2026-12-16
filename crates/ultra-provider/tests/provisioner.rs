@@ -168,7 +168,6 @@ async fn only_a_listed_status_on_400_or_403_proves_that_nothing_was_created() {
             Ok(CreateOutcome::DefiniteNonCreatingRefusal {
                 status,
                 reason: rpc_status.into(),
-                detail: format!("synthetic {rpc_status}"),
             })
         );
     }
@@ -270,10 +269,7 @@ async fn operations_report_failure_and_use_wait_as_a_fallback() {
     harness
         .sim
         .finish_operation(&operation_name, Some((8, "no capacity")));
-    let failed = OperationState::Failed {
-        code: 8,
-        message: "no capacity".into(),
-    };
+    let failed = OperationState::Failed { code: 8 };
 
     harness.sim.inject_once(
         Route::GetOperation,

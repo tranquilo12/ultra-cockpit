@@ -126,11 +126,8 @@ async fn the_kernel_is_deleted_after_each_kind_of_failure() {
     let (harness, attacher) = setup().await;
     let session = harness.session().await;
     let executor = CalibrationExecutor::new(&attacher).with_timeout(Duration::from_millis(400));
-    let kernel_error = |ename: &str| {
-        CalibrationError::Provider(ProviderError::Kernel {
-            ename: ename.into(),
-        })
-    };
+    let kernel_error =
+        |ename: &'static str| CalibrationError::Provider(ProviderError::Kernel { ename });
 
     let cases = [
         (KernelScript::Raise("OSError"), kernel_error("OSError")),

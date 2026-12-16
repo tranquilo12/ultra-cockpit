@@ -32,7 +32,7 @@ use tokio_stream::wrappers::WatchStream;
 use ultra_contract::{IpcEnvelope, IpcPayload, IpcRequest, PROTOCOL_VERSION, PublicDoctorSummary};
 
 use crate::mcp::{
-    MUTATION_DISABLED_MESSAGE, approved_seven_tools, is_allowed_origin, is_mutating_tool,
+    MUTATION_DISABLED_MESSAGE, approved_seven_tools, is_mutating_tool, origin_allowed,
 };
 use crate::runtime::DaemonHandle;
 
@@ -220,8 +220,7 @@ async fn mcp_rpc_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if !is_allowed_origin(origin) {
+    if !origin_allowed(&headers) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "origin_forbidden" })),

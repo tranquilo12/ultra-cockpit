@@ -3,11 +3,15 @@
 //! It keeps its own [`ColabTerminator`], and so its own connection pool: a slow read, create or
 //! attach elsewhere cannot delay a `DELETE`. It retries without a limit and never gives up on a
 //! stop that it cannot confirm. The queue lives in the ledger, so a restart continues it.
+//!
+//! Each attempt is its own task. A slow inventory of one lease does not delay the `DELETE` of
+//! another, and each lease keeps its own retry time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::task::{Id, JoinSet};
 use tracing::{info, warn};
 use ultra_domain::HardwareSpecKey;
 use ultra_provider::{
@@ -24,6 +28,8 @@ use crate::orchestrator::{record_absence, record_sighting};
 use crate::runtime::DaemonHandle;
 
 const MAX_BACKOFF_S: u64 = 60;
+/// Most attempts at one time. One lane holds one lease, so this is far above the normal need.
+const MAX_CONCURRENT_ATTEMPTS: usize = 8;
 /// Longest wait between two looks at the queue, if nothing wakes the worker.
 const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -61,9 +67,18 @@ enum Attempt {
 }
 
 pub struct StopWorker {
+    stopper: Stopper,
+    schedule: HashMap<i64, Schedule>,
+    /// The queue row of each attempt that runs.
+    running: HashMap<Id, i64>,
+    in_flight: JoinSet<Attempt>,
+}
+
+/// What one attempt needs. Each task has its own copy.
+#[derive(Clone)]
+struct Stopper {
     daemon: DaemonHandle,
     terminator: ColabTerminator,
-    schedule: HashMap<i64, Schedule>,
 }
 
 impl StopWorker {
@@ -73,64 +88,126 @@ impl StopWorker {
             return Ok(None);
         };
         Ok(Some(Self {
-            terminator: provider.new_terminator()?,
-            daemon,
+            stopper: Stopper {
+                terminator: provider.new_terminator()?,
+                daemon,
+            },
             schedule: HashMap::new(),
+            running: HashMap::new(),
+            in_flight: JoinSet::new(),
         }))
     }
 
-    /// Try each stop that is due. Returns the time until the next one, if any is queued.
+    /// Try each stop that is due, and wait for the results. Returns the time until the next one,
+    /// if any is queued.
     pub async fn step(&mut self) -> Option<Duration> {
-        let effects = match self
+        let Some(mut due) = self.due().await else {
+            return Some(Duration::from_secs(1));
+        };
+        loop {
+            self.start(&mut due);
+            if self.in_flight.is_empty() {
+                break;
+            }
+            self.collect_next().await;
+        }
+        self.next_due()
+    }
+
+    /// The stops that can be tried now, in the order to try them. `None` if the queue cannot be
+    /// read.
+    async fn due(&mut self) -> Option<VecDeque<StopEffect>> {
+        let effects = self
+            .stopper
             .daemon
             .ledger_urgent_read(|writer| writer.pending_stop_effects())
             .await
-        {
-            Ok(effects) => effects,
-            Err(error) => {
-                warn!(%error, "cannot read the stop queue");
-                return Some(Duration::from_secs(1));
-            }
-        };
+            .inspect_err(|error| warn!(%error, "cannot read the stop queue"))
+            .ok()?;
         self.schedule
             .retain(|id, _| effects.iter().any(|e| e.outbox_id == *id));
-        for effect in &effects {
-            let now = self.daemon.now().monotonic_ns;
-            if self
-                .schedule
-                .get(&effect.outbox_id)
-                .is_some_and(|s| now < s.due_monotonic_ns)
-            {
-                continue;
-            }
-            if self.attempt(effect).await == Attempt::Released {
-                self.schedule.remove(&effect.outbox_id);
-                self.daemon.settlement_notifier().notify_one();
-                continue;
-            }
-            let attempts = self
-                .schedule
-                .get(&effect.outbox_id)
-                .map_or(1, |s| s.attempts.saturating_add(1));
-            self.schedule.insert(
-                effect.outbox_id,
-                Schedule {
-                    attempts,
-                    due_monotonic_ns: self
-                        .daemon
-                        .now()
-                        .monotonic_ns
-                        .saturating_add(backoff_s(attempts).saturating_mul(1_000_000_000)),
-                },
-            );
+        // A new stop of a lease must not wait out the backoff of an older one. Each other lease
+        // keeps its own retry time.
+        let new_stops = self.stopper.daemon.take_new_stops();
+        for effect in effects.iter().filter(|e| new_stops.contains(&e.lease_id)) {
+            self.schedule.remove(&effect.outbox_id);
         }
-        let now = self.daemon.now().monotonic_ns;
-        self.schedule
-            .values()
-            .map(|s| Duration::from_nanos(s.due_monotonic_ns.saturating_sub(now)))
-            .min()
+        let now = self.stopper.daemon.now().monotonic_ns;
+        let mut due: Vec<StopEffect> = effects
+            .into_iter()
+            .filter(|e| !self.running.values().any(|id| *id == e.outbox_id))
+            .filter(|e| {
+                self.schedule
+                    .get(&e.outbox_id)
+                    .is_none_or(|s| now >= s.due_monotonic_ns)
+            })
+            .collect();
+        // A first `DELETE` goes before a repeat, which mostly waits for an absence.
+        due.sort_by_key(|e| (e.attempts > 0, e.outbox_id));
+        Some(due.into())
     }
 
+    fn start(&mut self, due: &mut VecDeque<StopEffect>) {
+        while self.running.len() < MAX_CONCURRENT_ATTEMPTS {
+            let Some(effect) = due.pop_front() else {
+                return;
+            };
+            let stopper = self.stopper.clone();
+            let outbox_id = effect.outbox_id;
+            let task = self
+                .in_flight
+                .spawn(async move { stopper.attempt(&effect).await });
+            self.running.insert(task.id(), outbox_id);
+        }
+    }
+
+    /// Wait for one attempt and set the retry time of its stop.
+    async fn collect_next(&mut self) {
+        let Some(joined) = self.in_flight.join_next_with_id().await else {
+            return;
+        };
+        let (task, attempt) = match joined {
+            Ok(done) => done,
+            Err(error) => {
+                warn!(%error, "a stop attempt did not finish");
+                (error.id(), Attempt::Failed)
+            }
+        };
+        let Some(outbox_id) = self.running.remove(&task) else {
+            return;
+        };
+        if attempt == Attempt::Released {
+            self.schedule.remove(&outbox_id);
+            self.stopper.daemon.settlement_notifier().notify_one();
+            return;
+        }
+        let attempts = self
+            .schedule
+            .get(&outbox_id)
+            .map_or(1, |s| s.attempts.saturating_add(1));
+        let now = self.stopper.daemon.now().monotonic_ns;
+        self.schedule.insert(
+            outbox_id,
+            Schedule {
+                attempts,
+                due_monotonic_ns: now
+                    .saturating_add(backoff_s(attempts).saturating_mul(1_000_000_000)),
+            },
+        );
+    }
+
+    /// The time until the next retry of a stop that does not run now.
+    fn next_due(&self) -> Option<Duration> {
+        let now = self.stopper.daemon.now().monotonic_ns;
+        self.schedule
+            .iter()
+            .filter(|(id, _)| !self.running.values().any(|running| running == *id))
+            .map(|(_, s)| Duration::from_nanos(s.due_monotonic_ns.saturating_sub(now)))
+            .min()
+    }
+}
+
+impl Stopper {
     async fn finish(&self, outbox_id: i64, attempt: Attempt) -> Attempt {
         let now = self.daemon.now().wall_s;
         let failed = attempt == Attempt::Failed;
@@ -144,7 +221,7 @@ impl StopWorker {
         attempt
     }
 
-    async fn attempt(&mut self, effect: &StopEffect) -> Attempt {
+    async fn attempt(&self, effect: &StopEffect) -> Attempt {
         let (lease_id, outbox_id) = (effect.lease_id.clone(), effect.outbox_id);
         let Ok(lease) = self
             .daemon
@@ -154,13 +231,16 @@ impl StopWorker {
             return Attempt::Failed;
         };
         let now = self.daemon.now().wall_s;
-        if matches!(
-            lease.state,
-            ultra_domain::LeaseState::ReleaseConfirmed
-                | ultra_domain::LeaseState::Settling
-                | ultra_domain::LeaseState::Released
-                | ultra_domain::LeaseState::Voided
-        ) {
+        // A runtime that appeared again is deleted although its lease is already released.
+        if !effect.reappeared
+            && matches!(
+                lease.state,
+                ultra_domain::LeaseState::ReleaseConfirmed
+                    | ultra_domain::LeaseState::Settling
+                    | ultra_domain::LeaseState::Released
+                    | ultra_domain::LeaseState::Voided
+            )
+        {
             let closed = self
                 .daemon
                 .ledger_urgent(move |writer| writer.close_stop_effect(outbox_id, now))
@@ -203,6 +283,9 @@ impl StopWorker {
             Delete::Accepted | Delete::Other => lease,
         };
         let absence = self.terminator.verify_absent(&session, &name).await;
+        // The clock of now, not of the attempt start: the Mac can sleep while a request is open,
+        // and the teardown time and the cooldown start come from this value.
+        let confirmed_wall_s = self.daemon.now().wall_s;
         let outcome = match absence {
             Absence::Present => {
                 self.note_still_present(&lease, &session, &name).await;
@@ -213,6 +296,24 @@ impl StopWorker {
                 self.wait_out_create(&lease).await;
                 Attempt::Waiting
             }
+            Absence::Absent if effect.reappeared => {
+                let removed = self
+                    .daemon
+                    .ledger_urgent(move |writer| {
+                        writer.confirm_reappeared_removal(outbox_id, confirmed_wall_s)
+                    })
+                    .await;
+                match removed {
+                    Ok(()) => {
+                        info!(lease_id = %lease.lease_id, "the runtime is removed again");
+                        return Attempt::Released;
+                    }
+                    Err(error) => {
+                        warn!(%error, "removal not saved");
+                        Attempt::Failed
+                    }
+                }
+            }
             Absence::Absent => {
                 let released = self
                     .daemon
@@ -220,14 +321,19 @@ impl StopWorker {
                         writer.ack_stop_outbox_and_confirm_release(
                             outbox_id,
                             ReleaseEvidence::VerifiedAbsent,
-                            now,
+                            confirmed_wall_s,
                         )
                     })
                     .await;
                 match released {
                     Ok(lease_id) => {
                         info!(%lease_id, "runtime removal confirmed");
-                        crate::orchestrator::record_g1_teardown(&self.daemon, &lease, now).await;
+                        crate::orchestrator::record_g1_teardown(
+                            &self.daemon,
+                            &lease,
+                            confirmed_wall_s,
+                        )
+                        .await;
                         return Attempt::Released;
                     }
                     Err(error) => {
@@ -385,25 +491,32 @@ impl StopWorker {
 
 /// Run until shutdown. A stop request wakes the worker at once.
 pub async fn run_stop_worker(mut worker: StopWorker, mut shutdown: watch::Receiver<bool>) {
-    let notify = worker.daemon.stop_notifier();
+    let notify = worker.stopper.daemon.stop_notifier();
     loop {
         if *shutdown.borrow() {
             break;
         }
-        // Shutdown can interrupt an attempt: the queue row stays, and the next start resumes it.
-        let next = tokio::select! {
-            _ = shutdown.changed() => break,
-            next = worker.step() => next,
+        let next = match worker.due().await {
+            Some(mut due) => {
+                worker.start(&mut due);
+                worker.next_due()
+            }
+            None => Some(Duration::from_secs(1)),
         };
+        // With each slot taken, only a finished attempt can make room.
+        let next = next
+            .filter(|_| worker.running.len() < MAX_CONCURRENT_ATTEMPTS)
+            .unwrap_or(IDLE_INTERVAL)
+            .min(IDLE_INTERVAL);
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = notify.notified() => {
-                // A new stop must not wait out the backoff of an older one.
-                worker.schedule.clear();
-            }
-            _ = tokio::time::sleep(next.unwrap_or(IDLE_INTERVAL).min(IDLE_INTERVAL)) => {}
+            _ = notify.notified() => {}
+            () = worker.collect_next(), if !worker.in_flight.is_empty() => {}
+            _ = tokio::time::sleep(next) => {}
         }
     }
+    // Shutdown can interrupt an attempt: the queue row stays, and the next start resumes it.
+    worker.in_flight.shutdown().await;
     info!("stop worker shutting down cleanly");
 }
 

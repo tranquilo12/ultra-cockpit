@@ -911,8 +911,10 @@ fn seed_two_accounts(writer: &mut LedgerWriter) {
     };
     let per = subject(writer, PROFILE);
     let lsc = subject(writer, LSC);
+    // The first reading of each account is the balance that the harness read for it, so that no
+    // window shows a deposit.
     for (id, profile, who, lane, accelerator, hardware, before, after) in [
-        ("per-gpu", PROFILE, &per, "GPU", "L4", L4, 742_000, 741_700),
+        ("per-gpu", PROFILE, &per, "GPU", "L4", L4, 742_500, 742_200),
         (
             "lsc-tpu",
             LSC,
@@ -920,8 +922,8 @@ fn seed_two_accounts(writer: &mut LedgerWriter) {
             "TPU",
             "TPU v5e-1",
             "VARIANT_TPU/V5E1/SHAPE_STANDARD",
-            318_000,
-            317_600,
+            742_500,
+            742_100,
         ),
     ] {
         writer

@@ -2,7 +2,7 @@
 //!
 //! Each tick checks the sleep and reboot gap, then stops each lease past a deadline, then stops
 //! each lease whose account could not be read for too long. It only records stops: the stop worker
-//! carries them out.
+//! carries them out. Deadlines come before any account read, which can be slow.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -26,49 +26,65 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(59);
 pub struct Reaper {
     /// Start of this daemon, or the last detected sleep or reboot.
     watching_since_wall_s: Option<i64>,
+    /// Generation of the last sleep or reboot that this reaper acted on.
+    seen_wake: u64,
     /// Leases with a recorded blindness alert.
     blind: HashSet<String>,
 }
 
 impl Reaper {
-    /// One tick. Returns the result of the clock check.
+    /// One tick. Returns the result of the clock check, or the sleep or reboot that another
+    /// caller's check found since the last tick.
     pub async fn step(&mut self, daemon: &DaemonHandle) -> Result<SleepDetection, String> {
-        let detection = daemon.trigger_clock_tick().await?;
-        let interrupted = matches!(
-            detection,
-            SleepDetection::RebootDetected | SleepDetection::SleepGapDetected { .. }
-        );
-        let now = daemon.now();
-        if interrupted || self.watching_since_wall_s.is_none() {
-            self.watching_since_wall_s = Some(now.wall_s);
+        let mut detection = daemon.trigger_clock_tick().await?;
+        // The power handler also ticks the clock at a wake, and only one tick finds the gap.
+        let wake = daemon.wake_state();
+        let interrupted = wake.generation > self.seen_wake;
+        if interrupted {
+            self.seen_wake = wake.generation;
+            self.watching_since_wall_s = Some(wake.wall_s);
+            detection = wake.detection;
         }
-        let watching_since = self.watching_since_wall_s.unwrap_or(now.wall_s);
+        let now = daemon.now();
+        let watching_since = *self.watching_since_wall_s.get_or_insert(now.wall_s);
 
         let leases = match daemon.ledger_read(|writer| writer.runtime_leases()).await {
             Ok(leases) => leases,
             Err(error) => return Err(error.to_string()),
         };
-        let open = leases.iter().filter(|l| {
-            is_managed(l)
-                && l.stop_requested_wall_s.is_none()
-                && matches!(
-                    l.state,
-                    LeaseState::Reserved
-                        | LeaseState::Starting
-                        | LeaseState::Active
-                        | LeaseState::Unknown
-                )
-        });
+        let open: Vec<&RuntimeLeaseRecord> = leases
+            .iter()
+            .filter(|l| {
+                is_managed(l)
+                    && l.stop_requested_wall_s.is_none()
+                    && matches!(
+                        l.state,
+                        LeaseState::Reserved
+                            | LeaseState::Starting
+                            | LeaseState::Active
+                            | LeaseState::Unknown
+                    )
+            })
+            .collect();
+        let (overdue, running): (Vec<_>, Vec<_>) = open
+            .iter()
+            .copied()
+            .partition(|l| past_deadline(l, now.wall_s, now.monotonic_ns));
+        for lease in overdue {
+            stop(daemon, lease, "deadline", "the lease passed its deadline").await;
+        }
         // After a wake, read the accounts again before judging them.
         if interrupted && daemon.provider().is_some() {
-            let profiles: HashSet<&str> = open.clone().map(|l| l.profile_id.as_str()).collect();
+            let profiles: HashSet<&str> = open.iter().map(|l| l.profile_id.as_str()).collect();
             for profile in profiles {
                 if let Err(error) = observe_profile(daemon, profile).await {
                     warn!(profile_id = %profile, %error, "account read after wake failed");
                 }
             }
         }
-        for lease in open {
+        // The reads took time.
+        let now = daemon.now();
+        for lease in running {
             if past_deadline(lease, now.wall_s, now.monotonic_ns) {
                 stop(daemon, lease, "deadline", "the lease passed its deadline").await;
                 continue;

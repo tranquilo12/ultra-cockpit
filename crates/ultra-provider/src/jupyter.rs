@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::auth::now_wall_s;
 use crate::config::{EndpointConfig, secure_url};
 use crate::error::ProviderError;
-use crate::http::{CLIENT_AGENT, MAX_BODY_BYTES, bounded_text, send};
+use crate::http::{CLIENT_AGENT, MAX_BODY_BYTES, send};
 use crate::rfc3339;
 use crate::secret::SecretProxyToken;
 use crate::types::ConnectionInfo;
@@ -25,6 +25,32 @@ use crate::types::ConnectionInfo;
 const TOKEN_HEADER: HeaderName = HeaderName::from_static("x-colab-runtime-proxy-token");
 const AGENT_HEADER: HeaderName = HeaderName::from_static("x-colab-client-agent");
 const TOKEN_QUERY: &str = "colab-runtime-proxy-token";
+/// The exception names that an error can carry. The kernel controls the name that it sends, so a
+/// name outside this list is replaced.
+const KNOWN_EXCEPTIONS: [&str; 14] = [
+    "AssertionError",
+    "AttributeError",
+    "FileNotFoundError",
+    "ImportError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "OSError",
+    "PermissionError",
+    "RuntimeError",
+    "TimeoutError",
+    "TypeError",
+    "ValueError",
+];
+
+fn exception_name(sent: &str) -> &'static str {
+    KNOWN_EXCEPTIONS
+        .into_iter()
+        .find(|known| *known == sent)
+        .unwrap_or("an unlisted exception")
+}
+
 /// Most bytes that one execution can send back.
 const MAX_EXECUTION_BYTES: usize = 4 * MAX_BODY_BYTES;
 
@@ -489,7 +515,7 @@ fn execute_request(message_id: &str, code: &str) -> Value {
 #[derive(Default)]
 struct Collector {
     output: ExecutionOutput,
-    error: Option<String>,
+    error: Option<&'static str>,
     reply_status: Option<String>,
     idle: bool,
 }
@@ -506,7 +532,7 @@ impl Collector {
         // The server announces these without a parent, and the execution cannot finish.
         if kind == "status" && matches!(state, Some("dead" | "restarting")) {
             return Err(ProviderError::Kernel {
-                ename: "a kernel restart".into(),
+                ename: "a kernel restart",
             });
         }
         if text("/parent_header/msg_id") != Some(message_id) {
@@ -524,7 +550,9 @@ impl Collector {
                 self.output.result = text("/content/data/text~1plain").map(str::to_string);
             }
             "error" => {
-                self.error = Some(bounded_text(text("/content/ename").unwrap_or("Error")));
+                self.error = Some(exception_name(
+                    text("/content/ename").unwrap_or_default(),
+                ));
             }
             "execute_reply" => {
                 self.reply_status = Some(text("/content/status").unwrap_or("error").to_string());
@@ -541,7 +569,7 @@ impl Collector {
         }
         if self.reply_status.as_deref() != Some("ok") {
             return Err(ProviderError::Kernel {
-                ename: "a failed execution".into(),
+                ename: "a failed execution",
             });
         }
         Ok(self.output)

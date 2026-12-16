@@ -5,8 +5,10 @@
 //! The v4 workers change the ledger through short jobs that run on the writer thread. No job
 //! makes a provider call.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -40,6 +42,8 @@ use ultra_store::{
 
 use crate::attach::{AttachError, AttachProxyRegistry};
 use crate::orchestrator::{ProviderRuntime, observe_profile};
+
+const SHUTTING_DOWN: &str = "The daemon is shutting down. Try again after it starts.";
 
 /// Immutable, pre-serialized snapshot bundle swapped atomically for lock-free readers.
 #[derive(Debug, Clone)]
@@ -270,6 +274,15 @@ enum ActorMsg {
     },
 }
 
+/// The last sleep or reboot that a clock tick found. Only the tick that finds it raises the
+/// generation, so each reader can act on each interruption exactly one time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeState {
+    pub generation: u64,
+    pub wall_s: i64,
+    pub detection: SleepDetection,
+}
+
 #[derive(Clone)]
 pub struct DaemonHandle {
     priority_tx: mpsc::UnboundedSender<ActorMsg>,
@@ -291,6 +304,11 @@ pub struct DaemonHandle {
     stop_notify: Arc<Notify>,
     orchestrator_notify: Arc<Notify>,
     attach_proxies: AttachProxyRegistry,
+    wake: watch::Sender<WakeState>,
+    /// Set at shutdown. The writer thread reads it inside each job that adds a lease.
+    admissions_closed: Arc<AtomicBool>,
+    /// Leases that got a stop since the stop worker last looked.
+    new_stops: Arc<Mutex<HashSet<String>>>,
 }
 
 /// What the v4 runtime control needs from its surroundings.
@@ -321,7 +339,7 @@ impl From<AttachError> for V4Error {
     fn from(error: AttachError) -> Self {
         let code = match &error {
             AttachError::Disabled => "runtime_disabled",
-            AttachError::Rejected(_) => "rejected",
+            AttachError::Rejected(_) | AttachError::ImageChanged => "rejected",
             AttachError::Ledger(_) => "ledger_error",
             AttachError::Session(_) | AttachError::Provider(_) | AttachError::Listen(_) => {
                 "connect_failed"
@@ -569,6 +587,14 @@ impl DaemonHandle {
             stops_paused: runtime_services && provider.is_none(),
         };
         let writer_clock = clock.clone();
+        let (wake, _) = watch::channel(WakeState {
+            generation: 0,
+            wall_s: initial_clock.wall_s,
+            detection: SleepDetection::FirstSample,
+        });
+        let writer_wake = wake.clone();
+        let admissions_closed = Arc::new(AtomicBool::new(false));
+        let writer_admissions_closed = admissions_closed.clone();
         let writer_outbox_notify = outbox_notify.clone();
         let writer_settlement_notify = settlement_notify.clone();
 
@@ -632,11 +658,16 @@ impl DaemonHandle {
                                         det
                                     })
                                     .map_err(|e| e.to_string());
-                                if matches!(
-                                    res,
-                                    Ok(SleepDetection::RebootDetected
-                                        | SleepDetection::SleepGapDetected { .. })
-                                ) {
+                                if let Ok(
+                                    detection @ (SleepDetection::RebootDetected
+                                    | SleepDetection::SleepGapDetected { .. }),
+                                ) = &res
+                                {
+                                    writer_wake.send_modify(|wake| {
+                                        wake.generation += 1;
+                                        wake.wall_s = now.wall_s;
+                                        wake.detection = detection.clone();
+                                    });
                                     telemetry.colab_verified = false;
                                     telemetry.account_colab_verified.clear();
                                 }
@@ -832,6 +863,16 @@ impl DaemonHandle {
                                     ));
                                     continue;
                                 }
+                                if writer_admissions_closed.load(Ordering::SeqCst)
+                                    && matches!(envelope.request, IpcRequest::RequestLease { .. })
+                                {
+                                    let _ = reply.send(error_resp(
+                                        envelope.idempotency_key,
+                                        "shutting_down",
+                                        SHUTTING_DOWN,
+                                    ));
+                                    continue;
+                                }
                                 let effects = handle_envelope(
                                     &mut engine,
                                     simulation,
@@ -888,6 +929,9 @@ impl DaemonHandle {
             stop_notify: Arc::new(Notify::new()),
             orchestrator_notify: Arc::new(Notify::new()),
             attach_proxies: AttachProxyRegistry::default(),
+            wake,
+            admissions_closed,
+            new_stops: Arc::default(),
         })
     }
 
@@ -914,6 +958,59 @@ impl DaemonHandle {
 
     pub fn orchestrator_notifier(&self) -> Arc<Notify> {
         self.orchestrator_notify.clone()
+    }
+
+    pub fn wake_state(&self) -> WakeState {
+        self.wake.borrow().clone()
+    }
+
+    /// Refuse each new lease and each new proxy from now on. Stops stay open.
+    ///
+    /// The writer thread reads this flag inside the admission job. A job that runs before a later
+    /// ledger read is in that read, and a job that runs after it sees the flag.
+    pub fn close_admissions(&self) {
+        self.admissions_closed.store(true, Ordering::SeqCst);
+    }
+
+    fn admissions_closed(&self) -> bool {
+        self.admissions_closed.load(Ordering::SeqCst)
+    }
+
+    /// Close every local proxy session.
+    pub fn revoke_proxies(&self) {
+        self.attach_proxies.revoke_all();
+    }
+
+    /// Leases that are not released and not void, as the ledger holds them now.
+    pub async fn open_lease_count(&self) -> Result<usize, StoreError> {
+        self.ledger_read(|writer| Ok(writer.runtime_leases()?.len()))
+            .await
+    }
+
+    /// Record the nonce of an accepted approval proof. False if the ledger already holds it.
+    pub(crate) async fn consume_human_nonce(
+        &self,
+        nonce: String,
+        ttl_s: u64,
+    ) -> Result<bool, StoreError> {
+        let wall_s = self.now().wall_s;
+        self.ledger_job(false, false, move |writer| {
+            writer.consume_human_nonce(&nonce, wall_s, ttl_s)
+        })
+        .await
+    }
+
+    /// Tell the stop worker to try these leases now, whatever their backoff says.
+    fn note_new_stop(&self, lease_ids: &[String]) {
+        self.new_stops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(lease_ids.iter().cloned());
+        self.stop_notify.notify_one();
+    }
+
+    pub(crate) fn take_new_stops(&self) -> HashSet<String> {
+        std::mem::take(&mut self.new_stops.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// A handle for a proxy session. It does not keep the proxies alive, so they stop when the
@@ -1036,7 +1133,7 @@ impl DaemonHandle {
             })
             .await?;
         self.attach_proxies.revoke_leases(&record.affected);
-        self.stop_notify.notify_one();
+        self.note_new_stop(&record.affected);
         self.settlement_notify.notify_one();
         Ok(record)
     }
@@ -1261,6 +1358,9 @@ impl DaemonHandle {
                 self.admit_v4(key, request, None).await
             }
             R::ConnectRuntime { lease_id } => {
+                if self.admissions_closed() {
+                    return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
+                }
                 let view = self.attach_proxies.connect(self, &lease_id).await?;
                 Ok(PublicIpcPayload::ConnectionReady(view))
             }
@@ -1333,6 +1433,10 @@ impl DaemonHandle {
                     let request = IpcRequest::RefreshColabAccount { profile_id };
                     return self.forward_v3(key, caller, request).await;
                 }
+                // The person can have signed in again: read the Keychain, not the cache.
+                if let Some(provider) = &self.provider {
+                    provider.invalidate_session(&profile_id).await;
+                }
                 observe_profile(self, &profile_id)
                     .await
                     .map_err(|e| V4Error::new("refresh_failed", e))?;
@@ -1379,7 +1483,7 @@ impl DaemonHandle {
             })
             .await?;
         self.attach_proxies.revoke_leases(&record.affected);
-        self.stop_notify.notify_one();
+        self.note_new_stop(&record.affected);
         self.settlement_notify.notify_one();
         Ok(PublicIpcPayload::StopAccepted {
             outcome: if !record.outbox_ids.is_empty() {
@@ -1467,6 +1571,9 @@ impl DaemonHandle {
         if self.provider.is_none() {
             return Err(V4Error::new("runtime_disabled", "Provider access is off."));
         }
+        if self.admissions_closed() {
+            return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
+        }
         // Admission reads the newest check, so make sure that it is recent. A calibration needs
         // one that is at most 60 s old. A failed read makes admission refuse with its reasons.
         if let Err(error) = observe_profile(self, &wanted.profile_id).await {
@@ -1491,8 +1598,15 @@ impl DaemonHandle {
             now_wall_s: now.wall_s,
             now_monotonic_ns: now.monotonic_ns,
         };
+        // The check on the writer thread is the one that counts: see `close_admissions`.
+        let closed = self.admissions_closed.clone();
         let outcome = self
-            .ledger(move |writer| writer.admit_runtime_lease(&policy, &request))
+            .ledger(move |writer| {
+                if closed.load(Ordering::SeqCst) {
+                    return Err(StoreError::Domain(SHUTTING_DOWN.into()));
+                }
+                writer.admit_runtime_lease(&policy, &request)
+            })
             .await?;
         Ok(match outcome.lease_id {
             Some(lease_id) => {
@@ -1756,6 +1870,18 @@ impl DaemonHandle {
                 };
             }
             IpcRequest::RunLocalProbes => {
+                // With collectors off, only the read-only host audit runs: no external program.
+                if crate::collectors::CollectorConfig::from_env().disabled {
+                    if let Ok(doc) = tokio::task::spawn_blocking(run_host_doctor).await {
+                        self.update_doctor(doc).await;
+                    }
+                    return IpcResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        ok: true,
+                        idempotency_key: envelope.idempotency_key,
+                        payload: IpcPayload::Snapshot(self.latest_snapshot_arc()),
+                    };
+                }
                 let (doc_res, g9_res, g10_res, agy_view) = tokio::join!(
                     tokio::task::spawn_blocking(run_host_doctor),
                     tokio::task::spawn_blocking(probe_g9_zstd),

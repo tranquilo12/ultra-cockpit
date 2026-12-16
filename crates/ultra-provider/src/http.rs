@@ -8,6 +8,27 @@ use crate::config::{EndpointConfig, join};
 use crate::error::ProviderError;
 use crate::resource::project_id;
 
+/// The canonical RPC status names. No other text of a reply reaches an error or a log.
+const RPC_STATUSES: [&str; 17] = [
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
 /// Largest response body that the crate reads, after decompression.
 pub(crate) const MAX_BODY_BYTES: usize = 1 << 20;
 /// Value of `X-Colab-Client-Agent`.
@@ -49,7 +70,7 @@ impl Reply {
         }
         ProviderError::Status {
             status: self.status.as_u16(),
-            rpc_status: self.body.as_deref().ok().and_then(|b| rpc_error(b).0),
+            rpc_status: self.body.as_deref().ok().and_then(rpc_status),
         }
     }
 }
@@ -83,27 +104,14 @@ async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, Provider
     Ok(body)
 }
 
-/// Read `error.status` and `error.message` of a Google RPC error.
-pub(crate) fn rpc_error(body: &[u8]) -> (Option<String>, String) {
+/// `error.status` of a Google RPC error, if it is a canonical name. The message of the reply is
+/// never read: it can hold any text.
+pub(crate) fn rpc_status(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let status = value
-        .pointer("/error/status")
-        .and_then(Value::as_str)
-        .filter(|s| {
-            !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-        })
-        .map(str::to_string);
-    let message = value
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .map(bounded_text)
-        .unwrap_or_default();
-    (status, message)
-}
-
-/// Keep server text short.
-pub(crate) fn bounded_text(text: &str) -> String {
-    text.chars().take(300).collect()
+    let status = value.pointer("/error/status").and_then(Value::as_str)?;
+    RPC_STATUSES
+        .contains(&status)
+        .then(|| status.to_string())
 }
 
 /// A request to the Colaboratory public API. Only this surface gets the quota project.

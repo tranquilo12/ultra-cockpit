@@ -163,6 +163,8 @@ struct SimState {
     usage: (f64, f64, u32),
     rate_drift: f64,
     proxy_token_expired: bool,
+    /// Fixed `expireTime` of the connection data. `None` is one hour after the host clock.
+    proxy_expire_wall_s: Option<i64>,
     kernels: BTreeSet<String>,
     kernel_serial: u64,
     kernel_script: KernelScript,
@@ -187,6 +189,7 @@ impl Default for SimState {
             usage: (742.5019, 0.0, 0),
             rate_drift: 0.0,
             proxy_token_expired: false,
+            proxy_expire_wall_s: None,
             kernels: BTreeSet::new(),
             kernel_serial: 0,
             kernel_script: KernelScript::Report(G4_PASS_REPORT.into()),
@@ -413,6 +416,12 @@ impl Simulator {
 
     pub fn set_proxy_token_expired(&self, expired: bool) {
         self.shared.state().proxy_token_expired = expired;
+    }
+
+    /// Name this end of the proxy token in the connection data. A test with a manual clock needs
+    /// a time on that clock.
+    pub fn set_proxy_expire_wall_s(&self, wall_s: i64) {
+        self.shared.state().proxy_expire_wall_s = Some(wall_s);
     }
 
     pub fn set_kernel_script(&self, script: KernelScript) {
@@ -822,12 +831,13 @@ fn handle(
                 .runtimes
                 .get(last)
                 .ok_or_else(|| rpc(404, "NOT_FOUND"))?;
-            ok(runtime_json(
-                origin,
-                last,
-                spec,
-                !query.contains_key("fields"),
-            ))
+            let mut reply = runtime_json(origin, last, spec, !query.contains_key("fields"));
+            if let Some(at) = state.proxy_expire_wall_s
+                && let Some(connection) = reply.get_mut("connectionInfo")
+            {
+                connection["expireTime"] = json!(rfc3339::format(at));
+            }
+            ok(reply)
         }
         Route::DeleteRuntime => {
             google_auth(&state, headers, true)?;

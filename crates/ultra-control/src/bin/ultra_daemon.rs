@@ -19,6 +19,7 @@ use ultra_control::power::{MacOsPowerBackend, PowerActionHandler, PowerMonitor};
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
 use ultra_control::reaper::run_reaper_loop;
 use ultra_control::runtime::{DaemonHandle, RuntimeServices};
+use ultra_control::shutdown::{DaemonTasks, drain_and_close};
 use ultra_control::stop_worker::{StopWorker, run_stop_worker};
 use ultra_control::{default_db_path, default_shm_path, default_socket_path};
 #[cfg(target_os = "macos")]
@@ -170,12 +171,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_state = HttpControlState::new(daemon.clone(), kill_token);
 
     // Strict 127.0.0.1 loopback-only listeners (NEVER 0.0.0.0!)
+    let mut listeners: Vec<JoinHandle<()>> = Vec::new();
     let bind_http = std::env::var("ULTRA_BIND_HTTP").unwrap_or_else(|_| "1".into()) == "1";
     if bind_http {
         let s4010 = http_state.clone();
         let s4011 = http_state.clone();
         let s4012 = http_state.clone();
-        tokio::spawn(async move {
+        listeners.push(tokio::spawn(async move {
             let addr = SocketAddr::from(([127, 0, 0, 1], 4010));
             if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
                 info!("live token control surface bound strictly to {addr}");
@@ -183,8 +185,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 warn!("port 127.0.0.1:4010 unavailable");
             }
-        });
-        tokio::spawn(async move {
+        }));
+        listeners.push(tokio::spawn(async move {
             let addr = SocketAddr::from(([127, 0, 0, 1], 4011));
             if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
                 info!("MCP policy proxy bound strictly to {addr}");
@@ -192,8 +194,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 warn!("port 127.0.0.1:4011 unavailable");
             }
-        });
-        tokio::spawn(async move {
+        }));
+        listeners.push(tokio::spawn(async move {
             let addr = SocketAddr::from(([127, 0, 0, 1], 4012));
             if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
                 info!("iPad PWA surface bound strictly to {addr} (Tailscale Serve maps :8443)");
@@ -201,7 +203,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 warn!("port 127.0.0.1:4012 unavailable");
             }
-        });
+        }));
     }
 
     let reaper_handle = tokio::spawn(run_reaper_loop(daemon.clone(), shutdown_rx.clone()));
@@ -279,7 +281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The v3 socket still refuses runtime changes. IPC v4 takes them over in a later work unit.
     let ipc_sock = sock_path.clone();
     let ipc_daemon = daemon.clone();
-    let ipc_rx = shutdown_rx.clone();
+    let (ipc_shutdown_tx, ipc_rx) = watch::channel(false);
     let ipc_handle = tokio::spawn(async move {
         if let Err(e) = serve_unix_ipc(&ipc_sock, ipc_daemon, ipc_rx).await {
             warn!("UDS IPC exited with error: {e}");
@@ -299,25 +301,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ = sigterm.recv() => true,
     };
-    // Every lease that is not terminal is in `runtime_leases`. `active_leases` omits hardware
-    // that v3 cannot name.
-    let latest = daemon.latest_snapshot_arc();
-    let has_nonterminal_leases =
-        !latest.active_leases.is_empty() || !latest.runtime_leases.is_empty();
+    let mut workers = vec![reaper_handle, telemetry_handle];
+    workers.append(&mut runtime_handles);
+    let open_leases = drain_and_close(
+        daemon,
+        DaemonTasks {
+            ipc_shutdown: ipc_shutdown_tx,
+            ipc: ipc_handle,
+            listeners,
+            worker_shutdown: shutdown_tx,
+            workers,
+        },
+    )
+    .await;
+    // The count comes from the writer after each door closed. An unknown count counts as open.
+    let has_nonterminal_leases = open_leases != Some(0);
     let exit_code = exit_code_for_shutdown(sigterm_received, has_nonterminal_leases);
     info!(
         sigterm_received,
-        has_nonterminal_leases, exit_code, "ultra-daemon shutting down"
+        has_nonterminal_leases, exit_code, "ultra-daemon shut down"
     );
-
-    let _ = shutdown_tx.send(true);
-    let _ = reaper_handle.await;
-    for handle in runtime_handles {
-        let _ = handle.await;
-    }
-    let _ = telemetry_handle.await;
-    let _ = ipc_handle.await;
-    drop(daemon);
     // Release last. `process::exit` runs no destructors, so drop explicitly.
     drop(_ledger_lock);
     if exit_code != 0 {

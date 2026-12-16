@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use ultra_domain::{HardwareSpecKey, ceil_rate_to_mcu_h, floor_cu_to_mcu};
 
 use crate::error::ProviderError;
-use crate::http::{bounded_text, rpc_error};
+use crate::http::rpc_status;
 use crate::resource::{operation_name, runtime_name};
 use crate::rfc3339;
 use crate::secret::SecretProxyToken;
@@ -217,7 +217,12 @@ pub(crate) fn create_outcome(
     body: Result<&[u8], &ProviderError>,
     runtime_id: &str,
 ) -> CreateOutcome {
-    let ambiguous = |reason: String| CreateOutcome::Ambiguous { reason };
+    let rpc = body.ok().and_then(rpc_status);
+    let ambiguous = |reason: String| CreateOutcome::Ambiguous {
+        reason,
+        http_status: Some(status.as_u16()),
+        rpc_status: rpc.clone(),
+    };
     if status == StatusCode::CONFLICT {
         return CreateOutcome::AlreadyExists;
     }
@@ -225,15 +230,15 @@ pub(crate) fn create_outcome(
         Ok(body) => body,
         Err(error) => return ambiguous(format!("HTTP {}: {error}", status.as_u16())),
     };
-    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
-        let (rpc_status, detail) = rpc_error(body);
-        if let Some(reason) = rpc_status.filter(|s| NON_CREATING.contains(&s.as_str())) {
-            return CreateOutcome::DefiniteNonCreatingRefusal {
-                status: status.as_u16(),
-                reason,
-                detail,
-            };
-        }
+    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)
+        && let Some(reason) = rpc
+            .clone()
+            .filter(|s| NON_CREATING.contains(&s.as_str()))
+    {
+        return CreateOutcome::DefiniteNonCreatingRefusal {
+            status: status.as_u16(),
+            reason,
+        };
     }
     if !status.is_success() {
         return ambiguous(format!("HTTP {}", status.as_u16()));
@@ -270,12 +275,11 @@ pub(crate) fn operation(body: &[u8]) -> Result<OperationState, ProviderError> {
         #[serde(default)]
         response: Option<Value>,
     }
+    // The message is not read: it can hold any text.
     #[derive(Deserialize)]
     struct Status {
         #[serde(default)]
         code: i32,
-        #[serde(default)]
-        message: String,
     }
 
     let operation: Operation = decode(body, "operation")?;
@@ -284,10 +288,7 @@ pub(crate) fn operation(body: &[u8]) -> Result<OperationState, ProviderError> {
         return Ok(OperationState::Pending);
     }
     if let Some(error) = operation.error {
-        return Ok(OperationState::Failed {
-            code: error.code,
-            message: bounded_text(&error.message),
-        });
+        return Ok(OperationState::Failed { code: error.code });
     }
     // The response can carry connection information. Only the safe fields are read.
     let resource = operation
@@ -473,10 +474,7 @@ mod tests {
             operation(
                 br#"{"name":"operations/a","done":true,"error":{"code":8,"message":"full"}}"#
             ),
-            Ok(OperationState::Failed {
-                code: 8,
-                message: "full".into()
-            })
+            Ok(OperationState::Failed { code: 8 })
         );
         assert!(operation(b"{}").is_err());
     }

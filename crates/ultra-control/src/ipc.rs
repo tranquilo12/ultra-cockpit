@@ -9,8 +9,9 @@
 //!   and reads need only the same user. Other requests need a signed client, and human-gated
 //!   requests need the menu bar app and a fresh proof of approval.
 //! - v3 (`IpcEnvelope`): read-only compatibility (`Ping`, `GetSnapshot`, `Subscribe`,
-//!   `RunDoctor`, `RunLocalProbes`, `Search`). Write requests are disabled with
-//!   `v3_write_disabled` now that `ultra` and `UltraCockpit` speak signed IPC v4.
+//!   `RunDoctor`, `Search`). Write requests are disabled with `v3_write_disabled` now that
+//!   `ultra` and `UltraCockpit` speak signed IPC v4. `RunLocalProbes` starts programs and
+//!   records gate results, so it is a write request.
 //!
 //! Plus persistent push `Subscribe { since_seq }` streams driven directly by `ArcSwap` sequence
 //! changes.
@@ -33,7 +34,6 @@ use ultra_contract::{
     PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest,
     PublicIpcResponse, decode_postcard_payload, encode_postcard_frame,
 };
-use ultra_engine::ClockSample;
 use ultra_store::LedgerKind;
 
 use crate::peer_auth::{AuditToken, MacOsPeerVerifier, PeerVerifier, SignedPeer};
@@ -57,7 +57,8 @@ pub enum NonceRefusal {
     Full,
 }
 
-/// Nonces of accepted proofs. The cache is in memory, so a restart of the daemon empties it.
+/// Nonces of accepted proofs, in memory. It bounds the work that a flood of proofs causes. The
+/// ledger also keeps each nonce, so a restart of the daemon does not open a used proof.
 #[derive(Debug)]
 pub struct HumanNonceCache {
     /// Nonce to the monotonic time at which the daemon can forget it.
@@ -142,6 +143,10 @@ const HUMAN_AUTH_BUSY: Refusal = Refusal {
     code: "human_auth_busy",
     message: "Too many recent approvals. Wait and then approve again.",
 };
+const HUMAN_AUTH_UNAVAILABLE: Refusal = Refusal {
+    code: "human_auth_unavailable",
+    message: "The daemon cannot save the approval now. Approve again.",
+};
 
 /// The checks that all connections of one server share.
 struct PeerGate {
@@ -169,7 +174,7 @@ impl PeerGate {
             IpcTier::EmergencyStop | IpcTier::ReadOnly => Ok(()),
             IpcTier::SignedClient => self.identify(peer).await.map(|_| ()),
             IpcTier::HumanGated => match self.identify(peer).await? {
-                SignedPeer::Menubar => self.accept_proof(envelope, &daemon.now()),
+                SignedPeer::Menubar => self.accept_proof(envelope, daemon).await,
                 SignedPeer::Cli => Err(MENUBAR_REQUIRED),
             },
         }
@@ -201,8 +206,13 @@ impl PeerGate {
     }
 
     /// The proof must name exactly this request, be recent and be new. Only a proof that passes
-    /// all other checks uses up its nonce.
-    fn accept_proof(&self, envelope: &PublicIpcEnvelope, now: &ClockSample) -> Result<(), Refusal> {
+    /// all other checks uses up its nonce. A nonce that the ledger cannot record is refused.
+    async fn accept_proof(
+        &self,
+        envelope: &PublicIpcEnvelope,
+        daemon: &DaemonHandle,
+    ) -> Result<(), Refusal> {
+        let now = daemon.now();
         let proof = envelope.human_auth.as_ref().ok_or(HUMAN_AUTH_REQUIRED)?;
         if proof.policy_nonce.is_empty() || proof.policy_nonce.len() > MAX_NONCE_BYTES {
             return Err(HUMAN_AUTH_INVALID_NONCE);
@@ -221,7 +231,18 @@ impl PeerGate {
             .map_err(|refusal| match refusal {
                 NonceRefusal::Replayed => HUMAN_AUTH_REPLAY,
                 NonceRefusal::Full => HUMAN_AUTH_BUSY,
-            })
+            })?;
+        match daemon
+            .consume_human_nonce(proof.policy_nonce.clone(), HUMAN_NONCE_TTL.as_secs())
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HUMAN_AUTH_REPLAY),
+            Err(error) => {
+                warn!(%error, "approval nonce not saved");
+                Err(HUMAN_AUTH_UNAVAILABLE)
+            }
+        }
     }
 }
 
@@ -638,9 +659,9 @@ const fn is_v3_read_only(request: &IpcRequest) -> bool {
         | IpcRequest::GetSnapshot
         | IpcRequest::Subscribe { .. }
         | IpcRequest::RunDoctor
-        | IpcRequest::RunLocalProbes
         | IpcRequest::Search { .. } => true,
-        IpcRequest::RequestLease { .. }
+        IpcRequest::RunLocalProbes
+        | IpcRequest::RequestLease { .. }
         | IpcRequest::RequestStop { .. }
         | IpcRequest::StopTargets { .. }
         | IpcRequest::ConfirmRelease { .. }

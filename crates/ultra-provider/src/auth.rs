@@ -24,6 +24,16 @@ pub use crate::keychain_macos::MacOsKeychainReader;
 use crate::rfc3339;
 pub use crate::secret::SecretToken;
 
+const OAUTH_ERRORS: [&str; 7] = [
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "unauthorized_client",
+    "unsupported_grant_type",
+];
+
 /// A token with less life than this is replaced.
 pub const EARLY_REFRESH_S: i64 = 120;
 /// A cached token with less life than this does not cover a failed refresh.
@@ -480,9 +490,13 @@ impl SessionManager {
                 .body
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v.get("error")?.as_str().map(str::to_string))
-                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-                .unwrap_or_else(|| "unknown".into());
+                .and_then(|v| {
+                    let sent = v.get("error")?.as_str()?;
+                    // Only a code of RFC 6749 leaves this function.
+                    OAUTH_ERRORS.into_iter().find(|known| *known == sent)
+                })
+                .unwrap_or("unknown")
+                .to_string();
             return Err(AuthError::RefreshRejected { code });
         }
         let body = reply

@@ -32,13 +32,13 @@ use ultra_contract::RuntimeConnectionView;
 use ultra_domain::{LeaseState, WorkloadProfile};
 use ultra_engine::ClockSample;
 use ultra_provider::{
-    Attacher, AuthError, JupyterClient, ProviderError, ProxyHttpReply, ProxyWebSocket,
-    ProxyWsMessage,
+    Attacher, AuthError, ConnectionInfo, JupyterClient, ProviderError, ProxyHttpReply,
+    ProxyWebSocket, ProxyWsMessage,
 };
 use ultra_store::{GATE_POLICY_REV, RuntimeLeaseRecord, StoreError};
 use uuid::Uuid;
 
-use crate::mcp::is_allowed_origin;
+use crate::mcp::origin_allowed;
 use crate::orchestrator::{ProviderRuntime, past_deadline};
 use crate::runtime::DaemonHandle;
 
@@ -46,6 +46,8 @@ use crate::runtime::DaemonHandle;
 const MAX_CLIENT_BYTES: usize = 4 << 20;
 /// Connection data with this much time left, or less, is fetched again.
 const REFRESH_MARGIN_S: i64 = 120;
+/// Longest time for the body of one local request.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest time for the close of both WebSockets.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Reply headers that can name the upstream host or path.
@@ -59,6 +61,8 @@ pub(crate) enum AttachError {
     Disabled,
     #[error("{0}")]
     Rejected(&'static str),
+    #[error("The runtime has another image than the one that passed G4.")]
+    ImageChanged,
     #[error(transparent)]
     Ledger(#[from] StoreError),
     #[error("No provider session: {0}")]
@@ -264,10 +268,31 @@ async fn fetch_upstream(
             return Err(error.into());
         }
     };
+    // The read took time, so take the clock of now.
+    check_connection(&connection, lease, daemon.now().wall_s)?;
     Ok(Upstream {
         client: attacher.jupyter(&connection)?,
         expire_wall_s: connection.expire_wall_s,
     })
+}
+
+/// The reply must be about the image that G4 verified, and its token must still be alive.
+fn check_connection(
+    connection: &ConnectionInfo,
+    lease: &RuntimeLeaseRecord,
+    now_wall_s: i64,
+) -> Result<(), AttachError> {
+    if let Some(image) = &connection.runtime_version
+        && lease.image_version.as_ref() != Some(image)
+    {
+        return Err(AttachError::ImageChanged);
+    }
+    if connection.expire_wall_s <= now_wall_s {
+        return Err(AttachError::Rejected(
+            "The connection data is already expired.",
+        ));
+    }
+    Ok(())
 }
 
 /// What the listener and the sockets of one connection share.
@@ -320,7 +345,7 @@ impl Session {
     /// The client for one forward. The lease read is the last step, after all the waits. A
     /// refresh also reads the lease first, so a stopped lease never causes a provider read.
     async fn ready_client(&self) -> Result<JupyterClient, StatusCode> {
-        let client = {
+        let (client, expire_wall_s) = {
             // The lock gives one refresh for all the requests that wait.
             let mut upstream = self.upstream.lock().await;
             let left_s = upstream.expire_wall_s - self.daemon.now().wall_s;
@@ -328,18 +353,24 @@ impl Session {
                 let lease = self.live_lease().await?;
                 match fetch_upstream(&self.daemon, &self.provider, &lease).await {
                     Ok(fresh) => *upstream = fresh,
+                    // G4 did not check the runtime that is there now.
+                    Err(error @ AttachError::ImageChanged) => {
+                        warn!(lease_id = %self.lease_id, %error, "connection refused");
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    // The old token still works until its end, which the check below sees.
                     Err(error) => {
                         warn!(lease_id = %self.lease_id, %error, "connection refresh failed");
-                        // The old token still works until its end.
-                        if left_s <= 0 {
-                            return Err(StatusCode::BAD_GATEWAY);
-                        }
                     }
                 }
             }
-            upstream.client.clone()
+            (upstream.client.clone(), upstream.expire_wall_s)
         };
         self.live_lease().await?;
+        // Each wait above took time: compare the end of the token with the clock of now.
+        if expire_wall_s <= self.daemon.now().wall_s {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         Ok(client)
     }
 }
@@ -370,11 +401,7 @@ async fn relay(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // The runtime refuses a foreign origin, and the forward removes the header. Check it here.
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .map(|value| value.to_str().unwrap_or_default());
-    if !is_allowed_origin(origin) || session.is_revoked() {
+    if !origin_allowed(request.headers()) || session.is_revoked() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let path_and_query = match request.uri().query() {
@@ -409,9 +436,16 @@ async fn forward(session: &Session, request: Request, path_and_query: &str) -> R
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let (parts, body) = request.into_parts();
-    // Read the body first: the lease check must follow a slow upload, not precede it.
-    let Ok(body) = to_bytes(body, MAX_CLIENT_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    // Read the body first: the lease check must follow a slow upload, not precede it. An upload
+    // that does not end must not outlive the session or hold the request for ever.
+    let body = tokio::select! {
+        biased;
+        () = session.revocation() => return StatusCode::FORBIDDEN.into_response(),
+        read = tokio::time::timeout(BODY_TIMEOUT, to_bytes(body, MAX_CLIENT_BYTES)) => match read {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        },
     };
     let headers = request_headers(&parts.headers);
     let client = match session.ready_client().await {

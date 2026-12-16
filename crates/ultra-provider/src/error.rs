@@ -29,8 +29,9 @@ pub enum ProviderError {
     SubjectMismatch,
     #[error("the kernel WebSocket failed")]
     WebSocket,
+    /// `ename` is a name from a fixed list, never the text that the kernel sent.
     #[error("the kernel reported {ename}")]
-    Kernel { ename: String },
+    Kernel { ename: &'static str },
     #[error("the HTTP client could not be built")]
     ClientBuild,
 }

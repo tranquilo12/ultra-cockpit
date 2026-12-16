@@ -447,6 +447,10 @@ async fn a_replayed_request_admits_one_lease() {
     assert_eq!(harness.snapshot().runtime_leases.len(), 1);
 }
 
+/// The balance that [`Harness::start`] read. The first seeded reading is the same, so that no
+/// reading of the window shows a deposit: a balance that rose proves no use.
+const START_MCU: i64 = 742_500;
+
 /// Two released leases of one account whose windows overlap, a GPU and a TPU. The rows go in
 /// directly, because the simulator offers no eligible TPU.
 fn seed_overlapping(writer: &mut LedgerWriter, tpu_state: &str, balance_after: i64) {
@@ -497,7 +501,7 @@ fn seed_overlapping(writer: &mut LedgerWriter, tpu_state: &str, balance_after: i
             )
             .unwrap();
     }
-    for (wall_s, balance) in [(T0 - 2_100, 742_000), (T0, balance_after)] {
+    for (wall_s, balance) in [(T0 - 2_100, START_MCU), (T0, balance_after)] {
         writer
             .record_colab_check(&ColabCheck {
                 checked_wall_s: wall_s,
@@ -522,7 +526,7 @@ async fn overlapping_leases_settle_as_one_window() {
     // Estimates: 2,977 x 500 / 3,600 = 414 mCU and 3,554 x 500 / 3,600 = 494 mCU.
     let mut harness = Harness::start().await;
     harness
-        .with_ledger(|w| seed_overlapping(w, "SETTLING", 742_000 - 454))
+        .with_ledger(|w| seed_overlapping(w, "SETTLING", START_MCU - 454))
         .await;
     let mut released = harness.settle().await;
     released.sort();
@@ -540,7 +544,7 @@ async fn overlapping_leases_settle_as_one_window() {
     // Use above both estimates belongs to no project.
     let mut harness = Harness::start().await;
     harness
-        .with_ledger(|w| seed_overlapping(w, "SETTLING", 742_000 - 1_000))
+        .with_ledger(|w| seed_overlapping(w, "SETTLING", START_MCU - 1_000))
         .await;
     assert_eq!(harness.settle().await.len(), 2);
     let booked: i64 = harness
@@ -568,7 +572,7 @@ async fn overlapping_leases_settle_as_one_window() {
 async fn a_running_lease_holds_back_the_settlement_that_it_overlaps() {
     let mut harness = Harness::start().await;
     harness
-        .with_ledger(|w| seed_overlapping(w, "ACTIVE", 741_000))
+        .with_ledger(|w| seed_overlapping(w, "ACTIVE", START_MCU - 1_500))
         .await;
     assert!(harness.settle().await.is_empty());
     assert_eq!(harness.state("gpu"), Some(LeaseState::Settling));

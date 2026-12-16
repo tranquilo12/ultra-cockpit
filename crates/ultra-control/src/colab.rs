@@ -14,15 +14,11 @@ use tracing::{info, warn};
 use ultra_contract::CockpitSnapshot;
 use ultra_store::OutboxStatus;
 
-use ultra_contract::GateStatus;
-use ultra_domain::{LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile};
-use ultra_store::{RuntimeLeaseRecord, SettlementWindow, TrustedGateSource};
+use ultra_domain::{G11Sample, LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile};
+use ultra_store::{RuntimeLeaseRecord, SettlementWindow};
 
 use crate::collectors::ColabUsageReading;
-use crate::orchestrator::{
-    Burn, CALIBRATION_SAMPLE_S, Evidence, G1_VALID_S, is_managed, observe_profile,
-    record_burn_sample, record_gate,
-};
+use crate::orchestrator::{g11_verdict, is_managed, measure_burn, observe_profile, record_g11};
 use crate::runtime::DaemonHandle;
 
 /// Shortest time between two account reads that a waiting settlement asks for.
@@ -45,6 +41,13 @@ fn estimate(lease: &RuntimeLeaseRecord) -> (i64, MilliCu) {
     } else {
         let product = i128::from(lease.rate_max_mcu_h.0) * i128::from(duration);
         i64::try_from((product + 3_599) / 3_600).unwrap_or(i64::MAX)
+    };
+    // A runtime that nobody saw holds no more than the reservation: the time until a person
+    // confirmed its absence says nothing about use.
+    let burn = if lease.runtime_id.is_none() {
+        burn.min(lease.reserved_mcu.0)
+    } else {
+        burn
     };
     (duration, MilliCu(burn))
 }
@@ -157,14 +160,17 @@ impl SettlementWatcher {
             }
             return None;
         };
-        // Without an earlier reading, or after a deposit, nothing is proven: hold the estimate.
-        let delta = readings
-            .iter()
-            .rev()
-            .find(|r| r.checked_wall_s <= started)
-            .map_or(0, |before| {
-                (before.balance_mcu.0 - after.balance_mcu.0).max(0)
-            });
+        // Without an earlier reading, or after a deposit at any point of the window, nothing is
+        // proven: hold the estimate.
+        let before = readings.iter().rposition(|r| r.checked_wall_s <= started);
+        let deposit = before.is_some_and(|at| {
+            readings[at..]
+                .windows(2)
+                .any(|pair| pair[1].balance_mcu > pair[0].balance_mcu)
+        });
+        let delta = before.filter(|_| !deposit).map_or(0, |at| {
+            (readings[at].balance_mcu.0 - after.balance_mcu.0).max(0)
+        });
 
         let mut ids = Vec::new();
         let mut estimates = Vec::new();
@@ -193,43 +199,22 @@ impl SettlementWatcher {
             .inspect_err(|error| warn!(%error, "settlement failed"))
             .ok()?;
         info!(?ids, branch = outcome.branch.as_str(), "leases settled");
-        if let [lease] = cluster {
-            let burn = Burn {
-                duration_s: estimate(lease).0,
-                delta_mcu: delta,
-                rate_max_mcu_h: readings
-                    .iter()
-                    .filter(|r| r.checked_wall_s >= started)
-                    .map(|r| r.rate_mcu_h)
-                    .max()
-                    .unwrap_or(MilliCu::ZERO),
-                external_activity: readings.iter().any(|r| {
-                    r.checked_wall_s >= started
-                        && (r.active_assignments > 1
-                            || r.runtimes_listed_count.is_some_and(|n| n > 1))
-                }),
-                balance_increased: false,
-            };
-            renew_gates(daemon, lease, burn).await;
+        // Only a lease that ran alone says something about its own rate.
+        if let [lease] = cluster
+            && let Some(mut sample) = measure_burn(daemon, lease, now).await
+        {
+            sample.balance_increased |= deposit;
+            renew_g11(daemon, lease, sample).await;
         }
         Some(ids)
     }
 }
 
-/// An isolated run of at least 600 s with a verified balance change proves the teardown (G1) and
-/// the burn (G11) again.
-async fn renew_gates(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, burn: Burn) {
-    let observed = lease.runtime_id.is_some();
-    if !observed
-        || burn.duration_s < CALIBRATION_SAMPLE_S
-        || burn.delta_mcu <= 0
-        || burn.external_activity
-    {
-        return;
-    }
-    let calibration = lease.workload == WorkloadProfile::Calibration;
-    if calibration {
-        // A calibration that stopped on its own sample already recorded both.
+/// An isolated run of at least 600 s with a balance that only fell proves G11 again, or shows
+/// that the plan was too low. A settlement never renews G1: that needs the timed delete.
+async fn renew_g11(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, sample: G11Sample) {
+    if lease.workload == WorkloadProfile::Calibration {
+        // A calibration that stopped on its own sample already recorded it.
         let (profile, subject, hardware) = (
             lease.profile_id.clone(),
             lease.verified_subject_id.clone().unwrap_or_default(),
@@ -254,29 +239,8 @@ async fn renew_gates(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, burn: Bu
             return;
         }
     }
-    if record_burn_sample(daemon, lease, burn, None)
-        .await
-        .is_none()
-    {
-        return;
-    }
-    record_gate(
-        daemon,
-        lease,
-        Evidence {
-            gate_id: "G1",
-            status: GateStatus::Pass,
-            source: if calibration {
-                TrustedGateSource::CalibrationExecutor
-            } else {
-                TrustedGateSource::DaemonInternal
-            },
-            image_version: lease.image_version.clone(),
-            valid_s: G1_VALID_S,
-            summary: "runtime removal confirmed and settled".into(),
-        },
-    )
-    .await;
+    let verdict = g11_verdict(lease, &sample);
+    record_g11(daemon, lease, &sample, verdict, None).await;
 }
 
 pub async fn run_ledger_settlement_watcher(

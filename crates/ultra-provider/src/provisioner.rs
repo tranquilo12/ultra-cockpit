@@ -103,6 +103,8 @@ impl Provisioner for ColabProvisioner {
         Ok(match send(call).await {
             Err(error) => CreateOutcome::Ambiguous {
                 reason: error.to_string(),
+                http_status: None,
+                rpc_status: None,
             },
             Ok(reply) => {
                 wire::create_outcome(reply.status, reply.body.as_deref(), &request.runtime_id)

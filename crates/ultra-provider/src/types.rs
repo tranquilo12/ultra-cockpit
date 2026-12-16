@@ -59,15 +59,18 @@ pub enum CreateOutcome {
     ImmediateRuntime(RuntimeResource),
     /// A runtime with this ID exists. An earlier attempt can have created it.
     AlreadyExists,
-    /// The provider refused the request and created nothing.
+    /// The provider refused the request and created nothing. `reason` is an RPC status name.
     DefiniteNonCreatingRefusal {
         status: u16,
         reason: String,
-        detail: String,
     },
     /// A runtime can exist. Reconcile before you release the reservation.
     Ambiguous {
+        /// A description that this crate wrote. It holds no text of the reply.
         reason: String,
+        http_status: Option<u16>,
+        /// An RPC status name of the reply, if it had a known one.
+        rpc_status: Option<String>,
     },
 }
 
@@ -75,7 +78,7 @@ pub enum CreateOutcome {
 pub enum OperationState {
     Pending,
     Succeeded(Option<RuntimeResource>),
-    Failed { code: i32, message: String },
+    Failed { code: i32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

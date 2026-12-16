@@ -4,6 +4,7 @@
 //! and validates HTTP `Origin` headers per MCP 2025-11-25 transport rules. Loopback HTTP does not
 //! authenticate its caller, so the tools in [`MUTATING_TOOLS`] are refused.
 
+use axum::http::{HeaderMap, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ultra_domain::{DataTier, Provenance, Sink, TaintLabel};
@@ -117,16 +118,37 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
     ]
 }
 
-/// Validate that an incoming HTTP `Origin` header is strictly localhost (MCP 2025-11-25 transport rule).
+/// Validate that an incoming HTTP `Origin` header is strictly localhost (MCP 2025-11-25
+/// transport rule): the scheme `http`, the host `127.0.0.1` or `localhost`, and at most one
+/// port. Non-browser CLI and MCP clients omit `Origin`.
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
-    match origin {
-        None => true, // Non-browser CLI/MCP clients omit Origin
-        Some(o) => {
-            o == "http://127.0.0.1"
-                || o.starts_with("http://127.0.0.1:")
-                || o == "http://localhost"
-                || o.starts_with("http://localhost:")
-        }
+    let Some(origin) = origin else {
+        return true;
+    };
+    let Some(port) = origin.strip_prefix("http://").and_then(|rest| {
+        rest.strip_prefix("127.0.0.1")
+            .or_else(|| rest.strip_prefix("localhost"))
+    }) else {
+        return false;
+    };
+    port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|b| b.is_ascii_digit())
+                && !digits.starts_with('0')
+                && digits.parse::<u16>().is_ok()
+        })
+}
+
+/// [`is_allowed_origin`] for the headers of a request. A second `Origin` header, or one that is
+/// not text, is refused.
+pub fn origin_allowed(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    match (values.next(), values.next()) {
+        (None, _) => true,
+        (Some(value), None) => value
+            .to_str()
+            .is_ok_and(|origin| is_allowed_origin(Some(origin))),
+        _ => false,
     }
 }
 
@@ -170,5 +192,48 @@ mod tests {
         assert!(is_allowed_origin(None));
         assert!(is_allowed_origin(Some("http://127.0.0.1:4011")));
         assert!(!is_allowed_origin(Some("https://evil.example")));
+    }
+
+    #[test]
+    fn only_an_exact_loopback_origin_passes() {
+        for origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:1",
+            "http://localhost:65535",
+        ] {
+            assert!(is_allowed_origin(Some(origin)), "{origin}");
+        }
+        for origin in [
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:080",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:80/",
+            "http://127.0.0.1:80@evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example",
+            "http://localhost:80 ",
+            "https://127.0.0.1",
+            "http://[::1]",
+            "null",
+            "",
+        ] {
+            assert!(!is_allowed_origin(Some(origin)), "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_second_or_unreadable_origin_header_is_refused() {
+        use axum::http::HeaderValue;
+        let local = HeaderValue::from_static("http://127.0.0.1:4011");
+        let mut headers = HeaderMap::new();
+        assert!(origin_allowed(&headers));
+        headers.append(header::ORIGIN, local.clone());
+        assert!(origin_allowed(&headers));
+        headers.append(header::ORIGIN, local);
+        assert!(!origin_allowed(&headers));
+        let mut headers = HeaderMap::new();
+        headers.append(header::ORIGIN, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!origin_allowed(&headers));
     }
 }

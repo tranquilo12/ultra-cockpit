@@ -22,6 +22,7 @@ pub mod power;
 pub mod pwa;
 pub mod reaper;
 pub mod runtime;
+pub mod shutdown;
 pub mod stop_worker;
 
 use std::path::PathBuf;
