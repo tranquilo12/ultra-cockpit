@@ -165,7 +165,7 @@ struct PopoverView: View {
                 QuietCapsuleButton(
                     title: stopping ? "Stopping…" : "Stop",
                     tint: HudInk.critical(colorScheme),
-                    isDisabled: stopping,
+                    isDisabled: stopping || lease.release_confirmed_wall_s != nil,
                     help: "Stop this runtime now. No Touch ID."
                 ) {
                     store.stopSelected(leaseIds: [lease.lease_id], reason: "Operator stop from the menu bar")

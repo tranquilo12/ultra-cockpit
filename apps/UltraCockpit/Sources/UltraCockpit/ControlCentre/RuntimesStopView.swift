@@ -87,7 +87,8 @@ struct RuntimesStopView: View {
                         leaseIds: [lease.lease_id], reason: "Operator stop from the Control Centre")
                 }
                 .buttonStyle(CCButtonStyle(role: .destructive))
-                .disabled(stopping)
+                // The provider already confirmed the release of such a lease.
+                .disabled(stopping || lease.release_confirmed_wall_s != nil)
                 .accessibilityLabel("Stop runtime \(lease.lease_id)")
                 .accessibilityHint("Sends the stop immediately, without a prompt.")
                 if connected {
@@ -107,7 +108,7 @@ struct RuntimesStopView: View {
                     .disabled(store.isControlBusy)
                     .accessibilityLabel("Connect to runtime \(lease.lease_id)")
                 }
-                if lease.state == .unknown {
+                if SafetyEngine.mayConfirmAbsent(lease) {
                     Button("Confirm absent…") {
                         noteRequest = absentRequest(lease.lease_id)
                     }

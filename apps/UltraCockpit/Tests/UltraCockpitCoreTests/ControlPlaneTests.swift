@@ -272,6 +272,27 @@ final class ControlPlaneTests: XCTestCase {
         XCTAssertNotEqual(keys.key(for: stop), first)
     }
 
+    func testAbsenceCanBeConfirmedForEachStateThatAnUnclearCreateCanHave() {
+        func candidate(_ state: LeaseState, runtime: String?) -> RuntimeLeaseV4View {
+            RuntimeLeaseV4View(
+                lease_id: "lease-a", profile_id: "per", owner_id: "ultra-cockpit", lane: .gpu,
+                hardware_key: CanonicalCalibrationDiagnostic.defaultHardwareKey,
+                workload: .interactiveCompute, state: state, sleep_policy: .stopOnSleep,
+                rate_max_mcu_h: 1, reserved_mcu: 1, ttl_s: 1, tail_s: 1, created_wall_s: now,
+                deadline_wall_s: nil, stop_requested_wall_s: nil, release_confirmed_wall_s: nil,
+                quarantined: false, verified_subject_id: nil, runtime_id: runtime,
+                image_version: nil, job_label: "test")
+        }
+        // The daemon leaves a lease in `Starting` after a create with no clear answer.
+        for state in [LeaseState.starting, .unknown, .stopRequested] {
+            XCTAssertTrue(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: nil)), "\(state)")
+            XCTAssertFalse(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: "rt")), "\(state)")
+        }
+        for state in [LeaseState.reserved, .active, .releaseConfirmed, .settling, .released, .voided] {
+            XCTAssertFalse(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: nil)), "\(state)")
+        }
+    }
+
     // MARK: - Ledger age
 
     private func account(_ id: String, observed: Int64?) -> AccountSnapshotView {
@@ -335,6 +356,36 @@ final class ControlPlaneTests: XCTestCase {
             5_400)
         XCTAssertEqual(
             SafetyEngine.expectedTailS(snapshot(gates: gates), profileId: "per"), 5_400)
+    }
+
+    func testAnyTypedTimeLimitStaysInRange() {
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(30.4), 30)
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(-5), 1)
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(0), 1)
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(1e300), 1_440)
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(.infinity), 1)
+        XCTAssertEqual(SafetyEngine.boundedTtlMinutes(.nan), 1)
+    }
+
+    func testApprovalCeilingCoversTheLongTailAlsoWhenTheGatesSeemToPass() {
+        let gates = (1...3).map {
+            GateRecordView(
+                gateId: "G\($0)", gateSeq: Int64($0), status: .pass, evidenceSummary: "",
+                detail: "", verifiedWallS: now, ageLabel: "")
+        }
+        let passed = AccountSnapshotView(
+            profile: AccountProfileView(
+                profileId: "per", alias: "per", shortCode: "PER", displayOrder: 0),
+            g1Passed: true)
+
+        let estimate = SafetyEngine.estimateLaunch(
+            snapshot: snapshot(gates: gates, accounts: [passed]), profileId: "per",
+            ownerId: "ultra-cockpit", rateMcuH: 2_588, ttlS: 600, nowWallS: now)
+
+        XCTAssertEqual(estimate.tailS, 960)
+        XCTAssertEqual(estimate.reservedMcu, 1_122)
+        // Admission checks each gate for the account and the hardware, so it can use 5,400 s.
+        XCTAssertEqual(estimate.ceilingMcu, 4_314)
     }
 
     func testLaunchForecastCountsOpenLeases() {

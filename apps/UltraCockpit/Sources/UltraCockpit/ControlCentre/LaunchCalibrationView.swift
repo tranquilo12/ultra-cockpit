@@ -35,7 +35,9 @@ struct LaunchCalibrationView: View {
         accounts.first { $0.profile.profileId == id } ?? accounts.first
     }
 
-    private var ttlS: UInt64 { UInt64(ttlMinutes.rounded()) * 60 }
+    /// The minutes field takes any number, so each use goes through the bounds.
+    private var minutes: UInt64 { SafetyEngine.boundedTtlMinutes(ttlMinutes) }
+    private var ttlS: UInt64 { minutes * 60 }
 
     private var hardware: HardwareCatalogItemView? {
         snapshot.hardwareCatalog.first { $0.hardware_key == hardwareKey }
@@ -150,7 +152,7 @@ struct LaunchCalibrationView: View {
                     Text("Time limit")
                 }
                 .labelsHidden()
-                .accessibilityValue("\(Int(ttlMinutes)) minutes")
+                .accessibilityValue("\(minutes) minutes")
                 TextField("Minutes", value: $ttlMinutes, format: .number.precision(.fractionLength(0)))
                     .textFieldStyle(.roundedBorder)
                     .font(CC.body.monospacedDigit())
@@ -197,18 +199,21 @@ struct LaunchCalibrationView: View {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
                     CCFact(label: "Rate", value: CC.rate(draft.rateMcuH))
                     CCFact(label: "Time limit + tail", value: "\(ttlS) s + \(draft.tailS) s")
-                    CCFact(label: "Reservation", value: "\(CC.cu(draft.reservedMcu)) CU")
+                    CCFact(label: "Expected reservation", value: "\(CC.cu(draft.reservedMcu)) CU")
+                    CCFact(
+                        label: "Approval ceiling",
+                        value: "\(CC.cu(draft.ceilingMcu)) CU · \(SafetyEngine.preGateTailS) s tail")
                     CCFact(
                         label: "Combined rate after",
                         value: "\(CC.cu(draft.combinedRateMcuH)) / \(CC.rate(draft.maxCombinedRateMcuH))")
                     CCFact(label: "Current balance", value: draft.balanceMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
                     CCFact(label: "Open reservations", value: "\(CC.cu(draft.openReservedMcu)) CU")
                     CCFact(
-                        label: "Balance after",
+                        label: "Balance after ceiling",
                         value: draft.postAdmissionMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
                     CCFact(label: "Reserve floor", value: "\(CC.cu(draft.floorMcu)) CU")
                     CCFact(
-                        label: "Owner budget after",
+                        label: "Owner budget after ceiling",
                         value: draft.ownerRemainingAfterMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
                 }
                 ForEach(draft.warnings, id: \.self) { CCNote($0, tone: HudInk.warning(scheme)) }
@@ -226,7 +231,7 @@ struct LaunchCalibrationView: View {
                 let request = RuntimeApprovalRequest(
                     profile_id: account.profile.profileId, owner_id: ownerId,
                     hardware_key: hardwareKey, workload: workload, sleep_policy: sleepPolicy,
-                    max_ttl_s: ttlS, max_reservation_mcu: draft.reservedMcu,
+                    max_ttl_s: ttlS, max_reservation_mcu: draft.ceilingMcu,
                     expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS)
                 Task {
                     let result = await store.approveRuntime(request)
@@ -345,8 +350,10 @@ struct LaunchCalibrationView: View {
                 CCFact(label: "Local proxy", value: "Off during calibration")
             }
             HStack(spacing: 16) {
-                accountPicker("Account", selection: $calibrationAccountId).frame(maxWidth: 340)
-                ownerPicker("Owner", selection: $calibrationOwnerId).frame(maxWidth: 260)
+                accountPicker("Account", selection: $calibrationAccountId)
+                    .frame(maxWidth: 340, alignment: .leading)
+                ownerPicker("Owner", selection: $calibrationOwnerId)
+                    .frame(maxWidth: 260, alignment: .leading)
                 Spacer(minLength: 0)
                 Button("Approve C1") {
                     guard let account else { return }

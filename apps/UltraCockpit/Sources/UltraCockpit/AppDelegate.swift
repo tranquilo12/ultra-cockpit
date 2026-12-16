@@ -363,12 +363,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defer: false
         )
         window.title = "Ultra Cockpit — Control Centre"
-        window.contentMinSize = NSSize(width: 880, height: 620)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        let host = NSHostingView(rootView: ControlCentreView(store: store))
-        // The window keeps its own limits. SwiftUI content must not resize it.
-        host.sizingOptions = []
+        // The hosting view owns the minimum size of its window: it replaces a limit that AppKit
+        // code sets. So the content states the minimum, and it sets no other size.
+        let host = NSHostingView(
+            rootView: ControlCentreView(store: store).frame(minWidth: 880, minHeight: 620))
+        host.sizingOptions = [.minSize]
         window.contentView = host
         window.center()
         window.setFrameAutosaveName("UltraCockpitControlCentre")
@@ -389,6 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // AppKit can hide the new menu bar until an activation after the change of policy.
+        DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
     }
 
     func windowWillClose(_ notification: Notification) {

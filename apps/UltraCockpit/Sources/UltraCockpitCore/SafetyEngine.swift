@@ -999,7 +999,10 @@ public struct RetryKeys: Sendable {
 public struct RuntimeLaunchEstimate: Equatable, Sendable {
     public let rateMcuH: Int64
     public let tailS: UInt64
+    /// The reservation that this Mac expects.
     public let reservedMcu: Int64
+    /// The most that an approval covers: the reservation with the long tail.
+    public let ceilingMcu: Int64
     public let combinedRateMcuH: Int64
     public let maxCombinedRateMcuH: Int64
     public let balanceMcu: Int64?
@@ -1097,6 +1100,19 @@ public extension SafetyEngine {
             })
     }
 
+    /// True if a create of this lease can still be unclear. The daemon leaves such a lease in
+    /// `Starting`, and it checks the rest of the conditions itself.
+    static func mayConfirmAbsent(_ lease: RuntimeLeaseV4View) -> Bool {
+        lease.runtime_id == nil
+            && (lease.state == .starting || lease.state == .unknown || lease.state == .stopRequested)
+    }
+
+    /// A typed time limit in whole minutes, from 1 minute to 1 day.
+    static func boundedTtlMinutes(_ minutes: Double) -> UInt64 {
+        guard minutes.isFinite else { return 1 }
+        return UInt64(min(max(minutes.rounded(), 1), 1_440))
+    }
+
     static func stopAllDrift(_ frozen: FrozenStopAll, _ snapshot: CockpitSnapshot) -> LeaseSetDrift {
         let open = Set(openLeaseIds(snapshot))
         let seen = Set(frozen.leaseIds)
@@ -1172,6 +1188,9 @@ public extension SafetyEngine {
         let open = snapshot.runtimeLeases.filter { !$0.state.isTerminal }
         let tail = expectedTailS(snapshot, profileId: profileId)
         let reserved = reservationMcu(rateMcuH: rateMcuH, ttlS: ttlS, tailS: tail)
+        // The snapshot cannot show which tail admission will use: it checks G1 to G3 for the
+        // account and the hardware. A lower ceiling would refuse the launch after Touch ID.
+        let ceiling = reservationMcu(rateMcuH: rateMcuH, ttlS: ttlS, tailS: preGateTailS)
         let openReserved = open.filter { $0.profile_id == profileId }
             .reduce(Int64(0)) { $0 + $1.reserved_mcu }
         let monitor = account.flatMap { $0.monitor ?? $0.colabApi?.monitor }
@@ -1182,13 +1201,14 @@ public extension SafetyEngine {
             rateMcuH: rateMcuH,
             tailS: tail,
             reservedMcu: reserved,
+            ceilingMcu: ceiling,
             combinedRateMcuH: open.reduce(rateMcuH) { $0 + $1.rate_max_mcu_h },
             maxCombinedRateMcuH: snapshot.maxCombinedRateMcuH,
             balanceMcu: balance,
             openReservedMcu: openReserved,
-            postAdmissionMcu: balance.map { $0 - openReserved - reserved },
+            postAdmissionMcu: balance.map { $0 - openReserved - ceiling },
             floorMcu: account?.colabFloorMcu ?? snapshot.allowances.colabFloorMcu,
-            ownerRemainingAfterMcu: ownerRemaining.map { $0 - reserved }
+            ownerRemainingAfterMcu: ownerRemaining.map { $0 - ceiling }
         )
     }
 
