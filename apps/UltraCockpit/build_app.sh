@@ -268,13 +268,26 @@ backup_ledger() {
   echo "[backup] $dir/cockpit.db"
 }
 
+# A rollback would drop the work that the live ledger still holds: leases that are not released,
+# and since schema v6 also the deletes of runtimes that appeared again after their release.
 assert_no_open_leases() {
-  local count
+  local v6_tables count query
   [[ -f "$DB_PATH" ]] || return 0
-  count="$(sql -cmd '.timeout 5000' "$DB_PATH" \
-    "SELECT COUNT(*) FROM leases WHERE state NOT IN ('RELEASED','VOIDED');")" ||
+  query="SELECT (SELECT COUNT(*) FROM leases WHERE state NOT IN ('RELEASED','VOIDED'))"
+  v6_tables="$(sql -cmd '.timeout 5000' "$DB_PATH" \
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('runtimes','effect_outbox');")" ||
+    die "cannot read the ledger schema; rollback refused"
+  if [[ "$v6_tables" == "2" ]]; then
+    # A delete that failed is retried, so each row that is not acknowledged counts.
+    query+=" + (SELECT COUNT(*) FROM effect_outbox
+                WHERE status IN ('PENDING','DISPATCHED','FAILED')
+                  AND effect_kind IN ('STOP_RUNTIME','EMERGENCY_KILL'))
+             + (SELECT COUNT(*) FROM runtimes WHERE lease_id IS NOT NULL AND state = 'STOPPING')"
+  fi
+  count="$(sql -cmd '.timeout 5000' "$DB_PATH" "$query;")" ||
     die "cannot read the lease table; rollback refused"
-  [[ "$count" == "0" ]] || die "rollback refused: $count lease(s) are not released"
+  [[ "$count" == "0" ]] ||
+    die "rollback refused: $count lease(s), delete(s) or runtime(s) are still open"
 }
 
 # --- Cleanup -----------------------------------------------------------------
@@ -309,6 +322,7 @@ trap on_exit EXIT
 
 rollback() {
   local release="$STATE_DIR/releases/$ROLLBACK_ID" schema_rows backup_schema release_schema safety
+  local ledger_kind
 
   [[ -d "$release" ]] || die "release is not installed: $release"
   # sqlite3 creates a missing file and then reports it as "ok", so examine the file first.
@@ -326,6 +340,15 @@ rollback() {
   release_schema="$(release_schema_version "$release")"
   [[ "$backup_schema" -le "$release_schema" ]] || die \
     "rollback refused: the backup has schema $backup_schema, and $ROLLBACK_ID supports $release_schema"
+  # Limit of schema v6 before its release: migration 0006 still changes, and two builds can both
+  # report 6 with another checksum of it. A daemon refuses the ledger of the other build, and this
+  # script compares numbers only. Restore the backup that was made when that release was replaced.
+  if [[ "$backup_schema" -ge 6 ]]; then
+    ledger_kind="$(sql "$RESTORE_BACKUP" 'SELECT ledger_kind FROM ledger_state WHERE id = 1;')" ||
+      die "cannot read the ledger kind of the backup: $RESTORE_BACKUP"
+    [[ "$ledger_kind" == "production" ]] ||
+      die "rollback refused: the backup is not a production ledger: $RESTORE_BACKUP"
+  fi
   assert_no_open_leases
 
   AGENTS_STOPPED=1
