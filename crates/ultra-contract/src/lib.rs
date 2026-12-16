@@ -263,6 +263,25 @@ pub struct LiveServiceProbeView {
     pub checked_wall_s: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabIssue {
+    CliMissing,
+    CliUnsupported,
+    Configuration,
+    CredentialsMissing,
+    CredentialStore,
+    Rejected,
+    Permission,
+    Network,
+    Timeout,
+    Identity,
+    InvalidReading,
+    Storage,
+    ServiceDisabled,
+    ProjectUnavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColabApiStatusView {
     pub project_id: String,
