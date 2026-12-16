@@ -1107,10 +1107,13 @@ public extension SafetyEngine {
             })
     }
 
-    /// True if a create of this lease can still be unclear. The daemon leaves such a lease in
-    /// `Starting`, and it checks the rest of the conditions itself.
+    /// True if a create of this lease can still be unclear, or if an upgraded quarantined lease is
+    /// still open. The daemon checks the rest of the conditions itself.
     static func mayConfirmAbsent(_ lease: RuntimeLeaseV4View) -> Bool {
-        lease.runtime_id == nil
+        if lease.quarantined && !lease.state.isTerminal {
+            return true
+        }
+        return lease.runtime_id == nil
             && (lease.state == .starting || lease.state == .unknown || lease.state == .stopRequested)
     }
 

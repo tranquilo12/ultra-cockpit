@@ -111,7 +111,7 @@ struct RuntimesStopView: View {
                 }
                 if SafetyEngine.mayConfirmAbsent(lease) {
                     Button("Confirm absent…") {
-                        noteRequest = absentRequest(lease.lease_id)
+                        noteRequest = absentRequest(lease)
                     }
                     .buttonStyle(CCButtonStyle())
                     .accessibilityLabel("Confirm that runtime \(lease.lease_id) does not exist")
@@ -146,14 +146,17 @@ struct RuntimesStopView: View {
         }
     }
 
-    private func absentRequest(_ leaseId: String) -> AuditNoteRequest {
-        AuditNoteRequest(
-            id: "absent-" + leaseId,
+    private func absentRequest(_ lease: RuntimeLeaseV4View) -> AuditNoteRequest {
+        let explanation = lease.quarantined
+            ? "First check Google Colab for quarantined lease \(lease.lease_id). Confirming absence releases this upgraded lease after Touch ID and clears its hold when no other lease is open."
+            : "First check Google Colab for lease \(lease.lease_id). The daemon accepts this only after an unclear create, a quiet time and two absence checks. The lease then waits for settlement, so a charge still appears."
+        return AuditNoteRequest(
+            id: "absent-" + lease.lease_id,
             title: "Confirm that the runtime does not exist",
-            explanation: "First check Google Colab for lease \(leaseId). The daemon accepts this only after an unclear create, a quiet time and two absence checks. The lease then waits for settlement, so a charge still appears.",
+            explanation: explanation,
             confirm: "Confirm with Touch ID"
         ) { note in
-            await store.confirmAmbiguousAbsent(leaseId: leaseId, note: note)
+            await store.confirmAmbiguousAbsent(leaseId: lease.lease_id, note: note)
         }
     }
 

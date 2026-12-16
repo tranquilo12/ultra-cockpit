@@ -286,14 +286,14 @@ final class ControlPlaneTests: XCTestCase {
     }
 
     func testAbsenceCanBeConfirmedForEachStateThatAnUnclearCreateCanHave() {
-        func candidate(_ state: LeaseState, runtime: String?) -> RuntimeLeaseV4View {
+        func candidate(_ state: LeaseState, runtime: String?, quarantined: Bool = false) -> RuntimeLeaseV4View {
             RuntimeLeaseV4View(
                 lease_id: "lease-a", profile_id: "per", owner_id: "ultra-cockpit", lane: .gpu,
                 hardware_key: CanonicalCalibrationDiagnostic.defaultHardwareKey,
                 workload: .interactiveCompute, state: state, sleep_policy: .stopOnSleep,
                 rate_max_mcu_h: 1, reserved_mcu: 1, ttl_s: 1, tail_s: 1, created_wall_s: now,
                 deadline_wall_s: nil, stop_requested_wall_s: nil, release_confirmed_wall_s: nil,
-                quarantined: false, verified_subject_id: nil, runtime_id: runtime,
+                quarantined: quarantined, verified_subject_id: nil, runtime_id: runtime,
                 image_version: nil, job_label: "test")
         }
         // The daemon leaves a lease in `Starting` after a create with no clear answer.
@@ -303,6 +303,14 @@ final class ControlPlaneTests: XCTestCase {
         }
         for state in [LeaseState.reserved, .active, .releaseConfirmed, .settling, .released, .voided] {
             XCTAssertFalse(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: nil)), "\(state)")
+        }
+        // Every non-terminal quarantined lease keeps the confirm-absent exit open.
+        for state in [LeaseState.reserved, .starting, .active, .unknown, .stopRequested, .releaseConfirmed, .settling] {
+            XCTAssertTrue(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: nil, quarantined: true)), "\(state)")
+            XCTAssertTrue(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: "rt", quarantined: true)), "\(state)")
+        }
+        for state in [LeaseState.released, .voided] {
+            XCTAssertFalse(SafetyEngine.mayConfirmAbsent(candidate(state, runtime: nil, quarantined: true)), "\(state)")
         }
     }
 
