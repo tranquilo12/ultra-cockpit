@@ -290,7 +290,8 @@ final class VisualMatrixTests: XCTestCase {
         let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
         appearance.performAsCurrentDrawingAppearance { drawn = renderer.cgImage }
         let image = try XCTUnwrap(drawn, url.lastPathComponent)
-        // The HUD has no scroll view. A 13-inch Mac shows about 900 pt below the menu bar.
+        // The HUD has no scroll view. This bound catches a state that grows far past the 760 pt
+        // canvas. A screen with less visible height can still cut a tall state.
         XCTAssertLessThanOrEqual(image.height / 2, 900, "\(scene.name) is too tall for the screen")
         try write(NSBitmapImageRep(cgImage: image), to: url, dark: dark)
     }
