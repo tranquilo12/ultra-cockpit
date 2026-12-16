@@ -1322,8 +1322,9 @@ impl Orchestrator {
                     )
             })
             .collect();
-        // With a second runtime in the reading, no rate belongs to this lease alone.
-        if !running.is_empty() && !self.reads_one_runtime(lease).await {
+        // Beside such a lease, the live rate belongs to this one only if the reading shows its
+        // runtime and no other.
+        if !running.is_empty() && !self.reads_only_runtime_of(lease).await {
             return self.watch_shared_burn(lease, &running).await;
         }
         let now = self.daemon.now().wall_s;
@@ -1343,19 +1344,28 @@ impl Orchestrator {
     }
 
     /// True if the newest reading since the first sighting of this lease shows at most one
-    /// runtime.
-    async fn reads_one_runtime(&self, lease: &RuntimeLeaseRecord) -> bool {
-        let (Some(from), Some(subject)) = (
+    /// runtime, and its list, if it has one, names the runtime of this lease. A list with only
+    /// another runtime says that the rate is not from this one.
+    async fn reads_only_runtime_of(&self, lease: &RuntimeLeaseRecord) -> bool {
+        let (Some(from), Some(subject), Some(name)) = (
             lease.runtime_first_seen_wall_s,
             lease.verified_subject_id.clone(),
+            lease.runtime_name(),
         ) else {
             return false;
         };
         let (profile, now) = (lease.profile_id.clone(), self.daemon.now().wall_s);
         self.daemon
-            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .ledger_read(move |writer| {
+                let latest = writer
+                    .verified_readings(&profile, &subject, from, now)?
+                    .pop();
+                let listed = writer.latest_listed_runtimes(&profile, &subject, from, now)?;
+                Ok(latest.is_some_and(|r| !is_shared(&r))
+                    && listed.is_none_or(|names| names.contains(&name)))
+            })
             .await
-            .is_ok_and(|readings| readings.last().is_some_and(|r| !is_shared(r)))
+            .unwrap_or(false)
     }
 
     /// With other runtimes of Cockpit on the account, only the sum of the planned rates is a

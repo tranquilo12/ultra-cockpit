@@ -343,6 +343,23 @@ async fn two_active_runtimes_above_their_sum_both_stop_in_one_step() {
     }
 }
 
+#[tokio::test]
+async fn one_listed_runtime_is_judged_against_the_plan_of_its_own_lane_only() {
+    let mut harness = Harness::calibrated().await;
+    let gpu = harness.active_lease(3_600).await;
+    // The TPU lane is active, but the provider lists only the GPU runtime.
+    harness
+        .with_ledger(|writer| seed_active_tpu_lease(writer, TPU_RUNTIME))
+        .await;
+    harness.clock.advance(60);
+    // Above both plans. It is the burn of the GPU runtime, and proves nothing about the TPU.
+    harness.sim.set_usage(742.4, 5.0, 1);
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&gpu), Some(LeaseState::StopRequested));
+    assert_eq!(harness.state("tpu"), Some(LeaseState::Active));
+    assert_eq!(g11_rows(&harness, "tpu"), Vec::<String>::new());
+}
+
 // ---------------------------------------------------------------------------
 // B2 and C8: one live rate over all profiles
 // ---------------------------------------------------------------------------

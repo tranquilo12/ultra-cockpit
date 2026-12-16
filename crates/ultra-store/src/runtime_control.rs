@@ -4375,6 +4375,39 @@ impl LedgerWriter {
         )
     }
 
+    /// The names of the runtimes that the newest successful verified check in `[from, to]`
+    /// lists. `None` without such a check, or if it has no runtime list.
+    pub fn latest_listed_runtimes(
+        &self,
+        profile_id: &str,
+        expected_subject_id: &str,
+        from_wall_s: i64,
+        to_wall_s: i64,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT payload FROM colab_checks
+             WHERE profile_id = ?1 AND account_id = ?2 AND success = 1
+               AND checked_wall_s >= ?3 AND checked_wall_s <= ?4
+             ORDER BY checked_wall_s DESC, seq DESC",
+        )?;
+        let mut rows = stmt.query(params![
+            profile_id,
+            expected_subject_id,
+            from_wall_s,
+            to_wall_s
+        ])?;
+        while let Some(row) = rows.next()? {
+            let check: ColabCheck = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if check.issue.is_none() && check.account_id.as_deref() == Some(expected_subject_id) {
+                return Ok(check
+                    .inventory
+                    .runtimes
+                    .map(|list| list.into_iter().map(|runtime| runtime.name).collect()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Successful verified readings of a profile in `[from, to]`, oldest first.
     pub fn verified_readings(
         &self,
