@@ -165,10 +165,26 @@ def eligibility(data):
     return sorted({hardware(r["key"]) for r in rows if r.get("eligible") is True})
 
 
+def bounded_refresh_request(connect_s=3, read_s=8):
+    from google.auth.transport.requests import Request
+    import requests
+
+    class BoundedSession(requests.Session):
+        def request(self, method, url, **kwargs):
+            kwargs["timeout"] = (connect_s, read_s)
+            return super().request(method, url, **kwargs)
+
+    session = BoundedSession()
+    session.trust_env = False
+    return Request(session=session)
+
+
 def observe(session, checkpoint=None):
     from colab_cli.client import Client, Prod
     from colab_cli.consumption import format_consumption_status
 
+    started = time.monotonic()
+    timings = {}
     reader = ReadSession(session)
     try:
         sub = reader.get(IDENTITY)["sub"]
@@ -176,20 +192,32 @@ def observe(session, checkpoint=None):
             raise ValueError()
     except Exception as exc:
         issue = reason(exc)
-        return {"stage": "identity", "issue": "identity" if issue == "invalid_reading" else issue}
+        return {"stage": "identity", "issue": "identity" if issue == "invalid_reading" else issue,
+                "timings_ms": {"identity": int((time.monotonic() - started) * 1000)}}
 
+    timings["identity"] = int((time.monotonic() - started) * 1000)
+    usage_start = time.monotonic()
     inventory = {}
     result = {"stage": "usage", "account_id": hashlib.sha256(sub.encode()).hexdigest(),
-              "inventory": inventory}
+              "inventory": inventory, "timings_ms": timings}
     try:
         info = Client(Prod(), reader).get_consumption_user_info()
-        if any(not math.isfinite(v) or v < 0 for v in
-               (info.paid_compute_units_balance, info.consumption_rate_hourly, info.assignments_count)):
+        balance = info.paid_compute_units_balance
+        rate = info.consumption_rate_hourly
+        count = info.assignments_count
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               or not math.isfinite(v) or v < 0 for v in (balance, rate, count)):
             raise ValueError()
+        if int(count) != count:
+            raise ValueError()
+        result["usage_raw"] = {"balance_cu": float(balance), "rate_cu_h": float(rate),
+                               "assignments": int(count)}
         result["usage"] = format_consumption_status(info)
     except Exception as exc:
         result["issue"] = reason(exc)
 
+    timings["usage"] = int((time.monotonic() - usage_start) * 1000)
+    inventory_start = time.monotonic()
     endpoints = (
         ("subscription", "tier", "subscription_error",
          lambda data: label(data["tier"]).removeprefix("SUBSCRIPTION_TIER_")),
@@ -198,6 +226,8 @@ def observe(session, checkpoint=None):
     )
     if not reader.project:
         inventory.update({error: "project_unavailable" for _, _, error, _ in endpoints})
+        timings["inventory"] = int((time.monotonic() - inventory_start) * 1000)
+        timings["total"] = int((time.monotonic() - started) * 1000)
         return result
     for index, (path, key, error, extract) in enumerate(endpoints):
         if checkpoint is not None and "usage" in result:
@@ -208,11 +238,16 @@ def observe(session, checkpoint=None):
             inventory[key] = extract(reader.get(PUBLIC + path))
         except Exception as exc:
             inventory[error] = reason(exc)
+    timings["inventory"] = int((time.monotonic() - inventory_start) * 1000)
+    timings["total"] = int((time.monotonic() - started) * 1000)
     return result
 
 
-def main(mode, checkpoint=None):
-    from google.auth.transport.requests import AuthorizedSession, Request
+def _main(mode, checkpoint=None):
+    from google.auth.transport.requests import AuthorizedSession
+
+    started = time.monotonic()
+    refresh_ms = 0
 
     if importlib.metadata.version("google-colab-cli") != "0.8.1":
         return {"stage": "cli", "issue": "cli_unsupported"}
@@ -224,12 +259,33 @@ def main(mode, checkpoint=None):
         return {"stage": "credentials", "issue": "credentials_missing"}
     if not creds.valid:
         try:
-            creds.refresh(Request())
+            refresh_start = time.monotonic()
+            refresh_req = bounded_refresh_request()
+            try:
+                creds.refresh(refresh_req)
+            finally:
+                refresh_req.session.close()
+            refresh_ms = int((time.monotonic() - refresh_start) * 1000)
         except Exception as exc:
-            return {"stage": "credentials", "issue": reason(exc)}
+            return {"stage": "credentials", "issue": reason(exc),
+                    "timings_ms": {"refresh": int((time.monotonic() - refresh_start) * 1000)}}
     with AuthorizedSession(creds, max_refresh_attempts=0) as session:
         session.trust_env = False
-        return observe(session, checkpoint)
+        result = observe(session, checkpoint)
+        if "timings_ms" in result:
+            result["timings_ms"]["refresh"] = refresh_ms
+            result["timings_ms"]["total"] = int((time.monotonic() - started) * 1000)
+        return result
+
+
+def main(mode, checkpoint=None):
+    started = time.monotonic()
+    def add_total(value):
+        timings = dict(value.get("timings_ms", {}))
+        timings["total"] = int((time.monotonic() - started) * 1000)
+        return {**value, "timings_ms": timings}
+    result = _main(mode, (lambda value: checkpoint(add_total(value))) if checkpoint else None)
+    return add_total(result)
 
 
 def emit(value):

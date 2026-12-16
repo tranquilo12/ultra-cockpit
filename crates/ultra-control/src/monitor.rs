@@ -1,8 +1,11 @@
 //! Noninteractive adapter for the installed Colab CLI. The helper can emit only
 //! an account digest, display measurements, inventory and a fixed error vocabulary.
-use crate::collectors::{parse_colab_usage_output, resolve_colab_bin};
+use crate::collectors::{
+    ColabUsageReading, ceil_rate_to_mcu_h, floor_cu_to_mcu, parse_colab_usage_output,
+    resolve_colab_bin,
+};
 use serde::Deserialize;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use ultra_contract::{
     AccountProfileView, AccountReading, ColabAuth, ColabCheck, ColabInventory, ColabIssue,
@@ -16,8 +19,18 @@ struct Probe {
     issue: Option<ColabIssue>,
     account_id: Option<String>,
     usage: Option<String>,
+    usage_raw: Option<UsageRaw>,
+    timings_ms: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     inventory: ColabInventory,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageRaw {
+    balance_cu: f64,
+    rate_cu_h: f64,
+    assignments: u32,
 }
 
 fn failure(
@@ -56,17 +69,35 @@ fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
     {
         return invalid();
     }
-    let reading = probe
-        .usage
-        .as_deref()
-        .filter(|_| probe.issue.is_none())
-        .and_then(|raw| parse_colab_usage_output(raw).ok())
-        .map(|r| AccountReading {
-            observed_wall_s: at,
-            balance_mcu: r.balance_mcu,
-            rate_mcu_h: r.rate_mcu_h,
-            active_assignments: r.active_assignments,
-        });
+    if let Some(timings) = &probe.timings_ms {
+        tracing::debug!(
+            refresh = ?timings.get("refresh"), identity = ?timings.get("identity"),
+            usage = ?timings.get("usage"), inventory = ?timings.get("inventory"),
+            total = ?timings.get("total"), "colab observation stage timings in milliseconds"
+        );
+    }
+    let reading = if probe.issue.is_some() {
+        None
+    } else if let Some(raw) = probe.usage_raw {
+        floor_cu_to_mcu(raw.balance_cu)
+            .zip(ceil_rate_to_mcu_h(raw.rate_cu_h))
+            .map(|(balance_mcu, rate_mcu_h)| ColabUsageReading {
+                balance_mcu,
+                rate_mcu_h,
+                active_assignments: raw.assignments,
+            })
+    } else {
+        probe
+            .usage
+            .as_deref()
+            .and_then(|raw| parse_colab_usage_output(raw).ok())
+    };
+    let reading = reading.map(|r| AccountReading {
+        observed_wall_s: at,
+        balance_mcu: r.balance_mcu,
+        rate_mcu_h: r.rate_mcu_h,
+        active_assignments: r.active_assignments,
+    });
     ColabCheck {
         checked_wall_s: at,
         auth,
@@ -307,6 +338,31 @@ mod tests {
                          "eligible":["TPU v6e-1"]}
         });
         decode(ColabAuth::Oauth, at, data.to_string().as_bytes())
+    }
+
+    #[test]
+    fn raw_usage_is_conservative_and_legacy_remains_supported() {
+        let mut raw = serde_json::json!({"stage":"usage", "account_id":"a".repeat(64),
+            "usage":"Current balance: 999.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+            "usage_raw":{"balance_cu":123.4569,"rate_cu_h":2.5881,"assignments":1},
+            "timings_ms":{"usage":1}});
+        let read = |v: &serde_json::Value| decode(ColabAuth::Oauth, 10, v.to_string().as_bytes());
+        let reading = read(&raw).reading.unwrap();
+        assert_eq!(reading.balance_mcu, MilliCu(123_456));
+        assert_eq!(reading.rate_mcu_h, MilliCu(2_589));
+        raw["usage_raw"]["rate_cu_h"] = 2.588.into();
+        assert_eq!(read(&raw).reading.unwrap().rate_mcu_h, MilliCu(2_588));
+        raw["usage_raw"]["balance_cu"] = (-1).into();
+        assert_eq!(read(&raw).issue, Some(ColabIssue::InvalidReading));
+        raw["usage_raw"]["balance_cu"] = 1.into();
+        raw["usage_raw"]["rate_cu_h"] = (-1).into();
+        assert_eq!(read(&raw).issue, Some(ColabIssue::InvalidReading));
+        for invalid in ["NaN", "Infinity", "-Infinity"] {
+            let bytes = format!(r#"{{"stage":"usage","account_id":"{}","usage_raw":{{"balance_cu":{},"rate_cu_h":0,"assignments":0}}}}"#, "a".repeat(64), invalid);
+            assert_eq!(decode(ColabAuth::Oauth, 10, bytes.as_bytes()).issue, Some(ColabIssue::InvalidReading));
+        }
+        raw.as_object_mut().unwrap().remove("usage_raw");
+        assert_eq!(read(&raw).reading.unwrap().balance_mcu, MilliCu(999_000));
     }
 
     #[test]

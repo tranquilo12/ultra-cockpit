@@ -226,9 +226,7 @@ pub async fn discover_bq_billing_table(project: &str, explicit: Option<&str>) ->
     if let Some(t) = explicit {
         return t.to_string();
     }
-    let http_discovered = GcpHttpClient::shared()
-        .discover_bq_table(project, "")
-        .await;
+    let http_discovered = GcpHttpClient::shared().discover_bq_table(project, "").await;
     if !http_discovered.is_empty() {
         return http_discovered;
     }
@@ -443,6 +441,37 @@ pub struct ColabUsageReading {
     pub active_assignments: u32,
 }
 
+/// Floor a finite, non-negative CU value to whole mCU.
+pub fn floor_cu_to_mcu(cu: f64) -> Option<MilliCu> {
+    if !cu.is_finite() || cu < 0.0 {
+        return None;
+    }
+    let value = (cu * 1000.0).floor();
+    if value >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(MilliCu(value as i64))
+}
+
+/// Round up rates, except when the nearest mCU divided by 1000 equals the input.
+/// The equality check avoids a multiplication artifact for exact decimal mCU values.
+pub fn ceil_rate_to_mcu_h(rate: f64) -> Option<MilliCu> {
+    if !rate.is_finite() || rate < 0.0 {
+        return None;
+    }
+    let scaled = rate * 1000.0;
+    let nearest = scaled.round();
+    let value = if nearest / 1000.0 == rate {
+        nearest
+    } else {
+        scaled.ceil()
+    };
+    if value >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(MilliCu(value as i64))
+}
+
 /// Pure parser for official `google-colab-cli` `colab usage` output.
 pub fn parse_colab_usage_output(raw: &str) -> Result<ColabUsageReading, String> {
     fn field<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
@@ -638,7 +667,13 @@ async fn apply_billing_view(
     };
     if let Ok(json) = serde_json::to_string(&billing) {
         daemon
-            .apply_telemetry_typed(TypedTelemetry::GcpBilling(billing), b_now, b_ok, json, b_note)
+            .apply_telemetry_typed(
+                TypedTelemetry::GcpBilling(billing),
+                b_now,
+                b_ok,
+                json,
+                b_note,
+            )
             .await;
     }
 }
@@ -700,7 +735,9 @@ pub(crate) async fn collect_single_account(daemon: &DaemonHandle, profile_id: &s
         return false;
     };
     let check = crate::monitor::collect_for_account(&profile, now_wall_s()).await;
-    daemon.record_colab_for_profile(&profile.profile_id, check).await
+    daemon
+        .record_colab_for_profile(&profile.profile_id, check)
+        .await
 }
 
 async fn collect_secondary_accounts_gcp(daemon: &DaemonHandle) {
@@ -713,9 +750,10 @@ async fn collect_secondary_accounts_gcp(daemon: &DaemonHandle) {
         .collect();
     for profile in profiles {
         let Some(proj) = profile.gcp_project_id.clone().or_else(|| {
-            profile.gcloud_config.as_deref().and_then(|cfg| {
-                crate::gcp_http::resolve_gcp_project_for_config(None, Some(cfg))
-            })
+            profile
+                .gcloud_config
+                .as_deref()
+                .and_then(|cfg| crate::gcp_http::resolve_gcp_project_for_config(None, Some(cfg)))
         }) else {
             continue;
         };
@@ -1039,6 +1077,23 @@ mod tests {
         assert!(zero_row.top_services.is_empty());
 
         assert!(parse_bq_billing_json("Access denied", "202612", "BQ", 0).is_err());
+    }
+
+    #[test]
+    fn conservative_float_conversion_rejects_invalid_values() {
+        assert_eq!(floor_cu_to_mcu(123.4569), Some(MilliCu(123_456)));
+        assert_eq!(ceil_rate_to_mcu_h(2.5881), Some(MilliCu(2_589)));
+        assert_eq!(ceil_rate_to_mcu_h(2.588), Some(MilliCu(2_588)));
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            i64::MAX as f64,
+        ] {
+            assert_eq!(floor_cu_to_mcu(value), None);
+            assert_eq!(ceil_rate_to_mcu_h(value), None);
+        }
     }
 
     #[test]

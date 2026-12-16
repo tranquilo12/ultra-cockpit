@@ -56,6 +56,42 @@ class ObservationTests(unittest.TestCase):
         project.start()
         self.addCleanup(project.stop)
 
+    def test_refresh_is_bounded_and_ignores_proxy_environment(self):
+        fake = Mock(valid=False)
+        captured = {}
+        def refresh(req):
+            captured["trust_env"] = req.session.trust_env
+            with patch.object(req.session, "send", return_value=Mock(status_code=200, content=b"", headers={})) as send:
+                req(url="https://example.invalid", method="POST", timeout=120)
+                captured["timeout"] = send.call_args.kwargs["timeout"]
+        fake.refresh.side_effect = refresh
+        with patch.object(observer, "read_credentials", return_value=fake), \
+             patch("google.auth.transport.requests.AuthorizedSession") as authorized:
+            authorized.return_value.__enter__.return_value = self.transport
+            observer.main("adc")
+        fake.refresh.assert_called_once()
+        self.assertFalse(captured["trust_env"])
+        self.assertEqual(captured["timeout"], (3, 8))
+
+    def test_raw_values_and_timings(self):
+        self.transport.answers[observer.USAGE] = {"currentBalance": 742.5019, "consumptionRateHourly": 12.8811, "assignmentsCount": 1}
+        result = observer.observe(self.transport)
+        self.assertEqual(result["usage_raw"], {"balance_cu": 742.5019, "rate_cu_h": 12.8811, "assignments": 1})
+        self.assertTrue(result["timings_ms"])
+        self.assertTrue(all(type(v) is int and v >= 0 for v in result["timings_ms"].values()))
+        self.assertNotIn("private-", json.dumps(result["timings_ms"]))
+
+    def test_invalid_raw_values(self):
+        for field in ("paid_compute_units_balance", "consumption_rate_hourly", "assignments_count"):
+            for value in (float("nan"), float("inf"), -1, True):
+                info = Mock(paid_compute_units_balance=1, consumption_rate_hourly=1, assignments_count=1)
+                setattr(info, field, value)
+                with patch("colab_cli.client.Client.get_consumption_user_info", return_value=info):
+                    self.assertEqual(observer.observe(self.transport).get("issue"), "invalid_reading", (field, value))
+        info = Mock(paid_compute_units_balance=1, consumption_rate_hourly=1, assignments_count=1.5)
+        with patch("colab_cli.client.Client.get_consumption_user_info", return_value=info):
+            self.assertEqual(observer.observe(self.transport).get("issue"), "invalid_reading")
+
     def test_quota_project_only_on_public_inventory(self):
         observer.observe(self.transport)
         for url in self.transport.answers:
@@ -156,17 +192,17 @@ class ObservationTests(unittest.TestCase):
 
     def test_missing_oauth_and_rejected_adc_are_distinct(self):
         with patch.object(observer, "read_credentials", return_value=None) as load:
-            self.assertEqual(observer.main("oauth"), {"stage": "credentials", "issue": "credentials_missing"})
+            self.assertEqual(observer.main("oauth")["issue"], "credentials_missing")
             load.assert_called_once_with("oauth")
         fake = Mock(valid=False)
         fake.refresh.side_effect = RefreshError("invalid_grant: private-token")
         with patch.object(observer, "read_credentials", return_value=fake) as load:
-            self.assertEqual(observer.main("adc"), {"stage": "credentials", "issue": "rejected"})
+            self.assertEqual(observer.main("adc")["issue"], "rejected")
             load.assert_called_once_with("adc")
 
     def test_identity_failure_stops_before_usage(self):
         self.transport.answers[observer.IDENTITY] = {}
-        self.assertEqual(observer.observe(self.transport), {"stage": "identity", "issue": "identity"})
+        self.assertEqual(observer.observe(self.transport)["issue"], "identity")
         self.assertEqual(len(self.transport.calls), 1)
 
     def test_failed_reads_do_not_invent_measurements(self):

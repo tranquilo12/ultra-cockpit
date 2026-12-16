@@ -67,6 +67,14 @@ struct CloudStageReport {
     local_up_count: usize,
 }
 
+/// Reserved for the WU-6 HTTP dispatch measurements.
+#[derive(Debug, Clone, Serialize)]
+struct HttpDispatchBenchReport {
+    durable_commit_ms: f64,
+    first_outbound_bytes_ms: f64,
+    provider_response_ms: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct BenchReport {
     wave: String,
@@ -84,6 +92,8 @@ struct BenchReport {
     m7_local_service_probes_ms: DistStats,
     m7b_local_service_offline_ms: DistStats,
     m8_stop_outbox_dispatch_ms: Option<f64>,
+    m8_stop_simulation_ms: Option<f64>,
+    m8_http_dispatch: Option<HttpDispatchBenchReport>,
     m9_settlement_unlock_lag_ms: Option<f64>,
     m9_implemented: bool,
     m10_cloud_cold: Option<CloudStageReport>,
@@ -999,7 +1009,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let m8 = bench_m8_stop_outbox().await?;
-    eprintln!("  M8 stop_outbox_dispatch_ms  {:.2} ms", m8);
+    eprintln!("  M8 stop_simulation_ms       {:.2} ms [pending WU-6 HTTP dispatch]", m8);
 
     let m9_lag = bench_m9_settlement_unlock().await?;
     eprintln!("  M9 settlement_unlock_lag_ms {:.2} ms", m9_lag);
@@ -1046,6 +1056,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m7_local_service_probes_ms: m7_warm,
         m7b_local_service_offline_ms: m7_off,
         m8_stop_outbox_dispatch_ms: Some(m8),
+        m8_stop_simulation_ms: Some(m8),
+        m8_http_dispatch: None,
         m9_settlement_unlock_lag_ms: m9_lag_ms,
         m9_implemented,
         m10_cloud_cold: m10_cold,
