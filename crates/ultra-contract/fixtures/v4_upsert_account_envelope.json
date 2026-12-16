@@ -1,0 +1,26 @@
+{
+  "protocol_version": 4,
+  "idempotency_key": "0b9a1e52-7c41-4f0e-9a55-2d3f6c8a1b90",
+  "caller": "ultra-cockpit-menubar",
+  "human_auth": {
+    "policy_nonce": "nonce-0002",
+    "canonical_request_sha256": "828a7b7c3e3b4b4c5dcdb865dfe6a4e2e72c77f650c3eed68f29f8341e5f73c6",
+    "authenticated_wall_s": 1797000000,
+    "biometry_or_passcode": "passcode"
+  },
+  "request": {
+    "UpsertAccount": {
+      "profile_id": "lsc",
+      "alias": "LSC work",
+      "short_code": "LSC",
+      "colab_auth": "adc",
+      "keychain_service": "ultra-cockpit.colab",
+      "keychain_account": "lsc",
+      "gcp_project_id": "synthetic-project-lsc",
+      "bq_billing_table": null,
+      "gcloud_config": "lsc",
+      "adc_credentials_path": null,
+      "enabled": true
+    }
+  }
+}

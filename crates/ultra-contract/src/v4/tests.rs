@@ -11,6 +11,7 @@ use crate::{decode_postcard_payload, encode_postcard_frame};
 const ENVELOPE: &str = include_str!("../../fixtures/v4_ipc_envelope.json");
 const VOIDED_LEASE: &str = include_str!("../../fixtures/v4_runtime_lease_voided.json");
 const STOP_TIMELINE: &str = include_str!("../../fixtures/v4_stop_timeline.json");
+const UPSERT_ACCOUNT: &str = include_str!("../../fixtures/v4_upsert_account_envelope.json");
 const CALIBRATION_SHA256: &str = "cbeda3df6329aaa71cbacdf97fe2935a31bc7eed48dd2b2ff7ba8070632cbbf4";
 
 fn s(value: &str) -> String {
@@ -170,7 +171,7 @@ fn every_request() -> Vec<(PublicIpcRequest, IpcTier)> {
             ReadOnly,
         ),
         (R::RunDoctor, ReadOnly),
-        (R::RunLocalProbes, ReadOnly),
+        (R::RunLocalProbes, SignedClient),
         (
             R::Search {
                 query: s("q"),
@@ -451,6 +452,35 @@ fn envelope_fixture_binds_the_human_proof_to_its_request() {
             .canonical_request_sha256,
         envelope.request.canonical_request_hash().unwrap()
     );
+}
+
+/// Swift builds the same request and must get this hash. The request has both forms of an
+/// optional field: a value, and `null`, which canonical JSON omits.
+#[test]
+fn upsert_account_fixture_hashes_without_its_null_fields() {
+    let envelope: PublicIpcEnvelope = golden(UPSERT_ACCOUNT);
+    let PublicIpcRequest::UpsertAccount(account) = &envelope.request else {
+        panic!("{:?}", envelope.request);
+    };
+    assert_eq!(account.gcp_project_id.as_deref(), Some("synthetic-project-lsc"));
+    assert_eq!(account.gcloud_config.as_deref(), Some("lsc"));
+    assert_eq!(account.bq_billing_table, None);
+    assert_eq!(account.adc_credentials_path, None);
+
+    let canonical = String::from_utf8(envelope.request.canonical_json().unwrap()).unwrap();
+    assert_eq!(
+        canonical,
+        concat!(
+            r#"{"UpsertAccount":{"alias":"LSC work","colab_auth":"adc","enabled":true,"#,
+            r#""gcloud_config":"lsc","gcp_project_id":"synthetic-project-lsc","#,
+            r#""keychain_account":"lsc","keychain_service":"ultra-cockpit.colab","#,
+            r#""profile_id":"lsc","short_code":"LSC"}}"#
+        )
+    );
+    const SHA256: &str = "828a7b7c3e3b4b4c5dcdb865dfe6a4e2e72c77f650c3eed68f29f8341e5f73c6";
+    assert_eq!(envelope.request.canonical_request_hash().unwrap(), SHA256);
+    assert_eq!(envelope.human_auth.unwrap().canonical_request_sha256, SHA256);
+    assert_eq!(envelope.request.tier(), IpcTier::HumanGated);
 }
 
 #[test]

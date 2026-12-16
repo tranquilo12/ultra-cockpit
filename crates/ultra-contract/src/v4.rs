@@ -169,12 +169,13 @@ impl PublicIpcRequest {
             | Self::SyncTelemetry
             | Self::SyncTelemetryWait
             | Self::RefreshColab
-            | Self::RefreshColabAccount { .. } => IpcTier::SignedClient,
+            | Self::RefreshColabAccount { .. }
+            // The probes start programs and record gate results.
+            | Self::RunLocalProbes => IpcTier::SignedClient,
             Self::Ping
             | Self::GetSnapshot
             | Self::Subscribe { .. }
             | Self::RunDoctor
-            | Self::RunLocalProbes
             | Self::Search { .. } => IpcTier::ReadOnly,
         }
     }

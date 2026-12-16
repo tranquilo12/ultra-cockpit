@@ -35,7 +35,7 @@ use ultra_store::{LedgerKind, LedgerWriter, OpenMode};
 use uuid::Uuid;
 
 /// The codes with which the socket server refuses a request before the daemon sees it.
-const REFUSAL_CODES: [&str; 8] = [
+const REFUSAL_CODES: [&str; 9] = [
     "peer_not_trusted",
     "menubar_required",
     "human_auth_required",
@@ -44,6 +44,7 @@ const REFUSAL_CODES: [&str; 8] = [
     "human_auth_stale",
     "human_auth_replay",
     "human_auth_busy",
+    "human_auth_unavailable",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -145,9 +146,25 @@ impl Server {
     /// A simulation daemon with a mock verifier, or with `None` a production daemon with the
     /// verifier that `ultra-daemon` uses.
     async fn start(verifier: Option<Arc<MockVerifier>>) -> Self {
-        let dir = scratch();
-        let socket = dir.join("d.sock");
-        let clock = ManualClock::new();
+        Self::start_in(scratch(), "d.sock", ManualClock::new(), verifier).await
+    }
+
+    /// End this daemon and start a new one on the same ledger.
+    async fn restart(mut self, verifier: Arc<MockVerifier>) -> Self {
+        let _ = self.stop.send(true);
+        self.daemon.shutdown().await;
+        // The new server keeps the folder, so the drop of the old one must not remove it.
+        let dir = std::mem::take(&mut self.dir);
+        Self::start_in(dir, "e.sock", self.clock.clone(), Some(verifier)).await
+    }
+
+    async fn start_in(
+        dir: PathBuf,
+        socket_name: &str,
+        clock: Arc<ManualClock>,
+        verifier: Option<Arc<MockVerifier>>,
+    ) -> Self {
+        let socket = dir.join(socket_name);
         let kind = if verifier.is_some() {
             LedgerKind::Simulation
         } else {
@@ -389,6 +406,35 @@ async fn a_proof_is_for_one_request_one_use_and_120_seconds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_used_proof_stays_used_after_a_daemon_restart() {
+    let mock = MockVerifier::new(Signature::Menubar);
+    let server = Server::start(Some(mock.clone())).await;
+    let request = clear_reconciliation("checked");
+    let proof = server.proof(&request, "nonce-restart", 0);
+    let code = server.outcome(request.clone(), Some(proof.clone())).await;
+    assert_eq!(code, "ok");
+
+    // The nonce cache in memory is new, and the proof is still young enough to pass the age
+    // check. Only the ledger knows the nonce.
+    let server = server.restart(mock).await;
+    let code = server.outcome(request.clone(), Some(proof)).await;
+    assert_eq!(code, "human_auth_replay");
+    let fresh = server.proof(&request, "nonce-after-restart", 0);
+    assert_eq!(server.outcome(request, Some(fresh)).await, "ok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_probes_need_a_signed_client() {
+    let mock = MockVerifier::new(Signature::Unsigned);
+    let server = Server::start(Some(mock)).await;
+    // Refused before the daemon sees it, so no program starts here.
+    let code = server
+        .outcome(PublicIpcRequest::RunLocalProbes, None)
+        .await;
+    assert_eq!(code, "peer_not_trusted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_production_ledger_refuses_a_custom_verifier() {
     let dir = scratch();
     let daemon = daemon(&dir, LedgerKind::Production, &ManualClock::new());
@@ -614,6 +660,7 @@ async fn v3_mutating_requests_are_refused_on_the_socket() {
             evidence_summary: "spoof".into(),
             detail: "spoof".into(),
         },
+        IpcRequest::RunLocalProbes,
         IpcRequest::TriggerReconcile,
         IpcRequest::SyncTelemetry,
         IpcRequest::SyncTelemetryWait,

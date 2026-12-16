@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use ultra_contract::shm::{StatusShmCopy, StatusShmReader};
 use ultra_contract::{
-    ApprovalKind, CalibrationApprovalRequest, ColabAuth, ColabCheck, ColabInventory, ColabStage,
+    AccountUpsertRequest, ApprovalKind, CalibrationApprovalRequest, ColabAuth, ColabCheck, ColabInventory, ColabStage,
     GateStatus, HumanAuthProof, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, KillOutcome,
     PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest,
     PublicIpcResponse, RuntimeApprovalRequest, RuntimeConnectionView, RuntimeLeaseRequest,
@@ -1209,6 +1209,53 @@ async fn journey_h_an_operator_recovers_an_unclear_create_and_its_hold() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journey_h_the_menu_bar_app_changes_an_account_over_ipc_v4() {
+    let world = World::start().await;
+    let account = |world: &World| {
+        world
+            .harness
+            .snapshot()
+            .accounts
+            .into_iter()
+            .find(|a| a.profile.profile_id == LSC)
+            .unwrap()
+            .profile
+    };
+    let before = account(&world);
+    let upsert = PublicIpcRequest::UpsertAccount(AccountUpsertRequest {
+        profile_id: LSC.into(),
+        alias: "LSC work".into(),
+        short_code: "LSC".into(),
+        colab_auth: ColabAuth::Adc,
+        keychain_service: "ultra-cockpit.colab".into(),
+        keychain_account: LSC.into(),
+        gcp_project_id: Some("synthetic-project-lsc".into()),
+        bq_billing_table: None,
+        gcloud_config: Some(LSC.into()),
+        adc_credentials_path: None,
+        enabled: true,
+    });
+
+    // No proof, and then a signed CLI with a proof: neither changes the account.
+    assert!(!world.request(upsert.clone()).await.ok);
+    world.socket.sign_as(Signature::Cli);
+    assert!(!world.approved(upsert.clone()).await.ok);
+    assert_eq!(account(&world), before);
+
+    world.socket.sign_as(Signature::Menubar);
+    let response = world.approved(upsert).await;
+    assert!(response.ok, "{:?}", response.payload);
+    let after = account(&world);
+    assert_eq!(after.alias, "LSC work");
+    assert_eq!(after.short_code, "LSC");
+    assert_eq!(after.colab_auth, ColabAuth::Adc);
+    assert_eq!(after.gcp_project_id.as_deref(), Some("synthetic-project-lsc"));
+    assert_eq!(after.gcloud_config.as_deref(), Some(LSC));
+    assert_eq!(after.bq_billing_table, None);
+    assert_eq!(after.adc_credentials_path, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn journey_h_the_socket_refuses_each_v3_write() {
     let world = World::calibrated().await;
     let lease = world.active_lease(SleepPolicy::StopOnSleep).await;
@@ -1260,6 +1307,7 @@ async fn journey_h_the_socket_refuses_each_v3_write() {
             evidence_summary: "v3".into(),
             detail: "v3".into(),
         },
+        IpcRequest::RunLocalProbes,
         IpcRequest::TriggerReconcile,
         IpcRequest::SyncTelemetry,
         IpcRequest::SyncTelemetryWait,
@@ -1297,7 +1345,7 @@ async fn journey_h_the_socket_refuses_each_v3_write() {
             profile_id: LSC.into(),
         },
     ];
-    assert_eq!(writes.len(), 17);
+    assert_eq!(writes.len(), 18);
     let accounts = world.harness.snapshot().accounts[1].profile.clone();
 
     for request in writes {
