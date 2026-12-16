@@ -87,6 +87,8 @@ pub struct Harness {
     pub keychain: Arc<MockKeychainReader>,
     pub db: PathBuf,
     pub daemon: DaemonHandle,
+    /// The status page of each daemon that this harness starts. `None` writes no page.
+    shm: Option<PathBuf>,
     dir: PathBuf,
 }
 
@@ -117,6 +119,7 @@ fn spawn_daemon(
     clock: &Arc<ManualClock>,
     sim: &Simulator,
     keychain: &Arc<MockKeychainReader>,
+    shm: Option<&Path>,
 ) -> DaemonHandle {
     let writer = open_ledger(db, clock.sample().wall_s);
     DaemonHandle::spawn_runtime(
@@ -125,7 +128,7 @@ fn spawn_daemon(
             clock: clock.clone(),
             provider: Some(provider(sim, keychain)),
         },
-        None,
+        shm,
     )
     .unwrap()
 }
@@ -155,7 +158,7 @@ impl Harness {
             account.gcp_project_id = Some(simulator::QUOTA_PROJECT.into());
             writer.upsert_account(&account, T0).unwrap();
         }
-        let daemon = spawn_daemon(&db, &clock, &sim, &keychain);
+        let daemon = spawn_daemon(&db, &clock, &sim, &keychain, None);
         observe_profile(&daemon, PROFILE).await.unwrap();
         Self {
             sim,
@@ -163,6 +166,7 @@ impl Harness {
             keychain,
             db,
             daemon,
+            shm: None,
             dir,
         }
     }
@@ -182,8 +186,25 @@ impl Harness {
             let mut writer = open_ledger(&self.db, self.now());
             edit(&mut writer)
         };
-        self.daemon = spawn_daemon(&self.db, &self.clock, &self.sim, &self.keychain);
+        self.daemon = self.spawn();
         result
+    }
+
+    /// End the daemon and start a new one on the same ledger, with this status page.
+    pub async fn restart(&mut self, shm: Option<PathBuf>) {
+        self.daemon.shutdown().await;
+        self.shm = shm;
+        self.daemon = self.spawn();
+    }
+
+    fn spawn(&self) -> DaemonHandle {
+        spawn_daemon(
+            &self.db,
+            &self.clock,
+            &self.sim,
+            &self.keychain,
+            self.shm.as_deref(),
+        )
     }
 
     pub fn now(&self) -> i64 {
