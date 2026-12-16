@@ -83,12 +83,12 @@ struct CloudStageReport {
 /// simulator. Each time starts when the client writes the request.
 #[derive(Debug, Clone, Serialize)]
 struct StopDispatchReport {
-    /// The client reads the reply: the stop is committed to the ledger file.
-    durable_commit_ms: DistStats,
+    /// The client has read the reply to the stop. The daemon sends it after the ledger commit.
+    stop_reply_ms: DistStats,
     /// The simulator has received the runtime delete request.
-    first_outbound_bytes_ms: DistStats,
-    /// The ledger records the removal that the replies of the simulator prove.
-    provider_response_ms: DistStats,
+    simulator_delete_received_ms: DistStats,
+    /// A published snapshot shows the lease in `Settling`: the removal is recorded.
+    settlement_visible_ms: DistStats,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -706,9 +706,9 @@ impl AsyncColabProvider for BenchMockColabProvider {
 
 /// Times of one stop, in milliseconds.
 struct StopDispatch {
-    durable_commit: f64,
-    first_outbound: f64,
-    provider_response: f64,
+    stop_reply: f64,
+    simulator_delete_received: f64,
+    settlement_visible: f64,
 }
 
 /// One calibrated account with an active lease, then one stop through the real stop worker.
@@ -884,7 +884,7 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
         },
     )?;
     let client = socket.clone();
-    let (start, durable_commit, response) = tokio::task::spawn_blocking(move || {
+    let (start, stop_reply, response) = tokio::task::spawn_blocking(move || {
         let mut stream = UnixStream::connect(&client).map_err(|e| e.to_string())?;
         let start = Instant::now();
         stream.write_all(&frame).map_err(|e| e.to_string())?;
@@ -903,13 +903,13 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
         }
     })
     .await?;
-    let provider_response = start.elapsed();
+    let settlement_visible = start.elapsed();
     let delete = sim
         .requests_for(Route::DeleteRuntime)
         .into_iter()
         .next()
         .ok_or("no delete request reached the simulator")?;
-    let first_outbound = delete.received_at.saturating_duration_since(start);
+    let simulator_delete_received = delete.received_at.saturating_duration_since(start);
 
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
@@ -918,9 +918,9 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
     daemon.shutdown().await;
     let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
     Ok(StopDispatch {
-        durable_commit: ms(durable_commit),
-        first_outbound: ms(first_outbound),
-        provider_response: ms(provider_response),
+        stop_reply: ms(stop_reply),
+        simulator_delete_received: ms(simulator_delete_received),
+        settlement_visible: ms(settlement_visible),
     })
 }
 
@@ -934,9 +934,9 @@ async fn bench_m8_ipc_v4_stop(
     }
     let stats = |value: fn(&StopDispatch) -> f64| summarize(runs.iter().map(value).collect());
     Ok(StopDispatchReport {
-        durable_commit_ms: stats(|r| r.durable_commit),
-        first_outbound_bytes_ms: stats(|r| r.first_outbound),
-        provider_response_ms: stats(|r| r.provider_response),
+        stop_reply_ms: stats(|r| r.stop_reply),
+        simulator_delete_received_ms: stats(|r| r.simulator_delete_received),
+        settlement_visible_ms: stats(|r| r.settlement_visible),
     })
 }
 
@@ -1171,10 +1171,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let m8 = bench_m8_ipc_v4_stop(rt_dir.path()).await?;
     eprintln!(
-        "  M8 ipc_v4_stop              commit p50={:.2} ms | first bytes p50={:.2} ms | removal recorded p50={:.2} ms",
-        m8.durable_commit_ms.p50,
-        m8.first_outbound_bytes_ms.p50,
-        m8.provider_response_ms.p50
+        "  M8 ipc_v4_stop              reply p50={:.2} ms | delete received p50={:.2} ms | settling visible p50={:.2} ms",
+        m8.stop_reply_ms.p50,
+        m8.simulator_delete_received_ms.p50,
+        m8.settlement_visible_ms.p50
     );
 
     let m9_lag = bench_m9_settlement_unlock().await?;
