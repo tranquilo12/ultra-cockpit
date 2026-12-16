@@ -1,18 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use ultra_contract::{AccountProfileView, DEFAULT_PROFILE_ID, GateStatus, KillOutcome};
 use ultra_domain::{
-    Accelerator, AdmissionInput, AdmissionPolicy, BenchReceipt, DataTier, LeaseState, MicroUsd,
-    MilliCu, Provenance, Seconds, TaintLabel, admission::ActiveLeaseSummary,
-    admission::evaluate_admission,
+    Accelerator, AdmissionInput, AdmissionPolicy, BenchReceipt, DataTier, HardwareSpecKey,
+    LeaseState, MicroUsd, MilliCu, Provenance, Seconds, TaintLabel, admission::ActiveLeaseSummary,
+    admission::evaluate_admission, can_transition_to_voided, can_transition_with_latch,
 };
 
 use crate::{
     NewOutboxEffect, OutboxStatus, PendingOutboxItem, StoreError, append_audit_event,
     enqueue_effect, mark_effect_status,
+    migrations::{migrate, stored_ledger_kind},
     monitor::{auth_key, parse_auth_key},
-    verify_and_apply_migrations,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,17 +22,69 @@ pub enum OpenMode {
     ExistingOnly,
 }
 
+/// Permanent kind of a ledger, stored in `ledger_state.ledger_kind`.
+///
+/// Only a simulation ledger accepts the unverified admission and lease paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerKind {
+    Production,
+    Simulation,
+}
+
+impl LedgerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Simulation => "simulation",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "production" => Some(Self::Production),
+            "simulation" => Some(Self::Simulation),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LedgerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Placeholder subject for a simulation account that has no recorded Colab check.
+fn simulation_subject_id(profile_id: &str) -> String {
+    hex::encode(Sha256::digest(
+        format!("ultra-cockpit:simulation:{profile_id}").as_bytes(),
+    ))
+}
+
 /// Exclusive single-writer handle for `cockpit.db` (owned strictly by `ultra-daemon` or offline init/tests).
 pub struct LedgerWriter {
     pub(crate) conn: Connection,
     path: Option<PathBuf>,
     schema_version: i64,
+    ledger_kind: LedgerKind,
 }
 
 impl LedgerWriter {
+    /// Open a production ledger file.
     pub fn open_file(
         path: impl AsRef<Path>,
         mode: OpenMode,
+        now_wall_s: i64,
+    ) -> Result<Self, StoreError> {
+        Self::open_file_with_kind(path, mode, LedgerKind::Production, now_wall_s)
+    }
+
+    /// Open a ledger file of `kind`. A new file records `kind`; an existing file of another kind
+    /// is refused without a schema change.
+    pub fn open_file_with_kind(
+        path: impl AsRef<Path>,
+        mode: OpenMode,
+        kind: LedgerKind,
         now_wall_s: i64,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -44,25 +97,43 @@ impl LedgerWriter {
         if mode == OpenMode::CreateOrOpen {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let mut conn = Connection::open_with_flags(path, flags)?;
+        let conn = Connection::open_with_flags(path, flags)?;
         Self::configure_and_verify_pragmas(&conn, true)?;
-        let schema_version = verify_and_apply_migrations(&mut conn, now_wall_s)?;
-        Ok(Self {
-            conn,
-            path: Some(path.to_path_buf()),
-            schema_version,
-        })
+        Self::migrate_and_wrap(conn, Some(path.to_path_buf()), kind, now_wall_s)
     }
 
+    /// Open a new in-memory simulation ledger.
     pub fn open_in_memory(now_wall_s: i64) -> Result<Self, StoreError> {
-        let mut conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory()?;
         Self::configure_and_verify_pragmas(&conn, false)?;
-        let schema_version = verify_and_apply_migrations(&mut conn, now_wall_s)?;
-        Ok(Self {
-            conn,
-            path: None,
-            schema_version,
-        })
+        Self::migrate_and_wrap(conn, None, LedgerKind::Simulation, now_wall_s)
+    }
+
+    fn migrate_and_wrap(
+        mut conn: Connection,
+        path: Option<PathBuf>,
+        kind: LedgerKind,
+        now_wall_s: i64,
+    ) -> Result<Self, StoreError> {
+        let schema_version = migrate(&mut conn, now_wall_s, Some(kind))?;
+        // Read the stored kind again: the database, not the caller, is the authority.
+        match stored_ledger_kind(&conn)? {
+            Some(found) if found == kind => Ok(Self {
+                conn,
+                path,
+                schema_version,
+                ledger_kind: found,
+            }),
+            Some(found) => Err(StoreError::LedgerKindMismatch {
+                found,
+                requested: kind,
+            }),
+            None => Err(StoreError::Domain("ledger_state is not seeded".into())),
+        }
+    }
+
+    pub fn ledger_kind(&self) -> LedgerKind {
+        self.ledger_kind
     }
 
     fn configure_and_verify_pragmas(
@@ -90,6 +161,15 @@ impl LedgerWriter {
         conn.pragma_update(None, "recursive_triggers", "ON")?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
 
+        // FULL (2) holds for every transaction of this connection. No writer lowers it.
+        let sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        if sync != 2 {
+            return Err(StoreError::PragmaVerificationFailed {
+                pragma: "synchronous",
+                expected: "2",
+                actual: sync.to_string(),
+            });
+        }
         let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
         if fk != 1 {
             return Err(StoreError::PragmaVerificationFailed {
@@ -362,33 +442,28 @@ impl LedgerWriter {
         ok: bool,
         payload_json: &str,
     ) -> Result<String, StoreError> {
-        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        let res = (|| -> Result<String, StoreError> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let active_id: String = tx
-                .query_row(
-                    "SELECT profile_id FROM account_agy_cache WHERE is_active_cli_account = 1 LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-            tx.execute(
-                "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
-                 VALUES (?1, 1, ?2, ?3, ?4)
-                 ON CONFLICT(profile_id) DO UPDATE SET
-                     observed_wall_s = excluded.observed_wall_s,
-                     ok = excluded.ok,
-                     payload_json = excluded.payload_json",
-                params![&active_id, observed_wall_s.max(0), i64::from(ok), payload_json],
-            )?;
-            tx.commit()?;
-            Ok(active_id)
-        })();
-        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        res
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_id: String = tx
+            .query_row(
+                "SELECT profile_id FROM account_agy_cache WHERE is_active_cli_account = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+        tx.execute(
+            "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                 observed_wall_s = excluded.observed_wall_s,
+                 ok = excluded.ok,
+                 payload_json = excluded.payload_json",
+            params![&active_id, observed_wall_s.max(0), i64::from(ok), payload_json],
+        )?;
+        tx.commit()?;
+        Ok(active_id)
     }
 
     /// Store per-account GCP billing or Colab API service status cache row.
@@ -401,45 +476,40 @@ impl LedgerWriter {
         payload_json: &str,
         audit_note: Option<&str>,
     ) -> Result<(), StoreError> {
-        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        let res = (|| -> Result<(), StoreError> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO account_telemetry_cache(profile_id, source_key, observed_wall_s, ok, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, source_key) DO UPDATE SET
+                 observed_wall_s = excluded.observed_wall_s,
+                 ok = excluded.ok,
+                 payload_json = excluded.payload_json",
+            params![
+                profile_id,
+                source_key,
+                observed_wall_s.max(0),
+                i64::from(ok),
+                payload_json
+            ],
+        )?;
+        if profile_id == DEFAULT_PROFILE_ID {
             tx.execute(
-                "INSERT INTO account_telemetry_cache(profile_id, source_key, observed_wall_s, ok, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(profile_id, source_key) DO UPDATE SET
+                "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source_key) DO UPDATE SET
                      observed_wall_s = excluded.observed_wall_s,
                      ok = excluded.ok,
                      payload_json = excluded.payload_json",
-                params![
-                    profile_id,
-                    source_key,
-                    observed_wall_s.max(0),
-                    i64::from(ok),
-                    payload_json
-                ],
+                params![source_key, observed_wall_s.max(0), i64::from(ok), payload_json],
             )?;
-            if profile_id == DEFAULT_PROFILE_ID {
-                tx.execute(
-                    "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(source_key) DO UPDATE SET
-                         observed_wall_s = excluded.observed_wall_s,
-                         ok = excluded.ok,
-                         payload_json = excluded.payload_json",
-                    params![source_key, observed_wall_s.max(0), i64::from(ok), payload_json],
-                )?;
-            }
-            if let Some(note) = audit_note {
-                append_audit_event(&tx, observed_wall_s.max(0), if ok { "INFO" } else { "WARN" }, note)?;
-            }
-            tx.commit()?;
-            Ok(())
-        })();
-        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        res
+        }
+        if let Some(note) = audit_note {
+            append_audit_event(&tx, observed_wall_s.max(0), if ok { "INFO" } else { "WARN" }, note)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record a per-account verification gate (e.g. G1 teardown or G11 burn calibration).
@@ -535,7 +605,7 @@ impl LedgerWriter {
         replacing_lease_id: Option<&str>,
         now_wall_s: i64,
     ) -> Result<(Option<String>, ultra_domain::AdmissionDecision), StoreError> {
-        if self.path.is_some() {
+        if self.ledger_kind == LedgerKind::Production {
             return Err(StoreError::Domain(
                 "Runtime control requires verified lease evidence. Simulation only.".into(),
             ));
@@ -621,17 +691,32 @@ impl LedgerWriter {
 
         // Owner budget is pooled across accounts (Decision 2A).
         let reserved_by_owner: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(reserved_mcu), 0) FROM leases WHERE owner_id = ?1 AND state <> 'RELEASED'",
-            [owner_id], |row| row.get(0),
+            "SELECT COALESCE(SUM(reserved_mcu), 0) FROM leases
+             WHERE owner_id = ?1 AND state NOT IN ('RELEASED','VOIDED')",
+            [owner_id],
+            |row| row.get(0),
         )?;
-        // Safety floor, lane occupancy, and 18,000 mCU/h cap are isolated per account (Decision 2A).
+        // A simulation account has no verified Google subject until a check records one.
+        let subject: String = tx
+            .query_row(
+                "SELECT verified_subject_id FROM accounts WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .unwrap_or_else(|| simulation_subject_id(profile_id));
+
+        // Lane occupancy and the 18,000 mCU/h cap cover all accounts (Decision D6, Option 6A).
+        // The reservation and release cooldown stay with the balance that they draw on. A lease
+        // without a subject counts against every balance.
         let mut active_leases = Vec::new();
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT lease_id, lane, accelerator, state, rate_max_mcu_h, reserved_mcu, release_confirmed_wall_s
-                 FROM leases WHERE state <> 'RELEASED' AND profile_id = ?1",
+                "SELECT lease_id, lane, accelerator, state, rate_max_mcu_h, reserved_mcu,
+                        release_confirmed_wall_s,
+                        (profile_id = ?1 OR verified_subject_id IS NULL OR verified_subject_id = ?2)
+                 FROM leases WHERE state NOT IN ('RELEASED','VOIDED')",
             )?;
-            let rows = stmt.query_map(params![profile_id], |r| {
+            let rows = stmt.query_map(params![profile_id, &subject], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -640,10 +725,11 @@ impl LedgerWriter {
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, lane_s, acc_s, st_s, rate, res, rel) = row?;
+                let (id, lane_s, acc_s, st_s, rate, res, rel, shares_balance) = row?;
                 let lane = ultra_domain::LaneKind::parse(&lane_s)
                     .ok_or_else(|| StoreError::Domain(format!("invalid lane in db: {lane_s}")))?;
                 let acc = Accelerator::parse(&acc_s)
@@ -656,8 +742,8 @@ impl LedgerWriter {
                     accelerator: acc,
                     state: st,
                     rate_max_mcu_h: MilliCu(rate),
-                    reserved_mcu: MilliCu(res),
-                    release_confirmed_wall_s: rel,
+                    reserved_mcu: MilliCu(if shares_balance { res } else { 0 }),
+                    release_confirmed_wall_s: rel.filter(|_| shares_balance),
                 });
             }
         }
@@ -710,8 +796,9 @@ impl LedgerWriter {
         tx.execute(
             "INSERT INTO leases(
                 lease_id, idempotency_key, owner_id, lane, accelerator, state,
-                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+                verified_subject_id, hardware_key
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 lease_id,
                 idempotency_key,
@@ -725,6 +812,8 @@ impl LedgerWriter {
                 now_wall_s,
                 job_label,
                 profile_id,
+                &subject,
+                HardwareSpecKey::from_accelerator(accelerator).canonical_key(),
             ],
         )?;
 
@@ -772,7 +861,7 @@ impl LedgerWriter {
         wall_s: i64,
         note: &str,
     ) -> Result<(), StoreError> {
-        if self.path.is_some() {
+        if self.ledger_kind == LedgerKind::Production {
             return Err(StoreError::Domain(
                 "Runtime control requires verified lease evidence. Simulation only.".into(),
             ));
@@ -780,20 +869,37 @@ impl LedgerWriter {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current_s, lease_profile_id): (String, String) = tx
+        let (current_s, lease_profile_id, stop_requested_wall_s, quarantined): (
+            String,
+            String,
+            Option<i64>,
+            bool,
+        ) = tx
             .query_row(
-                "SELECT state, profile_id FROM leases WHERE lease_id = ?1",
+                "SELECT state, profile_id, stop_requested_wall_s, quarantined
+                 FROM leases WHERE lease_id = ?1",
                 params![lease_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|_| StoreError::LeaseNotFound(lease_id.to_string()))?;
         let current = LeaseState::parse(&current_s)
             .ok_or_else(|| StoreError::Domain(format!("unknown state {current_s}")))?;
-        if current != next && !current.can_transition_to(next) {
+        let (create_sent, create_refused) = crate::runtime_control::create_evidence(&tx, lease_id)?;
+        let latched = stop_requested_wall_s.is_some();
+        let allowed = if current == next {
+            !(latched && matches!(next, LeaseState::Starting | LeaseState::Active))
+        } else if next == LeaseState::Voided {
+            // The same predicate as the `cs_monotone` trigger.
+            !quarantined && can_transition_to_voided(current, create_sent, create_refused)
+        } else {
+            can_transition_with_latch(current, next, stop_requested_wall_s, create_sent)
+        };
+        if !allowed {
             return Err(StoreError::Domain(format!(
-                "illegal lease transition {} -> {}",
+                "illegal lease transition {} -> {}{}",
                 current.as_str(),
-                next.as_str()
+                next.as_str(),
+                if latched { " (stop latched)" } else { "" }
             )));
         }
 
@@ -850,6 +956,21 @@ impl LedgerWriter {
                 )?;
                 // Releasing a hold does not prove the amount consumed.
             }
+            LeaseState::StopRequested => {
+                tx.execute(
+                    "UPDATE leases SET state = 'STOP_REQUESTED',
+                            stop_requested_wall_s = COALESCE(stop_requested_wall_s, ?1)
+                     WHERE lease_id = ?2",
+                    params![wall_s, lease_id],
+                )?;
+            }
+            LeaseState::Voided => {
+                tx.execute(
+                    "UPDATE leases SET state = 'VOIDED' WHERE lease_id = ?1",
+                    params![lease_id],
+                )?;
+                crate::runtime_control::close_unsent_start(&tx, lease_id, wall_s)?;
+            }
             _ => {
                 tx.execute(
                     "UPDATE leases SET state = ?1 WHERE lease_id = ?2",
@@ -904,7 +1025,7 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
-        if self.path.is_some() {
+        if self.ledger_kind == LedgerKind::Production {
             return Err(StoreError::Domain("Runtime control is disabled".into()));
         }
         let tx = self
@@ -943,8 +1064,10 @@ impl LedgerWriter {
         let mut outbox_ids = Vec::new();
         for lid in &lease_ids {
             tx.execute(
-                "UPDATE leases SET state = 'STOP_REQUESTED' WHERE lease_id = ?1 AND state <> 'STOP_REQUESTED'",
-                params![lid],
+                "UPDATE leases SET state = 'STOP_REQUESTED',
+                        stop_requested_wall_s = COALESCE(stop_requested_wall_s, ?2)
+                 WHERE lease_id = ?1",
+                params![lid, wall_s],
             )?;
             let oid = enqueue_effect(
                 &tx,
@@ -1013,7 +1136,7 @@ impl LedgerWriter {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE ledger_state SET reconciliation_pending = CASE
-                WHEN EXISTS (SELECT 1 FROM leases WHERE state <> 'RELEASED') THEN 1
+                WHEN EXISTS (SELECT 1 FROM leases WHERE state NOT IN ('RELEASED','VOIDED')) THEN 1
                 ELSE reconciliation_pending END, boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
             params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
         )?;
@@ -1023,7 +1146,7 @@ impl LedgerWriter {
              WHERE EXISTS (
                  SELECT 1 FROM leases
                  WHERE leases.profile_id = account_ledger_state.profile_id
-                   AND leases.state <> 'RELEASED'
+                   AND leases.state NOT IN ('RELEASED','VOIDED')
              )",
             [],
         )?;
@@ -1106,21 +1229,15 @@ impl LedgerWriter {
         monotonic_ns: u64,
         wall_s: i64,
     ) -> Result<(), StoreError> {
-        // Routine heartbeat checkpoint uses WAL NORMAL sync; interruption/financial tx stay FULL.
-        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        let res = (|| -> Result<(), StoreError> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE ledger_state SET boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
-                params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })();
-        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        res
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE ledger_state SET boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
+            params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Return `(lease_id, release_confirmed_wall_s)` for all leases currently in `SETTLING`.
@@ -1146,7 +1263,7 @@ impl LedgerWriter {
         now_wall_s: i64,
         cooldown_s: u64,
     ) -> Result<Vec<String>, StoreError> {
-        if self.path.is_some() {
+        if self.ledger_kind == LedgerKind::Production {
             return Err(StoreError::Domain(
                 "Runtime control requires verified lease evidence. Simulation only.".into(),
             ));
@@ -1202,13 +1319,15 @@ impl LedgerWriter {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let unresolved: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM leases WHERE state IN ('UNKNOWN','STOP_REQUESTED')",
+            "SELECT COUNT(*) FROM leases
+             WHERE state IN ('UNKNOWN','STOP_REQUESTED')
+                OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED'))",
             [],
             |r| r.get(0),
         )?;
         if unresolved > 0 {
             return Err(StoreError::Domain(format!(
-                "cannot clear reconciliation while {unresolved} lease(s) remain UNKNOWN or STOP_REQUESTED"
+                "cannot clear reconciliation while {unresolved} lease(s) remain UNKNOWN, STOP_REQUESTED or quarantined"
             )));
         }
         tx.execute(
@@ -1250,7 +1369,7 @@ impl LedgerWriter {
         observed_wall_s: i64,
         oldest_tranche_age_days: u16,
     ) -> Result<(), StoreError> {
-        if self.path.is_some() {
+        if self.ledger_kind == LedgerKind::Production {
             return Err(StoreError::Domain(
                 "Runtime control requires verified lease evidence. Simulation only.".into(),
             ));
@@ -1566,34 +1685,29 @@ impl LedgerWriter {
         payload_json: &str,
         audit_note: Option<&str>,
     ) -> Result<(), StoreError> {
-        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        let res = (|| -> Result<(), StoreError> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(source_key) DO UPDATE SET
-                     observed_wall_s = excluded.observed_wall_s,
-                     ok = excluded.ok,
-                     payload_json = excluded.payload_json",
-            )?;
-            stmt.execute(params![
-                source_key,
-                observed_wall_s,
-                i64::from(ok),
-                payload_json
-            ])?;
-            drop(stmt);
-            if let Some(note) = audit_note {
-                append_audit_event(&tx, observed_wall_s, if ok { "INFO" } else { "WARN" }, note)?;
-            }
-            tx.commit()?;
-            Ok(())
-        })();
-        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        res
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source_key) DO UPDATE SET
+                 observed_wall_s = excluded.observed_wall_s,
+                 ok = excluded.ok,
+                 payload_json = excluded.payload_json",
+        )?;
+        stmt.execute(params![
+            source_key,
+            observed_wall_s,
+            i64::from(ok),
+            payload_json
+        ])?;
+        drop(stmt);
+        if let Some(note) = audit_note {
+            append_audit_event(&tx, observed_wall_s, if ok { "INFO" } else { "WARN" }, note)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upsert_telemetry_batch(
@@ -1603,44 +1717,34 @@ impl LedgerWriter {
         if items.is_empty() {
             return Ok(());
         }
-        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        let res = (|| -> Result<(), StoreError> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(source_key) DO UPDATE SET
-                         observed_wall_s = excluded.observed_wall_s,
-                         ok = excluded.ok,
-                         payload_json = excluded.payload_json",
-                )?;
-                for &(source_key, observed_wall_s, ok, payload_json, _) in items {
-                    stmt.execute(params![
-                        source_key,
-                        observed_wall_s,
-                        i64::from(ok),
-                        payload_json
-                    ])?;
-                }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source_key) DO UPDATE SET
+                     observed_wall_s = excluded.observed_wall_s,
+                     ok = excluded.ok,
+                     payload_json = excluded.payload_json",
+            )?;
+            for &(source_key, observed_wall_s, ok, payload_json, _) in items {
+                stmt.execute(params![
+                    source_key,
+                    observed_wall_s,
+                    i64::from(ok),
+                    payload_json
+                ])?;
             }
-            for &(_, observed_wall_s, ok, _, audit_note) in items {
-                if let Some(note) = audit_note {
-                    append_audit_event(
-                        &tx,
-                        observed_wall_s,
-                        if ok { "INFO" } else { "WARN" },
-                        note,
-                    )?;
-                }
+        }
+        for &(_, observed_wall_s, ok, _, audit_note) in items {
+            if let Some(note) = audit_note {
+                append_audit_event(&tx, observed_wall_s, if ok { "INFO" } else { "WARN" }, note)?;
             }
-            tx.commit()?;
-            Ok(())
-        })();
-        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        res
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn pending_outbox_items(&self, limit: usize) -> Result<Vec<PendingOutboxItem>, StoreError> {
@@ -1816,9 +1920,9 @@ impl LedgerWriter {
             )?;
         }
         tx.execute(
-            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label)
-             VALUES ('lease-aged-0', 'k-aged-0', 'TPSExperiments', 'GPU', 'G4', 'ACTIVE', 12880, 3600, 960, 16315, ?1, 'aged')",
-            params![base_wall_s],
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key)
+             VALUES ('lease-aged-0', 'k-aged-0', 'TPSExperiments', 'GPU', 'G4', 'ACTIVE', 12880, 3600, 960, 16315, ?1, 'aged', ?2, 'VARIANT_GPU/G4/SHAPE_STANDARD')",
+            params![base_wall_s, simulation_subject_id(DEFAULT_PROFILE_ID)],
         )?;
         for i in 0..500i64 {
             tx.execute(
@@ -1867,9 +1971,12 @@ mod tests {
         let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
         w.raw_connection().execute_batch(
             "INSERT INTO leases(lease_id,idempotency_key,owner_id,lane,accelerator,state,
-             rate_max_mcu_h,ttl_s,tail_s,reserved_mcu,created_wall_s,job_label) VALUES
-             ('gpu','x','TPSExperiments','GPU','G4','RESERVED',12880,3600,960,16315,1796000000,'first'),
-             ('tpu','y','TPSExperiments','TPU','TPU v5e-1','RESERVED',3554,3600,960,4502,1796000000,'second')"
+             rate_max_mcu_h,ttl_s,tail_s,reserved_mcu,created_wall_s,job_label,
+             verified_subject_id,hardware_key) VALUES
+             ('gpu','x','TPSExperiments','GPU','G4','RESERVED',12880,3600,960,16315,1796000000,'first',
+              printf('%064d', 0),'VARIANT_GPU/G4/SHAPE_STANDARD'),
+             ('tpu','y','TPSExperiments','TPU','TPU v5e-1','RESERVED',3554,3600,960,4502,1796000000,'second',
+              printf('%064d', 0),'VARIANT_TPU/V5E1/SHAPE_STANDARD')"
         ).unwrap();
         for ids in [
             vec![],
@@ -1908,55 +2015,64 @@ mod tests {
     #[test]
     fn ddl_core_invariants_and_no_delete_replace_guards() {
         let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
-        assert_eq!(w.schema_version(), 5);
+        assert_eq!(w.schema_version(), 6);
         pass_all_12_gates(&mut w, 1_796_000_000);
 
         // 1. P0-1 exact SQLite ceiling CHECK rejects 19,323 for (12880, 1, 5400)
         let under = w.raw_connection().execute(
-            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label) 
-             VALUES ('l-bad-ceil','k-bad-ceil','TPSExperiments','GPU','G4','RESERVED',12880,1,5400,19323,1796000000,'bad')",
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
+             VALUES ('l-bad-ceil','k-bad-ceil','TPSExperiments','GPU','G4','RESERVED',12880,1,5400,19323,1796000000,'bad', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
             [],
         );
         assert!(
-            under.is_err(),
+            under
+                .unwrap_err()
+                .to_string()
+                .contains("CHECK constraint failed"),
             "SQLite CHECK MUST reject truncated ceiling 19323"
         );
 
         // 2. Exact 19,324 passes CHECK
         w.raw_connection()
             .execute(
-                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label) 
-                 VALUES ('l-ok-ceil','k-ok-ceil','TPSExperiments','GPU','G4','RESERVED',12880,1,5400,19324,1796000000,'ok')",
+                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
+                 VALUES ('l-ok-ceil','k-ok-ceil','TPSExperiments','GPU','G4','RESERVED',12880,1,5400,19324,1796000000,'ok', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
                 [],
             )
             .unwrap();
 
         // 3. Unique partial index leases_one_active_per_lane blocks second GPU lease
         let dup_gpu = w.raw_connection().execute(
-            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label) 
-             VALUES ('l-gpu-2','k-gpu-2','TPSExperiments','GPU','L4','RESERVED',2588,600,960,1122,1796000000,'dup')",
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
+             VALUES ('l-gpu-2','k-gpu-2','TPSExperiments','GPU','L4','RESERVED',2588,600,960,1122,1796000000,'dup', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
             [],
         );
         assert!(
-            dup_gpu.is_err(),
+            dup_gpu
+                .unwrap_err()
+                .to_string()
+                .contains("UNIQUE constraint failed"),
             "leases_one_active_per_lane must block second active GPU"
         );
 
         // 4. Combined rate trigger blocks G4 (12880) + TPU v6e-1 (7004) = 19884 > 18000
         let over_rate = w.raw_connection().execute(
-            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label) 
-             VALUES ('l-tpu-v6e','k-tpu-v6e','TPSExperiments','TPU','TPU v6e-1','RESERVED',7004,600,960,3036,1796000000,'burst')",
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
+             VALUES ('l-tpu-v6e','k-tpu-v6e','TPSExperiments','TPU','TPU v6e-1','RESERVED',7004,600,960,3036,1796000000,'burst', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
             [],
         );
         assert!(
-            over_rate.is_err(),
+            over_rate
+                .unwrap_err()
+                .to_string()
+                .contains("combined surged rate"),
             "combined rate trigger must block 19884 > 18000"
         );
 
         // 5. INSERT OR REPLACE blocked by BEFORE DELETE trigger on leases
         let replace_attempt = w.raw_connection().execute(
-            "INSERT OR REPLACE INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label) 
-             VALUES ('l-ok-ceil','k-ok-ceil','TPSExperiments','GPU','G4','RELEASED',12880,1,5400,19324,1796000000,'hijack')",
+            "INSERT OR REPLACE INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
+             VALUES ('l-ok-ceil','k-ok-ceil','TPSExperiments','GPU','G4','RELEASED',12880,1,5400,19324,1796000000,'hijack', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
             [],
         );
         assert!(
@@ -2193,59 +2309,63 @@ mod tests {
         assert_eq!(accounts[1].keychain_service, "ultra-cockpit.colab");
         assert_eq!(accounts[1].keychain_account, "lsc");
 
-        // Independent per-account GPU lanes and 18,000 mCU/h triggers (Decision 2A).
+        // One GPU lane, one TPU lane and one 18,000 mCU/h cap over both accounts (D6, 6A).
         pass_all_12_gates(&mut w, t0);
         w.record_balance_refresh_for_account("per", MilliCu(1_400_000), t0, 10)
             .unwrap();
         w.record_balance_refresh_for_account("lsc", MilliCu(1_000_000), t0, 10)
             .unwrap();
-        let (l_per, dec_per) = w
-            .admit_lease_for_account(
+        let admit = |w: &mut LedgerWriter, profile: &str, id: &str, acc, wall_s| {
+            w.admit_lease_for_account(
                 &AdmissionPolicy::default(),
-                "per",
-                "idem-per-gpu",
-                "lease-per-gpu",
+                profile,
+                &format!("idem-{id}"),
+                id,
                 "TPSExperiments",
-                Accelerator::G4Blackwell,
+                acc,
                 Seconds(1_800),
                 None,
-                "per G4",
+                "multi-account",
                 None,
-                t0 + 1,
+                wall_s,
             )
-            .unwrap();
+            .unwrap()
+        };
+        let (l_per, dec_per) = admit(
+            &mut w,
+            "per",
+            "lease-per-gpu",
+            Accelerator::G4Blackwell,
+            t0 + 1,
+        );
         assert!(l_per.is_some() && dec_per.allowed);
 
-        // Same local owner can concurrently launch a second G4 on LSC (cross-account pool, independent GPU lane)!
-        let (l_lsc, dec_lsc) = w
-            .admit_lease_for_account(
-                &AdmissionPolicy::default(),
-                "lsc",
-                "idem-lsc-gpu",
-                "lease-lsc-gpu",
-                "TPSExperiments",
-                Accelerator::G4Blackwell,
-                Seconds(1_800),
-                None,
-                "lsc G4",
-                None,
-                t0 + 2,
-            )
-            .unwrap();
-        assert!(l_lsc.is_some() && dec_lsc.allowed);
-
-        // Second GPU or >18,000 mCU/h on LSC MUST still fail per-account SQLite trigger!
-        assert!(
-            w.raw_connection()
-                .execute(
-                    "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
-                     rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id)
-                     VALUES ('l-lsc-tpu','k-lsc-tpu','TPSExperiments','TPU','TPU v6e-1','RESERVED',
-                     7004,600,960,3036,1797000003,'over','lsc')",
-                    [],
-                )
-                .is_err()
+        // The second account gets a clean rejection, not a raw trigger error.
+        let (l_lsc, dec_lsc) = admit(
+            &mut w,
+            "lsc",
+            "lease-lsc-gpu",
+            Accelerator::G4Blackwell,
+            t0 + 2,
         );
+        assert!(l_lsc.is_none() && !dec_lsc.allowed);
+        assert!(
+            dec_lsc
+                .reasons
+                .iter()
+                .any(|r| matches!(r, ultra_domain::AdmissionBlockReason::LaneOccupied { .. }))
+        );
+        let (_, over) = admit(&mut w, "lsc", "lease-lsc-v6e", Accelerator::TpuV6e1, t0 + 3);
+        assert!(
+            over.reasons
+                .contains(&ultra_domain::AdmissionBlockReason::CombinedRateExceeded {
+                    combined_mcu_h: MilliCu(19_884),
+                    cap_mcu_h: MilliCu(18_000),
+                })
+        );
+        // 12,880 + 3,554 = 16,434 mCU/h fits under the global cap.
+        let (l_tpu, dec_tpu) = admit(&mut w, "lsc", "lease-lsc-tpu", Accelerator::TpuV5e1, t0 + 4);
+        assert!(l_tpu.is_some(), "{:?}", dec_tpu.reasons);
 
         // Independent $36.00 GCP ceiling per account ($72 total fleet).
         w.reserve_gcp_spend_for_account(
@@ -2347,8 +2467,8 @@ mod tests {
         assert_eq!(snap.allowances.gcp_active_cap_uusd, MicroUsd(72_000_000));
         assert_eq!(snap.allowances.flow_video_cap.0, 19_000);
         assert_eq!(snap.allowances.flow_music_cap.0, 58_000);
-        assert_eq!(snap.max_combined_rate_mcu_h, MilliCu(36_000));
-        assert_eq!(snap.combined_rate_mcu_h, MilliCu(25_760));
+        assert_eq!(snap.max_combined_rate_mcu_h, MilliCu(18_000));
+        assert_eq!(snap.combined_rate_mcu_h, MilliCu(16_434));
         // Inactive per agy snapshot was preserved!
         let per_agy = snap.accounts[0].agy.as_ref().unwrap();
         assert!(!per_agy.is_active_cli_account);

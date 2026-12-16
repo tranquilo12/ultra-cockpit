@@ -1,8 +1,11 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use ultra_domain::verified_rev21_plan;
 
-use crate::StoreError;
+use crate::{LedgerKind, StoreError, append_audit_event};
+
+/// Highest schema version that this build can read and write.
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 pub struct Migration {
     pub version: i64,
@@ -36,6 +39,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_multi_account",
         sql: include_str!("../migrations/0005_multi_account.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_runtime_control",
+        sql: include_str!("../migrations/0006_runtime_control.sql"),
+    },
 ];
 
 pub fn sha256_hex(content: &str) -> String {
@@ -44,11 +52,56 @@ pub fn sha256_hex(content: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Kind of an already seeded ledger, or `None` for a new database.
+///
+/// Every ledger from before schema version 6 is a production ledger.
+pub(crate) fn stored_ledger_kind(conn: &Connection) -> Result<Option<LedgerKind>, StoreError> {
+    let has_state: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_state {
+        return Ok(None);
+    }
+    let has_column: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ledger_state') WHERE name='ledger_kind')",
+        [],
+        |r| r.get(0),
+    )?;
+    let sql = if has_column {
+        "SELECT ledger_kind FROM ledger_state WHERE id = 1"
+    } else {
+        "SELECT 'production' FROM ledger_state WHERE id = 1"
+    };
+    let Some(text) = conn
+        .query_row(sql, [], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    LedgerKind::parse(&text)
+        .map(Some)
+        .ok_or_else(|| StoreError::Domain(format!("unknown ledger_kind in db: {text}")))
+}
+
 /// Apply all pending numbered migrations atomically, verify existing checksums,
 /// and seed the 13 Revision 2.1 owner budgets + singleton `ledger_state` if empty.
+/// A new ledger gets the production kind.
 pub fn verify_and_apply_migrations(
     conn: &mut Connection,
     now_wall_s: i64,
+) -> Result<i64, StoreError> {
+    migrate(conn, now_wall_s, None)
+}
+
+/// Same as [`verify_and_apply_migrations`], with the ledger kind that the caller requires.
+///
+/// Both refusals happen before the first change: a newer schema, and a ledger of another kind.
+pub(crate) fn migrate(
+    conn: &mut Connection,
+    now_wall_s: i64,
+    requested_kind: Option<LedgerKind>,
 ) -> Result<i64, StoreError> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
@@ -58,12 +111,29 @@ pub fn verify_and_apply_migrations(
 
     let mut applied: Vec<(i64, String, String)> = Vec::new();
     if has_table {
+        let found: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        if found > CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found,
+                max_supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
         let mut stmt = conn
             .prepare("SELECT version, name, sha256 FROM schema_migrations ORDER BY version ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         for row in rows {
             applied.push(row?);
         }
+    }
+
+    if let (Some(requested), Some(found)) = (requested_kind, stored_ledger_kind(conn)?)
+        && requested != found
+    {
+        return Err(StoreError::LedgerKindMismatch { found, requested });
     }
 
     for mig in MIGRATIONS {
@@ -84,6 +154,9 @@ pub fn verify_and_apply_migrations(
 
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(mig.sql)?;
+        if mig.version == 6 {
+            audit_quarantine(&tx, now_wall_s)?;
+        }
         tx.execute(
             "INSERT INTO schema_migrations(version, name, sha256, applied_wall_s) VALUES (?1, ?2, ?3, ?4)",
             params![mig.version, mig.name, expected, now_wall_s],
@@ -119,9 +192,12 @@ pub fn verify_and_apply_migrations(
                 id, observed_balance_mcu, balance_observed_wall_s, expiring_tranche_mcu, 
                 oldest_tranche_age_days, unsettled_delayed_charges_mcu, reconciliation_pending, 
                 last_release_confirmed_wall_s, boot_uuid, last_uptime_ns, last_monotonic_ns, 
-                last_wall_s, colab_socket_state, colab_socket_detail 
-             ) VALUES (1, 1000000, ?1, 0, 1, 0, 0, NULL, '', 0, 0, ?1, 'UNKNOWN', 'Not yet probed')",
-            params![now_wall_s],
+                last_wall_s, colab_socket_state, colab_socket_detail, ledger_kind 
+             ) VALUES (1, 1000000, ?1, 0, 1, 0, 0, NULL, '', 0, 0, ?1, 'UNKNOWN', 'Not yet probed', ?2)",
+            params![
+                now_wall_s,
+                requested_kind.unwrap_or(LedgerKind::Production).as_str()
+            ],
         )?;
         tx.execute(
             "UPDATE accounts SET created_wall_s = ?1 WHERE created_wall_s = 0",
@@ -144,4 +220,24 @@ pub fn verify_and_apply_migrations(
         |r| r.get(0),
     )?;
     Ok(latest)
+}
+
+/// Record why the upgrade set `reconciliation_pending`.
+fn audit_quarantine(tx: &Transaction<'_>, now_wall_s: i64) -> Result<(), StoreError> {
+    let quarantined: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM leases WHERE quarantined = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if quarantined > 0 {
+        append_audit_event(
+            tx,
+            now_wall_s.max(0),
+            "WARN",
+            &format!(
+                "Upgrade to schema v6 quarantined {quarantined} legacy lease(s); reconciliation is required"
+            ),
+        )?;
+    }
+    Ok(())
 }

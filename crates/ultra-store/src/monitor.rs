@@ -315,7 +315,17 @@ mod tests {
         }
         {
             let mut writer = LedgerWriter::open_file(&path, OpenMode::ExistingOnly, 10).unwrap();
-            assert_eq!(writer.schema_version(), 5);
+            assert_eq!(writer.schema_version(), 6);
+            let quarantined: (bool, bool) = writer
+                .raw_connection()
+                .query_row(
+                    "SELECT l.quarantined, s.reconciliation_pending
+                     FROM leases l, ledger_state s",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(quarantined, (true, true));
             let old = read_monitor(writer.raw_connection(), 10, 900, &[], true).unwrap();
             assert!(old.history.is_empty() && old.manual.is_none());
             writer.record_manual_balance(MilliCu(50), 10).unwrap();

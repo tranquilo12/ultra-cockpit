@@ -131,11 +131,11 @@ pub fn read_snapshot_with_in_memory_telemetry(
         let sql = if has_accounts_table {
             "SELECT lease_id, profile_id, owner_id, lane, accelerator, state, rate_max_mcu_h,
                     reserved_mcu, ttl_s, tail_s, created_wall_s, release_confirmed_wall_s, job_label
-             FROM leases WHERE state <> 'RELEASED' ORDER BY profile_id ASC, lane ASC, created_wall_s ASC"
+             FROM leases WHERE state NOT IN ('RELEASED','VOIDED') ORDER BY profile_id ASC, lane ASC, created_wall_s ASC"
         } else {
             "SELECT lease_id, 'per', owner_id, lane, accelerator, state, rate_max_mcu_h,
                     reserved_mcu, ttl_s, tail_s, created_wall_s, release_confirmed_wall_s, job_label
-             FROM leases WHERE state <> 'RELEASED' ORDER BY lane ASC, created_wall_s ASC"
+             FROM leases WHERE state NOT IN ('RELEASED','VOIDED') ORDER BY lane ASC, created_wall_s ASC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |r| {
@@ -711,6 +711,14 @@ pub fn read_snapshot_with_in_memory_telemetry(
     }
 
     let fleet_scale = distinct_enabled_count.max(1);
+    // Schema v6 triggers enforce one rate cap over all accounts (Decision D6, Option 6A). A
+    // ledger from before v6 still has one cap for each account.
+    let global_rate_cap: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ledger_state') WHERE name='cap_scope')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let rate_cap_scale = if global_rate_cap { 1 } else { fleet_scale };
     let coding_window_label = match agy_quota.as_ref() {
         Some(q) if q.ok => q.summary_label.clone(),
         Some(_) => "agy usage error (check System)".to_string(),
@@ -916,7 +924,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
             policy
                 .max_combined_rate_mcu_h
                 .0
-                .saturating_mul(fleet_scale),
+                .saturating_mul(rate_cap_scale),
         ),
         outbox_pending,
         settlement,

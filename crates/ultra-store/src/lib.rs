@@ -6,20 +6,26 @@ pub mod audit;
 pub mod migrations;
 mod monitor;
 pub mod outbox;
+pub mod runtime_control;
 pub mod snapshot;
 pub mod writer;
 
 use thiserror::Error;
 
 pub use audit::append_audit_event;
-pub use migrations::{MIGRATIONS, Migration, verify_and_apply_migrations};
+pub use migrations::{CURRENT_SCHEMA_VERSION, MIGRATIONS, Migration, verify_and_apply_migrations};
 pub use outbox::{
     NewOutboxEffect, OutboxStatus, PendingOutboxItem, enqueue_effect, mark_effect_status,
+};
+pub use runtime_control::{
+    CheckReliability, GateEvidenceRecord, NewApproval, ProviderOpKind, ProviderOpState,
+    ProviderOperationRecord, ResolutionBranch, SettlementOutcome, SettlementWindow,
+    TrustedGateSource, VerifiedColabReading, budget_period_utc,
 };
 pub use snapshot::{
     InMemoryTelemetry, LedgerReader, read_snapshot_with_in_memory_telemetry, search_rag_db,
 };
-pub use writer::{LedgerWriter, OpenMode};
+pub use writer::{LedgerKind, LedgerWriter, OpenMode};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -54,4 +60,13 @@ pub enum StoreError {
     OwnerNotFound(String),
     #[error("idempotency key conflict: {0}")]
     IdempotencyConflict(String),
+    #[error("ledger schema version {found} is newer than the supported version {max_supported}")]
+    UnsupportedSchemaVersion { found: i64, max_supported: i64 },
+    #[error(
+        "ledger kind mismatch: this is a {found} ledger, but a {requested} ledger was requested"
+    )]
+    LedgerKindMismatch {
+        found: LedgerKind,
+        requested: LedgerKind,
+    },
 }
