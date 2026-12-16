@@ -2228,3 +2228,60 @@ fn a_g4_failure_of_one_image_stays_beside_a_pass_of_another() {
     let g4 = snapshot.gates.iter().find(|g| g.gate_id == "G4").unwrap();
     assert_eq!(g4.status, GateStatus::Fail);
 }
+
+/// A successful check of `who` with this live rate and nothing listed.
+fn rated(wall_s: i64, who: char, rate_mcu_h: i64) -> ColabCheck {
+    let mut read = check(wall_s, Some(who), Some(1_400_000));
+    if let Some(reading) = read.reading.as_mut() {
+        reading.rate_mcu_h = MilliCu(rate_mcu_h);
+    }
+    read
+}
+
+fn live_rate(w: &LedgerWriter, who: char, own: i64, now: i64) -> i64 {
+    combined_live_rate_in(
+        w.raw_connection(),
+        &[],
+        Some(&subject(who)),
+        MilliCu(own),
+        now,
+    )
+    .unwrap()
+    .0
+}
+
+#[test]
+fn a_profile_of_the_same_google_account_never_lowers_the_live_rate() {
+    // Both profiles read in one second. The higher rate counts, whichever profile holds it.
+    for (per, lsc) in [(1_000, 17_000), (17_000, 1_000)] {
+        let mut w = simulation();
+        w.record_colab_check_for_profile("per", &rated(T0, 'a', per))
+            .unwrap();
+        w.record_colab_check_for_profile("lsc", &rated(T0, 'a', lsc))
+            .unwrap();
+        // Also the own rate of the requester is a floor.
+        for own in [per, lsc] {
+            assert_eq!(live_rate(&w, 'a', own, T0), 17_000, "{per} {lsc} {own}");
+        }
+    }
+    // A later, lower reading of the other profile does not lower the rate of the requester.
+    let mut w = simulation();
+    w.record_colab_check_for_profile("per", &rated(T0, 'a', 17_000))
+        .unwrap();
+    w.record_colab_check_for_profile("lsc", &rated(T0 + 1, 'a', 1_000))
+        .unwrap();
+    assert_eq!(live_rate(&w, 'a', 17_000, T0 + 2), 17_000);
+}
+
+#[test]
+fn a_failed_check_does_not_remove_the_burn_of_another_account() {
+    let mut w = simulation();
+    w.record_colab_check_for_profile("lsc", &rated(T0, 'b', 17_000))
+        .unwrap();
+    let mut failed = check(T0 + 600, Some('b'), None);
+    failed.issue = Some(ColabIssue::Timeout);
+    w.record_colab_check_for_profile("lsc", &failed).unwrap();
+    // The other account counts for 900 s after its last successful check.
+    assert_eq!(live_rate(&w, 'a', 1_000, T0 + 900), 18_000);
+    assert_eq!(live_rate(&w, 'a', 1_000, T0 + 901), 1_000);
+}

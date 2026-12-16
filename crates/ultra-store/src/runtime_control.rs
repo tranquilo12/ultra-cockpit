@@ -388,19 +388,50 @@ pub(crate) fn verified_reading_from(
     }))
 }
 
+/// How old a successful reading can be and still count against the global rate cap.
+const GLOBAL_RATE_READING_MAX_AGE_S: i64 = 900;
+
+/// The newest successful reading of a profile inside [`GLOBAL_RATE_READING_MAX_AGE_S`]. A failed
+/// check after it proves nothing about the runtimes, so it does not remove their burn.
+fn recent_successful_reading_in(
+    conn: &Connection,
+    profile_id: &str,
+    expected_subject_id: &str,
+    now_wall_s: i64,
+) -> Result<Option<VerifiedColabReading>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT checked_wall_s, payload FROM colab_checks
+         WHERE profile_id = ?1 AND account_id = ?2 AND success = 1
+           AND checked_wall_s >= ?3 AND checked_wall_s <= ?4
+         ORDER BY checked_wall_s DESC, seq DESC",
+    )?;
+    let mut rows = statement.query(params![
+        profile_id,
+        expected_subject_id,
+        now_wall_s.saturating_sub(GLOBAL_RATE_READING_MAX_AGE_S),
+        now_wall_s
+    ])?;
+    while let Some(row) = rows.next()? {
+        let payload: String = row.get(1)?;
+        if let Some(reading) = verified_reading_from(&payload, expected_subject_id, row.get(0)?)? {
+            return Ok(Some(reading));
+        }
+    }
+    Ok(None)
+}
+
 /// The live rate that admission judges when one cap holds for all accounts.
 ///
 /// The domain rule counts each active lease by its planned rate. It adds the live rate, less the
 /// planned rates of the requester's own active leases. So the burn that no active lease explains
-/// is summed here over each enabled Google account, from its newest fresh reading. Without such
-/// burn, the requester's own rate stays.
+/// is summed here over each enabled Google account. Without such burn, the requester's own rate
+/// stays. The rate of the requester's account is never below `own_rate`.
 fn combined_live_rate_in(
     conn: &Connection,
     leases: &[RuntimeLeaseSummary],
     subject: Option<&str>,
     own_rate: MilliCu,
     now_wall_s: i64,
-    max_age_s: u64,
 ) -> Result<MilliCu, StoreError> {
     let planned = |account: &str| {
         leases
@@ -413,27 +444,36 @@ fn combined_live_rate_in(
                 sum.saturating_add(lease.rate_max_mcu_h.0.max(0))
             })
     };
-    // Two profiles can be signed into one Google account. Count it one time.
-    let mut newest: HashMap<String, VerifiedColabReading> = HashMap::new();
+    // Two profiles can be signed into one Google account. Count it one time: the newest reading
+    // wins, and of two readings of one second the higher rate.
+    let mut newest: HashMap<String, (i64, i64)> = HashMap::new();
     let mut statement = conn.prepare_cached(
         "SELECT profile_id, verified_subject_id FROM accounts
-         WHERE enabled = 1 AND verified_subject_id IS NOT NULL",
+         WHERE enabled = 1 AND verified_subject_id IS NOT NULL
+         ORDER BY profile_id",
     )?;
     let accounts =
         statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in accounts {
         let (profile, account) = row?;
-        let Some(reading) = verified_reading_in(conn, &profile, &account, now_wall_s, max_age_s)?
+        let Some(reading) = recent_successful_reading_in(conn, &profile, &account, now_wall_s)?
         else {
             continue;
         };
-        let kept = newest.entry(account).or_insert(reading);
-        if reading.checked_wall_s > kept.checked_wall_s {
-            *kept = reading;
-        }
+        let seen = (reading.checked_wall_s, reading.rate_mcu_h.0);
+        let kept = newest.entry(account).or_insert(seen);
+        *kept = (*kept).max(seen);
     }
-    let unplanned = newest.iter().fold(0_i64, |sum, (account, reading)| {
-        sum.saturating_add(reading.rate_mcu_h.0.saturating_sub(planned(account)).max(0))
+    let mut rates: HashMap<String, i64> = newest
+        .into_iter()
+        .map(|(account, (_, rate))| (account, rate))
+        .collect();
+    if let Some(subject) = subject {
+        let rate = rates.entry(subject.to_string()).or_insert(0);
+        *rate = (*rate).max(own_rate.0);
+    }
+    let unplanned = rates.iter().fold(0_i64, |sum, (account, rate)| {
+        sum.saturating_add(rate.saturating_sub(planned(account)).max(0))
     });
     if unplanned == 0 {
         return Ok(own_rate);
@@ -2565,14 +2605,7 @@ impl LedgerWriter {
         };
         let own_rate = reading.map_or(MilliCu::ZERO, |r| r.rate_mcu_h);
         let live_rate = if cap_scope == CapScope::Global {
-            combined_live_rate_in(
-                &tx,
-                &leases,
-                subject.as_deref(),
-                own_rate,
-                now,
-                policy.max_balance_age_s.0,
-            )?
+            combined_live_rate_in(&tx, &leases, subject.as_deref(), own_rate, now)?
         } else {
             own_rate
         };
