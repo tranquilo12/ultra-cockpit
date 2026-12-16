@@ -1011,50 +1011,6 @@ final class CockpitStore {
             needsApproval: true, timeout: 10.0, read: acknowledged)
     }
 
-    // MARK: - Legacy diagnostic note (IPC v3; not used for v4 admission)
-
-    /// IPC v4 has no manual balance. Admission reads only the balance that Google reports.
-    func recordBalance(cuText: String, oldestAgeDays: UInt16 = 0) -> Bool {
-        let cleaned = cuText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let cu = Double(cleaned), cu.isFinite, cu >= 0,
-              let mcu = Int64(exactly: (cu * 1_000.0).rounded()) else {
-            showBanner("Enter a finite non-negative CU balance")
-            return false
-        }
-        let now = Int64(Date().timeIntervalSince1970)
-        let targetId = selectedAccount?.profile.profileId
-        let targetLabel = selectedAccount?.profile.shortCode
-        let client = ipcClient
-        isBusyAction = true
-        showBanner("Recording \(CockpitFormatters.cuShort(mcu)) CU balance…")
-        Task {
-            do {
-                let resp = try await Task.detached(priority: .userInitiated) {
-                    try client.sendCommand(
-                        .recordBalanceRefresh(
-                            accountId: targetId,
-                            balanceMcu: mcu,
-                            observedWallS: now,
-                            oldestTrancheAgeDays: oldestAgeDays
-                        ),
-                        timeoutSec: 5.0
-                    )
-                }.value
-                isBusyAction = false
-                if resp.ok {
-                    let prefix = targetLabel.map { "\($0) manual" } ?? "Manual entry"
-                    showBanner("\(prefix) note saved · \(ColabMonitor.units(mcu)) CU · not used for admission")
-                } else if case .error(_, let msg) = resp.payload {
-                    showBanner("Record failed: \(msg)")
-                }
-            } catch {
-                isBusyAction = false
-                showBanner("Record failed: \(error.localizedDescription)")
-            }
-        }
-        return true
-    }
-
     func startDaemon() {
         showBanner("Starting ultra-daemon…")
         Task {

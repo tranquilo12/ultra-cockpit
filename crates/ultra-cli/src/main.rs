@@ -3,7 +3,7 @@
 //! Architecture:
 //! - Fast `<2 ms` startup: links ZERO HTTP server (`axum`/`hyper`) dependencies.
 //! - Mutations flow strictly to `ultra-daemon` over private Unix-domain socket IPC (`0700` dir)
-//!   with IPC v4. Only `record-balance` stays on v3, because v4 has no manual balance note.
+//!   with signed IPC v4. Manual balance entry is retired in Release 2.0.
 //! - The CLI sends no human-gated request: that needs the menu bar app and Touch ID.
 //! - Explicit `--offline-ro` diagnostic mode reads `cockpit.db` strictly in `SQLITE_OPEN_READ_ONLY`.
 //! - `ultra demo` runs the verified offline acceptance proof (rejected unsafe leases + recovered
@@ -18,10 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ultra_contract::{
-    AccountProfileView, CockpitSnapshot, GateStatus, IPC_MAGIC, IpcEnvelope, IpcRequest,
-    IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
-    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeLeaseRequest,
-    decode_postcard_payload, encode_postcard_frame,
+    AccountProfileView, CockpitSnapshot, GateStatus, IPC_MAGIC, MAX_IPC_FRAME_BYTES,
+    PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest, PublicIpcResponse,
+    RuntimeLeaseRequest, decode_postcard_payload, encode_postcard_frame,
     shm::{StatusShmCopy, StatusShmReader},
 };
 use ultra_domain::{
@@ -159,15 +158,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Save a manual CU note. It cannot authorize a runtime or settle a charge.
-    RecordBalance {
-        cu: f64,
-        /// Target account alias, short code, or profile ID (default: per).
-        #[arg(long)]
-        account: Option<String>,
-        #[arg(long, default_value_t = 0, hide = true)]
-        oldest_age_days: u16,
-    },
+    /// Retired in Release 2.0 (admission uses direct colab_checks).
+    #[command(hide = true)]
+    RecordBalance(Ignored),
     /// Record Flow Video/Music credit consumption in `cockpit.db` via `ultra-daemon`.
     RecordFlow {
         #[arg(long)]
@@ -465,22 +458,6 @@ fn send_v4(
         return Err("ultra-daemon does not speak IPC v4. Install the matching release.".into());
     }
     decode_postcard_payload(&payload)
-}
-
-/// IPC v3, only for the manual balance note, which v4 does not have.
-fn send_v3(sock: &Path, request: IpcRequest) -> Result<IpcResponse, String> {
-    let envelope = IpcEnvelope {
-        protocol_version: PROTOCOL_VERSION,
-        idempotency_key: format!("cli-{}", Uuid::new_v4()),
-        caller: "ultra-cli".to_string(),
-        request,
-    };
-    match exchange(sock, &encode_postcard_frame(&envelope)?, SHORT)? {
-        Reply::Postcard(payload) => decode_postcard_payload(&payload),
-        Reply::Json(line) => {
-            serde_json::from_slice(&line).map_err(|e| format!("invalid daemon response: {e}"))
-        }
-    }
 }
 
 /// What the person can do about a refusal of the socket server.
@@ -811,32 +788,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::RecordBalance {
-            cu,
-            account,
-            oldest_age_days,
-        } => {
-            if !cu.is_finite() || cu < 0.0 || cu * 1000.0 >= i64::MAX as f64 {
-                return Err("CU balance must be a finite non-negative number".into());
-            }
-            let account_id = match account {
-                Some(ref raw) => Some(resolve_account_id(&sock, &db, raw)?),
-                None => None,
-            };
-            let balance_mcu = MilliCu((cu * 1_000.0).round() as i64);
-            let resp = send_v3(
-                &sock,
-                IpcRequest::RecordBalanceRefresh {
-                    account_id,
-                    balance_mcu,
-                    observed_wall_s: now_wall_s(),
-                    oldest_tranche_age_days: oldest_age_days,
-                },
-            )?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if !resp.ok {
-                std::process::exit(1);
-            }
+        Commands::RecordBalance(_) => {
+            eprintln!(
+                "Manual balance entry is retired in Release 2.0. Admission uses direct colab_checks via 'ultra sync' or 'ultra refresh-colab'."
+            );
+            std::process::exit(1);
         }
         Commands::RecordFlow {
             owner,

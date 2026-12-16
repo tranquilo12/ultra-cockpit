@@ -8,9 +8,9 @@
 //! - v4 (`PublicIpcEnvelope`): the trust tier of each request selects the checks. Emergency stops
 //!   and reads need only the same user. Other requests need a signed client, and human-gated
 //!   requests need the menu bar app and a fresh proof of approval.
-//! - v3 (`IpcEnvelope`): for clients that did not change over. It has no trust tiers. The daemon
-//!   actor refuses v3 runtime mutations on a production ledger, but the other v3 writes stay open
-//!   to each process of the same user until v3 writes are removed.
+//! - v3 (`IpcEnvelope`): read-only compatibility (`Ping`, `GetSnapshot`, `Subscribe`,
+//!   `RunDoctor`, `RunLocalProbes`, `Search`). Write requests are disabled with
+//!   `v3_write_disabled` now that `ultra` and `UltraCockpit` speak signed IPC v4.
 //!
 //! Plus persistent push `Subscribe { since_seq }` streams driven directly by `ArcSwap` sequence
 //! changes.
@@ -591,6 +591,15 @@ async fn handle_client(
                         send(&mut writer, &bundle.ipc_snapshot_postcard).await?;
                         continue;
                     }
+                    if !is_v3_read_only(&envelope.request) {
+                        let error = v3_error(
+                            envelope.idempotency_key,
+                            "v3_write_disabled",
+                            "IPC v3 write requests are disabled. Use signed IPC v4.".into(),
+                        );
+                        reply_v3(&mut writer, error, is_postcard).await?;
+                        continue;
+                    }
                 }
                 let response = daemon.dispatch(*envelope).await;
                 reply_v3(&mut writer, response, is_postcard).await?;
@@ -620,6 +629,35 @@ async fn handle_client(
         }
     }
     Ok(())
+}
+
+/// Exhaustive v3 socket allowlist so new `IpcRequest` variants fail closed unless listed.
+const fn is_v3_read_only(request: &IpcRequest) -> bool {
+    match request {
+        IpcRequest::Ping
+        | IpcRequest::GetSnapshot
+        | IpcRequest::Subscribe { .. }
+        | IpcRequest::RunDoctor
+        | IpcRequest::RunLocalProbes
+        | IpcRequest::Search { .. } => true,
+        IpcRequest::RequestLease { .. }
+        | IpcRequest::RequestStop { .. }
+        | IpcRequest::StopTargets { .. }
+        | IpcRequest::ConfirmRelease { .. }
+        | IpcRequest::FinalizeSettlement { .. }
+        | IpcRequest::ClearReconciliation { .. }
+        | IpcRequest::RecordBalanceRefresh { .. }
+        | IpcRequest::RecordGate { .. }
+        | IpcRequest::TriggerReconcile
+        | IpcRequest::SyncTelemetry
+        | IpcRequest::SyncTelemetryWait
+        | IpcRequest::RecordFlowUsage { .. }
+        | IpcRequest::RecordGcpSpend { .. }
+        | IpcRequest::RefreshColab
+        | IpcRequest::RefreshColabAccount { .. }
+        | IpcRequest::UpsertAccount { .. }
+        | IpcRequest::SetActiveAgyAccount { .. } => false,
+    }
 }
 
 #[cfg(test)]

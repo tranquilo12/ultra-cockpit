@@ -9,8 +9,6 @@ struct PopoverView: View {
     var onOpenControlCentre: (() -> Void)? = nil
     var onContentSizeChange: ((CGSize) -> Void)? = nil
 
-    @State private var showBalanceEditor: Bool = false
-    @State private var balanceCuInput: String = ""
     @State private var selectedCheckId: String? = nil
     @State private var showColabDrills: Bool = false
     @State private var hoveredAccountId: String? = nil
@@ -51,19 +49,10 @@ struct PopoverView: View {
         .background(Color.clear)
         .onChange(of: store.isPopoverOpen) { _, open in
             if !open {
-                showBalanceEditor = false
                 selectedCheckId = nil
                 showColabDrills = false
                 frozenStopAll = nil
             }
-        }
-        .onChange(of: store.selectedAccountId) { _, _ in
-            if showBalanceEditor {
-                withAnimation(HudMotion.expand) {
-                    showBalanceEditor = false
-                }
-            }
-            balanceCuInput = ""
         }
     }
 
@@ -706,17 +695,6 @@ struct PopoverView: View {
                     ) {
                         store.syncTelemetry(colabOnly: true)
                     }
-                    if !isFleetMulti {
-                        QuietCapsuleButton(
-                            title: showBalanceEditor ? "Close" : "Manual",
-                            help: "Legacy diagnostic note. Not used for v4 admission."
-                        ) {
-                            balanceCuInput = singleMonitor?.manual.map { ColabMonitor.units($0.balanceMcu) } ?? ""
-                            withAnimation(HudMotion.expand) {
-                                showBalanceEditor.toggle()
-                            }
-                        }
-                    }
                 }
             }
 
@@ -756,31 +734,6 @@ struct PopoverView: View {
                 }
             }
             .clipped()
-
-            if !isFleetMulti {
-                AccordionReveal(isExpanded: showBalanceEditor) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Legacy diagnostic note · not used for launch admission")
-                            .font(.system(size: 11))
-                            .foregroundStyle(HudInk.muted(colorScheme))
-                        HStack(spacing: 6) {
-                            TextField("Note balance in CU", text: $balanceCuInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 12, design: .monospaced))
-                                .accessibilityLabel("Legacy balance note in compute units")
-                            QuietCapsuleButton(title: "Save note", help: "Save a legacy diagnostic note") {
-                                if store.recordBalance(cuText: balanceCuInput) {
-                                    withAnimation(HudMotion.expand) {
-                                        showBalanceEditor = false
-                                    }
-                                    balanceCuInput = ""
-                                }
-                            }
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
         }
     }
 

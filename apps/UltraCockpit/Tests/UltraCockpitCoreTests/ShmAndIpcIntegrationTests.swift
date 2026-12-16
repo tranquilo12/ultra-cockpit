@@ -182,10 +182,11 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
 
         // 2. Verify persistent Subscribe stream receives initial snapshot + pushed update on mutation
         let initialExp = expectation(description: "Initial Subscribe snapshot")
-        let pushExp = expectation(description: "Pushed snapshot after RecordBalanceRefresh")
+        let pushExp = expectation(description: "Pushed snapshot after IPC v4 RunDoctor")
         final class PushBox: @unchecked Sendable {
             private let lock = NSLock()
             var receivedSeqs: [UInt64] = []
+            private var initialSeq: UInt64? = nil
             private var didFulfillInitial = false
             private var didFulfillPush = false
 
@@ -196,10 +197,11 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
                 let fireInitial = !didFulfillInitial
                 if fireInitial {
                     didFulfillInitial = true
+                    initialSeq = snap.snapshotSeq
                 }
                 let firePush = !didFulfillPush
-                    && !snap.allowances.colabBalanceRecorded
-                    && snap.colabApi?.monitor?.manual?.balanceMcu == 750_000
+                    && didFulfillInitial
+                    && snap.snapshotSeq > (initialSeq ?? .max)
                 if firePush {
                     didFulfillPush = true
                 }
@@ -232,37 +234,44 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
 
         wait(for: [initialExp], timeout: 3.0)
 
-        // Trigger RecordBalanceRefresh over a separate one-shot UDS command
+        // Trigger a read-only IPC v4 RunDoctor over a separate UDS command to push a new snapshot,
+        // and confirm all legacy v3 mutating requests are refused on the socket.
         let client = UnixIpcClient(socketPath: sockPath)
-        let ack = try client.sendCommand(
-            .recordBalanceRefresh(
-                balanceMcu: 750_000,
-                observedWallS: Int64(Date().timeIntervalSince1970),
-                oldestTrancheAgeDays: 12
-            )
-        )
-        XCTAssertTrue(ack.ok)
+        let doctorResp = try client.sendCommandV4(.runDoctor)
+        XCTAssertTrue(doctorResp.ok)
+        if case .snapshot(let docSnap) = doctorResp.payload {
+            XCTAssertEqual(docSnap.accounts.count, 2)
+            XCTAssertEqual(docSnap.accounts[0].profile.alias, "Personal")
+            XCTAssertEqual(docSnap.accounts[1].profile.alias, "LSC")
+        } else {
+            XCTFail("Expected Snapshot response from v4 RunDoctor")
+        }
 
         wait(for: [pushExp], timeout: 3.0)
 
         XCTAssertGreaterThanOrEqual(box.count(), 2)
-        let setAgyResp = try client.sendCommand(.setActiveAgyAccount(profileId: "lsc"))
-        XCTAssertTrue(setAgyResp.ok)
-        if case .snapshot(let agySnap) = setAgyResp.payload {
-            XCTAssertEqual(agySnap.protocolVersion, 3)
-            XCTAssertEqual(agySnap.accounts.count, 2)
-            XCTAssertEqual(agySnap.accounts[0].profile.alias, "Personal")
-            XCTAssertEqual(agySnap.accounts[0].agy?.isActiveCliAccount, false)
-            XCTAssertEqual(agySnap.accounts[1].profile.alias, "LSC")
-            XCTAssertEqual(agySnap.accounts[1].agy?.isActiveCliAccount, true)
-        } else {
-            XCTFail("Expected Snapshot response from SetActiveAgyAccount")
+        let v3WriteReqs: [IpcRequest] = [
+            .recordBalanceRefresh(
+                balanceMcu: 750_000,
+                observedWallS: Int64(Date().timeIntervalSince1970),
+                oldestTrancheAgeDays: 12
+            ),
+            .setActiveAgyAccount(profileId: "lsc"),
+            .refreshColab,
+            .requestStop(leaseId: nil, reason: "test"),
+            .confirmRelease(leaseId: "external", confirmedWallS: 1),
+            .finalizeSettlement(leaseId: "external"),
+            .clearReconciliation(note: "test"),
+        ]
+        for req in v3WriteReqs {
+            let resp = try client.sendCommand(req)
+            XCTAssertFalse(resp.ok)
+            guard case .error(let code, _) = resp.payload else {
+                XCTFail("Expected v3_write_disabled error, got \(resp.payload)")
+                continue
+            }
+            XCTAssertEqual(code, "v3_write_disabled")
         }
-        XCTAssertFalse(try client.sendCommand(.refreshColab).ok)
-        XCTAssertFalse(try client.sendCommand(.requestStop(leaseId: nil, reason: "test")).ok)
-        XCTAssertFalse(try client.sendCommand(.confirmRelease(leaseId: "external", confirmedWallS: 1)).ok)
-        XCTAssertFalse(try client.sendCommand(.finalizeSettlement(leaseId: "external")).ok)
-        XCTAssertFalse(try client.sendCommand(.clearReconciliation(note: "test")).ok)
         let afterCommands = try XCTUnwrap(shmClient.readConsistent())
         XCTAssertFalse(afterCommands.colabBalanceRecorded)
         XCTAssertEqual(afterCommands.daemonInstanceId, liveInstanceId)
@@ -330,6 +339,7 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             private var firedInitial = false
             private var firedDisconnect = false
             private var firedReconnect = false
+            private var reconnectSeq: UInt64? = nil
             private var firedRecorded = false
 
             func onSnap(_ snap: CockpitSnapshot) -> (initial: Bool, reconn: Bool, recorded: Bool) {
@@ -343,12 +353,13 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
                     snapshotsAfterDisconnect += 1
                     if !firedReconnect {
                         firedReconnect = true
+                        reconnectSeq = snap.snapshotSeq
                         reconn = true
                     }
                 }
 
                 var recorded = false
-                if sawDisconnect && !snap.allowances.colabBalanceRecorded && snap.colabApi?.monitor?.manual?.balanceMcu == 650_000 && !firedRecorded {
+                if sawDisconnect, let rSeq = reconnectSeq, snap.snapshotSeq > rSeq, !firedRecorded {
                     firedRecorded = true
                     recorded = true
                 }
@@ -425,14 +436,8 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
         XCTAssertEqual(secondStart.ledgerAgeKnown, false)
 
         let client = UnixIpcClient(socketPath: sockPath)
-        let ack = try client.sendCommand(
-            .recordBalanceRefresh(
-                balanceMcu: 650_000,
-                observedWallS: Int64(Date().timeIntervalSince1970),
-                oldestTrancheAgeDays: 5
-            )
-        )
-        XCTAssertTrue(ack.ok)
+        let doctorResp = try client.sendCommandV4(.runDoctor)
+        XCTAssertTrue(doctorResp.ok)
         wait(for: [pushExp], timeout: 3.0)
 
         subscriber.stop()

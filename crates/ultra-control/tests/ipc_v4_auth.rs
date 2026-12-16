@@ -20,16 +20,16 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use ultra_contract::{
-    HumanAuthProof, IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest, PublicIpcResponse,
-    decode_postcard_payload, encode_postcard_frame,
+    ColabAuth, GateStatus, HumanAuthProof, IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest,
+    IpcResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload,
+    PublicIpcRequest, PublicIpcResponse, decode_postcard_payload, encode_postcard_frame,
 };
 use ultra_control::ipc::{serve_unix_ipc, serve_unix_ipc_with_verifier};
 use ultra_control::peer_auth::{
     AuditToken, MacOsPeerVerifier, PeerAuthError, PeerVerifier, SignedPeer, check_requirement,
 };
 use ultra_control::runtime::{DaemonHandle, RuntimeServices};
-use ultra_domain::AdmissionPolicy;
+use ultra_domain::{Accelerator, AdmissionPolicy, MicroUsd, MilliCu, Seconds};
 use ultra_engine::{CockpitEngine, SystemClockSource};
 use ultra_store::{LedgerKind, LedgerWriter, OpenMode};
 use uuid::Uuid;
@@ -547,4 +547,130 @@ async fn a_v4_subscription_pushes_each_new_snapshot() {
     assert_eq!(server.outcome(usage, None).await, "ok");
     assert!(sequence(read_json(&mut json).await) > first_json);
     assert!(sequence(read_postcard(&mut postcard).await) > first_postcard);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_mutating_requests_are_refused_on_the_socket() {
+    let server = Server::start(Some(MockVerifier::new(Signature::Menubar))).await;
+
+    let read_requests = [
+        IpcRequest::Ping,
+        IpcRequest::GetSnapshot,
+        IpcRequest::Search {
+            query: "ultra".into(),
+            limit: 5,
+        },
+    ];
+    for req in read_requests {
+        let envelope = IpcEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            idempotency_key: "v3-ro".into(),
+            caller: "test".into(),
+            request: req,
+        };
+        let by_json: IpcResponse = json_call(&server.socket, &envelope).await;
+        let by_postcard: IpcResponse = postcard_call(&server.socket, &envelope).await;
+        assert!(by_json.ok);
+        assert!(by_postcard.ok);
+    }
+
+    let write_requests = [
+        IpcRequest::RequestLease {
+            account_id: Some("per".into()),
+            owner_id: OWNER.into(),
+            accelerator: Accelerator::L4Ada,
+            ttl_s: Seconds(60),
+            tail_s: None,
+            job_label: "v3-bypass".into(),
+            replacing_lease_id: None,
+        },
+        IpcRequest::RequestStop {
+            lease_id: None,
+            reason: "v3-stop".into(),
+        },
+        IpcRequest::StopTargets {
+            lease_ids: vec!["lease-1".into()],
+            reason: "v3-stop".into(),
+        },
+        IpcRequest::ConfirmRelease {
+            lease_id: "lease-1".into(),
+            confirmed_wall_s: T0,
+        },
+        IpcRequest::FinalizeSettlement {
+            lease_id: "lease-1".into(),
+        },
+        IpcRequest::ClearReconciliation {
+            note: "v3-clear".into(),
+        },
+        IpcRequest::RecordBalanceRefresh {
+            account_id: Some("per".into()),
+            balance_mcu: MilliCu(750_000),
+            observed_wall_s: T0,
+            oldest_tranche_age_days: 1,
+        },
+        IpcRequest::RecordGate {
+            gate_id: "G1".into(),
+            status: GateStatus::Pass,
+            evidence_summary: "spoof".into(),
+            detail: "spoof".into(),
+        },
+        IpcRequest::TriggerReconcile,
+        IpcRequest::SyncTelemetry,
+        IpcRequest::SyncTelemetryWait,
+        IpcRequest::RecordFlowUsage {
+            owner_id: OWNER.into(),
+            video_delta: 1,
+            music_delta: 0,
+            note: "spoof".into(),
+        },
+        IpcRequest::RecordGcpSpend {
+            account_id: Some("per".into()),
+            owner_id: OWNER.into(),
+            project_id: "proj".into(),
+            route: "test".into(),
+            cost_uusd: MicroUsd(1),
+        },
+        IpcRequest::RefreshColab,
+        IpcRequest::RefreshColabAccount {
+            profile_id: "per".into(),
+        },
+        IpcRequest::UpsertAccount {
+            profile_id: "rogue".into(),
+            alias: "Rogue".into(),
+            short_code: "RG".into(),
+            colab_auth: ColabAuth::Oauth,
+            keychain_service: "svc".into(),
+            keychain_account: "acct".into(),
+            gcp_project_id: None,
+            bq_billing_table: None,
+            gcloud_config: None,
+            adc_credentials_path: None,
+            enabled: true,
+        },
+        IpcRequest::SetActiveAgyAccount {
+            profile_id: "lsc".into(),
+        },
+    ];
+
+    for req in write_requests {
+        let envelope = IpcEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            idempotency_key: "v3-wr".into(),
+            caller: "test".into(),
+            request: req,
+        };
+        let by_json: IpcResponse = json_call(&server.socket, &envelope).await;
+        let by_postcard: IpcResponse = postcard_call(&server.socket, &envelope).await;
+        for response in [by_json, by_postcard] {
+            assert!(!response.ok);
+            assert_eq!(response.idempotency_key, "v3-wr");
+            assert!(
+                matches!(
+                    response.payload,
+                    IpcPayload::Error { ref code, .. } if code == "v3_write_disabled"
+                ),
+                "{response:?}"
+            );
+        }
+    }
 }
