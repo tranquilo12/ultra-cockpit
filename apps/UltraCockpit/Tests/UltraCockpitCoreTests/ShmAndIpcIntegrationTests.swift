@@ -1,0 +1,396 @@
+import CUltraShm
+import Darwin
+import XCTest
+@testable import UltraCockpitCore
+
+final class ShmAndIpcIntegrationTests: XCTestCase {
+    func testStatusShmClientReadsConsistentAndRejectsOddSeqlock() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ultra-shm-swift-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let shmPath = dir.appendingPathComponent("status.shm").path
+        let fd = Darwin.open(shmPath, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        XCTAssertEqual(Darwin.ftruncate(fd, off_t(ULTRA_SHM_PAGE_BYTES)), 0)
+
+        let mapped = mmap(nil, Int(ULTRA_SHM_PAGE_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        XCTAssertNotEqual(mapped, MAP_FAILED)
+        defer { munmap(mapped, Int(ULTRA_SHM_PAGE_BYTES)) }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let perSlot = UltraAccountShmCopy(
+            colab_available_mcu: 1_400_000,
+            live_rate_mcu_h: 0,
+            observed_wall_s: now,
+            short_code: (UInt8(ascii: "P"), UInt8(ascii: "E"), UInt8(ascii: "R"), 0),
+            balance_recorded: 1,
+            stale: 0,
+            active_assignments: 0,
+            flags: UInt8(ULTRA_SHM_ACCOUNT_FLAG_ENABLED)
+        )
+        let lscSlot = UltraAccountShmCopy(
+            colab_available_mcu: 1_000_000,
+            live_rate_mcu_h: 12_880,
+            observed_wall_s: now,
+            short_code: (UInt8(ascii: "L"), UInt8(ascii: "S"), UInt8(ascii: "C"), 0),
+            balance_recorded: 1,
+            stale: 0,
+            active_assignments: 1,
+            flags: UInt8(ULTRA_SHM_ACCOUNT_FLAG_ENABLED)
+        )
+        let emptySlot = UltraAccountShmCopy()
+        var copy = UltraShmCopy(
+            daemon_pid: UInt32(getpid()),
+            snapshot_seq: 99,
+            captured_wall_s: now,
+            ledger_age_s: 3,
+            combined_rate_mcu_h: 12_880,
+            max_combined_rate_mcu_h: 36_000,
+            colab_available_mcu: 2_400_000,
+            colab_floor_mcu: 160_000,
+            gcp_spent_uusd: 1_303_715,
+            gcp_hourly_uusd: 25_000,
+            admission_state: 0,
+            reconciliation_pending: 0,
+            colab_balance_recorded: 1,
+            colab_socket_evidence: 0,
+            active_lease_count: 1,
+            outbox_pending_count: 0,
+            account_count: 2,
+            accounts: (perSlot, lscSlot, emptySlot, emptySlot)
+        )
+
+        // Odd seqlock simulates in-flight writer -> reader must reject
+        ultra_shm_write_test_page(mapped, &copy, 13)
+        let reader = StatusShmClient(path: shmPath)
+        XCTAssertNil(reader.readConsistent())
+
+        // Even seqlock -> exact match
+        ultra_shm_write_test_page(mapped, &copy, 14)
+        let got = reader.readConsistent()
+        XCTAssertEqual(got?.snapshotSeq, 99)
+        XCTAssertEqual(got?.combinedRateMcuH, 12_880)
+        XCTAssertEqual(got?.colabAvailableMcu, 2_400_000)
+        XCTAssertEqual(got?.gcpSpentUusd, 1_303_715)
+        XCTAssertEqual(got?.admissionState, .allow)
+        XCTAssertEqual(got?.colabBalanceRecorded, true)
+        XCTAssertEqual(got?.isLive(nowWallS: now), true)
+        XCTAssertEqual(got?.accounts.count, 2)
+        XCTAssertEqual(got?.accounts[0].shortCode, "PER")
+        XCTAssertEqual(got?.accounts[0].colabAvailableMcu, 1_400_000)
+        XCTAssertEqual(got?.accounts[1].shortCode, "LSC")
+        XCTAssertEqual(got?.accounts[1].colabAvailableMcu, 1_000_000)
+        XCTAssertEqual(got?.accounts[1].liveRateMcuH, 12_880)
+        XCTAssertEqual(got?.accounts[1].activeAssignments, 1)
+    }
+
+    func testLiveTempDaemonPushSubscribeAndStatusShmRoundtrip() throws {
+        // Locate target/release/ultra-daemon relative to package root
+        let fileUrl = URL(fileURLWithPath: #filePath)
+        let repoRoot = fileUrl
+            .deletingLastPathComponent() // UltraCockpitCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // UltraCockpit
+            .deletingLastPathComponent() // apps
+            .deletingLastPathComponent() // ultra-cockpit
+        let daemonBin = ProcessInfo.processInfo.environment["ULTRA_TEST_DAEMON"] ?? repoRoot.appendingPathComponent("target/release/ultra-daemon").path
+        guard FileManager.default.isExecutableFile(atPath: daemonBin) else {
+            throw XCTSkip("ultra-daemon binary not built at \(daemonBin)")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("uc-it-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dbPath = tmpDir.appendingPathComponent("cockpit.db").path
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let shmPath = tmpDir.appendingPathComponent("status.shm").path
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: daemonBin)
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = tmpDir.path
+        env["ULTRA_DB_PATH"] = dbPath
+        env["ULTRA_SOCKET_PATH"] = sockPath
+        env["ULTRA_SHM_PATH"] = shmPath
+        env["ULTRA_BIND_HTTP"] = "0"
+        env["ULTRA_DISABLE_COLLECTORS"] = "1"
+        env["RUST_LOG"] = "warn"
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        defer {
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+
+        // Wait up to 3s for daemon.sock & status.shm to appear
+        var ready = false
+        for _ in 0..<60 {
+            if FileManager.default.fileExists(atPath: sockPath)
+                && FileManager.default.fileExists(atPath: shmPath)
+            {
+                ready = true
+                break
+            }
+            usleep(50_000)
+        }
+        XCTAssertTrue(ready, "Timed out waiting for temp ultra-daemon socket")
+
+        // 1. Verify status.shm reads Rust's StatusShmWriter v2 layout accurately (pre-seeded PER & LSC)
+        let shmClient = StatusShmClient(path: shmPath)
+        let shmCopy = shmClient.readConsistent()
+        XCTAssertNotNil(shmCopy)
+        XCTAssertEqual(shmCopy?.daemonPid, UInt32(proc.processIdentifier))
+        XCTAssertEqual(shmCopy?.colabBalanceRecorded, false)
+        XCTAssertTrue(shmCopy?.isLive() ?? false)
+        XCTAssertEqual(shmCopy?.accounts.count, 2)
+        XCTAssertEqual(shmCopy?.accounts.map(\.shortCode), ["PER", "LSC"])
+
+        // 2. Verify persistent Subscribe stream receives initial snapshot + pushed update on mutation
+        let initialExp = expectation(description: "Initial Subscribe snapshot")
+        let pushExp = expectation(description: "Pushed snapshot after RecordBalanceRefresh")
+        final class PushBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var receivedSeqs: [UInt64] = []
+            private var didFulfillInitial = false
+            private var didFulfillPush = false
+
+            func record(_ snap: CockpitSnapshot) -> (fireInitial: Bool, firePush: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                receivedSeqs.append(snap.snapshotSeq)
+                let fireInitial = !didFulfillInitial
+                if fireInitial {
+                    didFulfillInitial = true
+                }
+                let firePush = !didFulfillPush
+                    && !snap.allowances.colabBalanceRecorded
+                    && snap.colabApi?.monitor?.manual?.balanceMcu == 750_000
+                if firePush {
+                    didFulfillPush = true
+                }
+                return (fireInitial, firePush)
+            }
+
+            func count() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return receivedSeqs.count
+            }
+        }
+
+        let box = PushBox()
+        let subscriber = UnixPushSubscriber(
+            socketPath: sockPath,
+            onSnapshot: { snap in
+                let flags = box.record(snap)
+                if flags.fireInitial {
+                    initialExp.fulfill()
+                }
+                if flags.firePush {
+                    pushExp.fulfill()
+                }
+            },
+            onDisconnected: { _ in }
+        )
+        subscriber.start()
+        defer { subscriber.stop() }
+
+        wait(for: [initialExp], timeout: 3.0)
+
+        // Trigger RecordBalanceRefresh over a separate one-shot UDS command
+        let client = UnixIpcClient(socketPath: sockPath)
+        let ack = try client.sendCommand(
+            .recordBalanceRefresh(
+                balanceMcu: 750_000,
+                observedWallS: Int64(Date().timeIntervalSince1970),
+                oldestTrancheAgeDays: 12
+            )
+        )
+        XCTAssertTrue(ack.ok)
+
+        wait(for: [pushExp], timeout: 3.0)
+
+        XCTAssertGreaterThanOrEqual(box.count(), 2)
+        let setAgyResp = try client.sendCommand(.setActiveAgyAccount(profileId: "lsc"))
+        XCTAssertTrue(setAgyResp.ok)
+        if case .snapshot(let agySnap) = setAgyResp.payload {
+            XCTAssertEqual(agySnap.protocolVersion, 3)
+            XCTAssertEqual(agySnap.accounts.count, 2)
+            XCTAssertEqual(agySnap.accounts[0].profile.alias, "Personal")
+            XCTAssertEqual(agySnap.accounts[0].agy?.isActiveCliAccount, false)
+            XCTAssertEqual(agySnap.accounts[1].profile.alias, "LSC")
+            XCTAssertEqual(agySnap.accounts[1].agy?.isActiveCliAccount, true)
+        } else {
+            XCTFail("Expected Snapshot response from SetActiveAgyAccount")
+        }
+        XCTAssertFalse(try client.sendCommand(.refreshColab).ok)
+        XCTAssertFalse(try client.sendCommand(.requestStop(leaseId: nil, reason: "test")).ok)
+        XCTAssertFalse(try client.sendCommand(.confirmRelease(leaseId: "external", confirmedWallS: 1)).ok)
+        XCTAssertFalse(try client.sendCommand(.finalizeSettlement(leaseId: "external")).ok)
+        XCTAssertFalse(try client.sendCommand(.clearReconciliation(note: "test")).ok)
+        XCTAssertFalse(try XCTUnwrap(shmClient.readConsistent()).colabBalanceRecorded)
+    }
+
+    func testDispatchSourcePushSubscriberReconnectsCleanlyAfterDaemonRestartAndStopsDeterministic() throws {
+        let fileUrl = URL(fileURLWithPath: #filePath)
+        let repoRoot = fileUrl
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let daemonBin = ProcessInfo.processInfo.environment["ULTRA_TEST_DAEMON"] ?? repoRoot.appendingPathComponent("target/release/ultra-daemon").path
+        guard FileManager.default.isExecutableFile(atPath: daemonBin) else {
+            throw XCTSkip("ultra-daemon binary not built at \(daemonBin)")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("uc-reconn-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dbPath = tmpDir.appendingPathComponent("cockpit.db").path
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let shmPath = tmpDir.appendingPathComponent("status.shm").path
+
+        func spawnDaemon() throws -> Process {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: daemonBin)
+            var env = ProcessInfo.processInfo.environment
+            env["HOME"] = tmpDir.path
+            env["ULTRA_DB_PATH"] = dbPath
+            env["ULTRA_SOCKET_PATH"] = sockPath
+            env["ULTRA_SHM_PATH"] = shmPath
+            env["ULTRA_BIND_HTTP"] = "0"
+            env["ULTRA_DISABLE_COLLECTORS"] = "1"
+            env["RUST_LOG"] = "warn"
+            proc.environment = env
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            var ready = false
+            for _ in 0..<60 {
+                if FileManager.default.fileExists(atPath: sockPath)
+                    && FileManager.default.fileExists(atPath: shmPath)
+                {
+                    ready = true
+                    break
+                }
+                usleep(50_000)
+            }
+            XCTAssertTrue(ready, "Timed out waiting for daemon socket")
+            return proc
+        }
+
+        final class ReconnState: @unchecked Sendable {
+            private let lock = NSLock()
+            var snapshotsAfterDisconnect = 0
+            var disconnectedCount = 0
+            private var sawDisconnect = false
+            private var firedInitial = false
+            private var firedDisconnect = false
+            private var firedReconnect = false
+            private var firedRecorded = false
+
+            func onSnap(_ snap: CockpitSnapshot) -> (initial: Bool, reconn: Bool, recorded: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                let initial = !firedInitial
+                if initial { firedInitial = true }
+
+                var reconn = false
+                if sawDisconnect {
+                    snapshotsAfterDisconnect += 1
+                    if !firedReconnect {
+                        firedReconnect = true
+                        reconn = true
+                    }
+                }
+
+                var recorded = false
+                if sawDisconnect && !snap.allowances.colabBalanceRecorded && snap.colabApi?.monitor?.manual?.balanceMcu == 650_000 && !firedRecorded {
+                    firedRecorded = true
+                    recorded = true
+                }
+                return (initial, reconn, recorded)
+            }
+
+            func onDisc() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                disconnectedCount += 1
+                sawDisconnect = true
+                let fire = !firedDisconnect
+                if fire { firedDisconnect = true }
+                return fire
+            }
+        }
+
+        let proc1 = try spawnDaemon()
+        var proc2: Process? = nil
+        defer {
+            if proc1.isRunning {
+                proc1.terminate()
+                proc1.waitUntilExit()
+            }
+            if let p2 = proc2, p2.isRunning {
+                p2.terminate()
+                p2.waitUntilExit()
+            }
+        }
+
+        let initialExp = expectation(description: "Initial snapshot before restart")
+        let disconnectExp = expectation(description: "Disconnect callback on daemon exit")
+        let reconnectExp = expectation(description: "Reconnect snapshot after daemon restart")
+        let pushExp = expectation(description: "Push update after reconnect")
+
+        let state = ReconnState()
+        let subscriber = UnixPushSubscriber(
+            socketPath: sockPath,
+            onSnapshot: { snap in
+                let f = state.onSnap(snap)
+                if f.initial { initialExp.fulfill() }
+                if f.reconn { reconnectExp.fulfill() }
+                if f.recorded { pushExp.fulfill() }
+            },
+            onDisconnected: { _ in
+                if state.onDisc() { disconnectExp.fulfill() }
+            }
+        )
+        subscriber.start()
+        defer { subscriber.stop() }
+
+        wait(for: [initialExp], timeout: 3.0)
+
+        proc1.terminate()
+        proc1.waitUntilExit()
+        try? FileManager.default.removeItem(atPath: sockPath)
+
+        wait(for: [disconnectExp], timeout: 3.0)
+
+        proc2 = try spawnDaemon()
+        wait(for: [reconnectExp], timeout: 5.0)
+
+        let client = UnixIpcClient(socketPath: sockPath)
+        let ack = try client.sendCommand(
+            .recordBalanceRefresh(
+                balanceMcu: 650_000,
+                observedWallS: Int64(Date().timeIntervalSince1970),
+                oldestTrancheAgeDays: 5
+            )
+        )
+        XCTAssertTrue(ack.ok)
+        wait(for: [pushExp], timeout: 3.0)
+
+        subscriber.stop()
+    }
+}

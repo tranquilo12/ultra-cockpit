@@ -25,16 +25,16 @@ pub struct GcpServiceMeta {
     pub fetched_wall_s: i64,
 }
 
-type BqCacheEntry = (Instant, String, String, String, GcpBillingView);
+type BqCacheEntry = (Instant, String, GcpBillingView);
 
 #[derive(Clone)]
 pub struct GcpHttpClient {
     http: reqwest::Client,
     local_http: reqwest::Client,
     adc: Arc<SingleFlightAdc>,
-    table_cache: Arc<RwLock<Option<(Instant, String, String)>>>,
-    meta_cache: Arc<RwLock<Option<(Instant, String, GcpServiceMeta)>>>,
-    bq_cache: Arc<RwLock<Option<BqCacheEntry>>>,
+    table_cache: Arc<RwLock<HashMap<String, (Instant, String)>>>,
+    meta_cache: Arc<RwLock<HashMap<String, (Instant, GcpServiceMeta)>>>,
+    bq_cache: Arc<RwLock<HashMap<String, BqCacheEntry>>>,
 }
 
 static SHARED_GCP_HTTP: OnceLock<GcpHttpClient> = OnceLock::new();
@@ -70,9 +70,9 @@ impl GcpHttpClient {
             http,
             local_http,
             adc: SingleFlightAdc::new(Duration::from_secs(12)),
-            table_cache: Arc::new(RwLock::new(None)),
-            meta_cache: Arc::new(RwLock::new(None)),
-            bq_cache: Arc::new(RwLock::new(None)),
+            table_cache: Arc::new(RwLock::new(HashMap::new())),
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
+            bq_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -86,32 +86,77 @@ impl GcpHttpClient {
 
     /// Pre-warm OAuth2 access token so subsequent API calls don't block on token exchange.
     pub async fn warm_token(&self, project: &str) -> Result<(), String> {
+        self.warm_token_for("google-adc", None, None, project).await
+    }
+
+    pub async fn warm_token_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+    ) -> Result<(), String> {
         let _ = self
             .adc
-            .get_google_access_token(&self.http, GOOGLE_SCOPE, project)
+            .get_google_access_token_for(
+                &self.http,
+                credential_id,
+                adc_path,
+                gcloud_config,
+                GOOGLE_SCOPE,
+                project,
+            )
             .await?;
         Ok(())
     }
 
-    async fn bearer_headers(&self, project: &str) -> Result<(String, String, bool), String> {
+    async fn bearer_headers_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+    ) -> Result<(String, String, bool), String> {
         let (tok, qp, from_cli) = self
             .adc
-            .get_google_access_token(&self.http, GOOGLE_SCOPE, project)
+            .get_google_access_token_for(
+                &self.http,
+                credential_id,
+                adc_path,
+                gcloud_config,
+                GOOGLE_SCOPE,
+                project,
+            )
             .await?;
         Ok((format!("Bearer {}", tok.expose()), qp, from_cli))
     }
 
     /// Discover BigQuery billing export table directly via BigQuery REST API (30 min cached).
     pub async fn discover_bq_table(&self, project: &str, default_table: &str) -> String {
+        self.discover_bq_table_for("google-adc", None, None, project, default_table)
+            .await
+    }
+
+    pub async fn discover_bq_table_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+        default_table: &str,
+    ) -> String {
+        let cache_key = format!("{credential_id}:{project}");
         if let Ok(guard) = self.table_cache.read()
-            && let Some((ts, ref cached_proj, ref cached_tbl)) = *guard
-            && cached_proj == project
+            && let Some((ts, cached_tbl)) = guard.get(&cache_key)
             && ts.elapsed() < METADATA_TTL
         {
             return cached_tbl.clone();
         }
 
-        let Ok((auth, qp, _)) = self.bearer_headers(project).await else {
+        let Ok((auth, qp, _)) = self
+            .bearer_headers_for(credential_id, adc_path, gcloud_config, project)
+            .await
+        else {
             return default_table.to_string();
         };
         let url = format!(
@@ -138,7 +183,7 @@ impl GcpHttpClient {
                 {
                     let fqn = format!("{project}.billing_export.{tid}");
                     if let Ok(mut guard) = self.table_cache.write() {
-                        *guard = Some((Instant::now(), project.to_string(), fqn.clone()));
+                        guard.insert(cache_key, (Instant::now(), fqn.clone()));
                     }
                     return fqn;
                 }
@@ -153,13 +198,24 @@ impl GcpHttpClient {
         project: &str,
         table: &str,
     ) -> Result<GcpBillingView, String> {
+        self.collect_gcp_billing_for("google-adc", None, None, project, table)
+            .await
+    }
+
+    pub async fn collect_gcp_billing_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+        table: &str,
+    ) -> Result<GcpBillingView, String> {
         let now = now_wall_s();
         let (_, _, hourly_cutoff) = utc_bq_cache_bounds(now);
+        let cache_key = format!("{credential_id}:{project}:{table}");
         if let Ok(guard) = self.bq_cache.read()
-            && let Some((ts, ref cached_proj, ref cached_tbl, ref cached_bucket, ref view)) = *guard
+            && let Some((ts, cached_bucket, view)) = guard.get(&cache_key)
             && ts.elapsed() < BQ_FRESH_TTL
-            && cached_proj == project
-            && cached_tbl == table
             && *cached_bucket == hourly_cutoff
         {
             let mut fresh = view.clone();
@@ -167,15 +223,11 @@ impl GcpHttpClient {
             return Ok(fresh);
         }
 
-        let view = self.collect_gcp_billing_live(project, table).await?;
+        let view = self
+            .collect_gcp_billing_live_for(credential_id, adc_path, gcloud_config, project, table)
+            .await?;
         if let Ok(mut guard) = self.bq_cache.write() {
-            *guard = Some((
-                Instant::now(),
-                project.to_string(),
-                table.to_string(),
-                hourly_cutoff,
-                view.clone(),
-            ));
+            guard.insert(cache_key, (Instant::now(), hourly_cutoff, view.clone()));
         }
         Ok(view)
     }
@@ -183,6 +235,18 @@ impl GcpHttpClient {
     /// Always query BigQuery billing export live over HTTP/2 (`JOB_CREATION_OPTIONAL`, query cache enabled).
     pub async fn collect_gcp_billing_live(
         &self,
+        project: &str,
+        table: &str,
+    ) -> Result<GcpBillingView, String> {
+        self.collect_gcp_billing_live_for("google-adc", None, None, project, table)
+            .await
+    }
+
+    pub async fn collect_gcp_billing_live_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
         project: &str,
         table: &str,
     ) -> Result<GcpBillingView, String> {
@@ -241,7 +305,9 @@ impl GcpHttpClient {
             "maxResults": 15
         });
 
-        let (auth, qp, _) = self.bearer_headers(project).await?;
+        let (auth, qp, _) = self
+            .bearer_headers_for(credential_id, adc_path, gcloud_config, project)
+            .await?;
         let resp = self
             .http
             .post(&url)
@@ -254,7 +320,8 @@ impl GcpHttpClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.adc.invalidate_google_token(GOOGLE_SCOPE, project);
+            self.adc
+                .invalidate_google_token_for(credential_id, GOOGLE_SCOPE, project);
         }
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -294,15 +361,28 @@ impl GcpHttpClient {
     /// Fetch GCP ServiceUsage (`colaboratory`, `notebook`, `billingbudgets`) and budget metadata
     /// concurrently via HTTP/2 REST APIs with a 30-minute in-memory TTL.
     pub async fn collect_service_metadata(&self, project: &str) -> Result<GcpServiceMeta, String> {
+        self.collect_service_metadata_for("google-adc", None, None, project)
+            .await
+    }
+
+    pub async fn collect_service_metadata_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+    ) -> Result<GcpServiceMeta, String> {
+        let cache_key = format!("{credential_id}:{project}");
         if let Ok(guard) = self.meta_cache.read()
-            && let Some((ts, ref cached_proj, ref meta)) = *guard
-            && cached_proj == project
+            && let Some((ts, meta)) = guard.get(&cache_key)
             && ts.elapsed() < METADATA_TTL
         {
             return Ok(meta.clone());
         }
 
-        let (auth, qp, from_cli) = self.bearer_headers(project).await?;
+        let (auth, qp, from_cli) = self
+            .bearer_headers_for(credential_id, adc_path, gcloud_config, project)
+            .await?;
         let su_url = format!(
             "https://serviceusage.googleapis.com/v1/projects/{project}/services:batchGet\
              ?names=projects/{project}/services/colaboratory.googleapis.com\
@@ -368,7 +448,7 @@ impl GcpHttpClient {
             fetched_wall_s: now_wall_s(),
         };
         if let Ok(mut guard) = self.meta_cache.write() {
-            *guard = Some((Instant::now(), project.to_string(), meta.clone()));
+            guard.insert(cache_key, (Instant::now(), meta.clone()));
         }
         Ok(meta)
     }
@@ -565,27 +645,41 @@ impl Default for GcpHttpClient {
 
 /// Zero-spawn GCP project resolution reading `~/.config/gcloud/active_config` + configuration INI (~15 us).
 pub fn resolve_gcp_project_fast(explicit: Option<&str>) -> Option<String> {
+    resolve_gcp_project_for_config(explicit, None)
+}
+
+/// Resolve a GCP project for a specific named `gcloud` configuration (or active default when `None`).
+pub fn resolve_gcp_project_for_config(
+    explicit: Option<&str>,
+    gcloud_config: Option<&str>,
+) -> Option<String> {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(p.to_string());
     }
-    for env_key in ["CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
-        if let Ok(v) = std::env::var(env_key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    let named_cfg = gcloud_config.map(str::trim).filter(|s| !s.is_empty());
+    if named_cfg.is_none() {
+        for env_key in ["CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
+            if let Ok(v) = std::env::var(env_key) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let gcloud_dir = home.join(".config/gcloud");
-    let active = std::fs::read_to_string(gcloud_dir.join("active_config"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string());
+    let cfg_name = match named_cfg {
+        Some(c) => c.to_string(),
+        None => std::fs::read_to_string(gcloud_dir.join("active_config"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string()),
+    };
     let cfg_path = gcloud_dir
         .join("configurations")
-        .join(format!("config_{active}"));
+        .join(format!("config_{cfg_name}"));
     let ini = std::fs::read_to_string(cfg_path).ok()?;
     parse_gcloud_ini_project(&ini)
 }

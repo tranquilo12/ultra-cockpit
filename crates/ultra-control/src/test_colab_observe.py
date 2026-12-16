@@ -190,6 +190,60 @@ class ObservationTests(unittest.TestCase):
         self.transport.answers[observer.PUBLIC + "runtimes"] = {"runtimes": []}
         self.assertEqual(observer.observe(self.transport)["inventory"]["runtimes"], [])
 
+    def test_isolated_keychain_slots_and_projects_per_account(self):
+        import types
+        calls = []
+
+        class FakeKeyring:
+            def get_password(self, service, account):
+                calls.append((service, account))
+                return json.dumps({
+                    "client_id": "fake",
+                    "client_secret": "fake",
+                    "refresh_token": f"tok-{account}",
+                    "type": "authorized_user",
+                    "quota_project_id": "stale-project",
+                })
+
+        fake_security = Mock()
+        fake_security.SecKeychainSetUserInteractionAllowed.return_value = 0
+        fake_macos_mod = types.SimpleNamespace(Keyring=FakeKeyring)
+        with patch.object(observer.ctypes, "CDLL", return_value=fake_security), \
+                patch.dict("sys.modules", {"keyring.backends.macOS": fake_macos_mod}):
+            with patch.dict(observer.os.environ, {
+                "ULTRA_KEYCHAIN_SERVICE": "ultra-cockpit.colab",
+                "ULTRA_KEYCHAIN_ACCOUNT": "lsc",
+            }):
+                cred_lsc = observer.read_credentials("oauth")
+            with patch.dict(observer.os.environ, {
+                "ULTRA_KEYCHAIN_SERVICE": "google-colab-cli",
+                "ULTRA_KEYCHAIN_ACCOUNT": "oauth_token",
+            }):
+                cred_per = observer.read_credentials("oauth")
+            self.assertEqual(calls, [
+                ("ultra-cockpit.colab", "lsc"),
+                ("google-colab-cli", "oauth_token"),
+            ])
+            self.assertEqual(cred_lsc.refresh_token, "tok-lsc")
+            self.assertEqual(cred_per.refresh_token, "tok-oauth_token")
+            self.assertIsNone(cred_lsc.quota_project_id)
+
+            with patch.dict(observer.os.environ, {
+                "ULTRA_KEYCHAIN_SERVICE": "bad/service",
+                "ULTRA_KEYCHAIN_ACCOUNT": "lsc",
+            }):
+                with self.assertRaises(ValueError):
+                    observer.read_credentials("oauth")
+
+        for proj in ("project-personal-1", "project-lsc-2"):
+            with patch.dict(observer.os.environ, {"ULTRA_GCP_PROJECT": proj}):
+                t = FakeTransport()
+                observer.observe(t)
+                self.assertEqual(
+                    t.options[observer.PUBLIC + "subscription"]["headers"]["X-Goog-User-Project"],
+                    proj,
+                )
+
 
 if __name__ == "__main__":
     with patch.object(socket.socket, "connect", side_effect=AssertionError("offline tests only")):

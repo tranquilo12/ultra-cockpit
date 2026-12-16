@@ -12,9 +12,15 @@ use ultra_domain::{
     MicroUsd, MilliCu, Provenance, Seconds,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
+pub const DEFAULT_PROFILE_ID: &str = "per";
+pub const SECONDARY_PROFILE_ID: &str = "lsc";
 pub const IPC_MAGIC: [u8; 2] = [0x55, 0x43]; // "UC"
 pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
+
+pub fn default_profile_id() -> String {
+    DEFAULT_PROFILE_ID.to_string()
+}
 
 pub fn encode_postcard_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let payload = postcard::to_allocvec(value).map_err(|e| format!("postcard encode error: {e}"))?;
@@ -83,6 +89,8 @@ impl GateStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseView {
     pub lease_id: String,
+    #[serde(default = "default_profile_id")]
+    pub account_id: String,
     pub owner_id: String,
     pub lane: LaneKind,
     pub accelerator: Accelerator,
@@ -100,6 +108,10 @@ pub struct LeaseView {
 pub struct OwnerBudgetView {
     pub owner_id: String,
     pub colab_used_mcu: MilliCu,
+    #[serde(default)]
+    pub colab_reserved_mcu: MilliCu,
+    #[serde(default)]
+    pub colab_remaining_mcu: MilliCu,
     pub colab_limit_mcu: MilliCu,
     pub gcp_used_uusd: MicroUsd,
     pub gcp_limit_uusd: MicroUsd,
@@ -265,6 +277,14 @@ pub struct LiveServiceProbeView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ColabAuth {
+    Oauth,
+    Adc,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColabIssue {
     CliMissing,
     CliUnsupported,
@@ -282,7 +302,73 @@ pub enum ColabIssue {
     ProjectUnavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabStage {
+    Cli,
+    Credentials,
+    Identity,
+    Usage,
+    Ledger,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountReading {
+    pub observed_wall_s: i64,
+    pub balance_mcu: MilliCu,
+    pub rate_mcu_h: MilliCu,
+    pub active_assignments: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRuntime {
+    pub name: String,
+    pub hardware: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabInventory {
+    pub tier: Option<String>,
+    pub subscription_error: Option<ColabIssue>,
+    pub runtimes: Option<Vec<ExternalRuntime>>,
+    pub runtimes_error: Option<ColabIssue>,
+    pub eligible: Option<Vec<String>>,
+    pub eligibility_error: Option<ColabIssue>,
+}
+
+/// One check uses one credential source and one Google subject. Never store raw responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabCheck {
+    pub checked_wall_s: i64,
+    pub auth: ColabAuth,
+    pub account_id: Option<String>,
+    pub stage: ColabStage,
+    pub issue: Option<ColabIssue>,
+    pub reading: Option<AccountReading>,
+    pub inventory: ColabInventory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualBalance {
+    pub balance_mcu: MilliCu,
+    pub observed_wall_s: i64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabMonitor {
+    pub check: Option<ColabCheck>,
+    pub history_account_id: Option<String>,
+    pub history: Vec<AccountReading>,
+    pub manual: Option<ManualBalance>,
+    pub stale: bool,
+    pub storage_error: bool,
+    pub max_age_s: u64,
+    pub estimated_minutes: Option<i64>,
+    pub local_reserved_mcu: MilliCu,
+    pub pending_mcu: MilliCu,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColabApiStatusView {
     pub project_id: String,
     pub colaboratory_enabled: bool,
@@ -295,6 +381,61 @@ pub struct ColabApiStatusView {
     pub live_rate_mcu_h: Option<MilliCu>,
     #[serde(default)]
     pub active_assignments: Option<u32>,
+    #[serde(default)]
+    pub monitor: Option<Box<ColabMonitor>>,
+}
+
+/// Configured Google AI Ultra subscription profile (e.g., Personal / PER, LSC / LSC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfileView {
+    pub profile_id: String,
+    pub alias: String,
+    pub short_code: String,
+    pub display_order: u32,
+    pub enabled: bool,
+    pub colab_auth: ColabAuth,
+    pub keychain_service: String,
+    pub keychain_account: String,
+    pub gcp_project_id: Option<String>,
+    pub bq_billing_table: Option<String>,
+    pub gcloud_config: Option<String>,
+    pub adc_credentials_path: Option<String>,
+    pub verified_subject_id: Option<String>,
+}
+
+/// Per-account Antigravity (`agy`) quota reading: live for the active CLI account,
+/// timestamped cached snapshot for inactive accounts (Decision 3A).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAgyStatusView {
+    pub is_active_cli_account: bool,
+    pub observed_wall_s: Option<i64>,
+    pub quota: Option<AgyQuotaView>,
+}
+
+/// Independent per-account telemetry, safety floors, and gate unlock status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountSnapshotView {
+    pub profile: AccountProfileView,
+    /// Non-None if this profile's verified Google subject matches an earlier enabled profile.
+    pub duplicate_of_profile_id: Option<String>,
+    pub colab_balance_recorded: bool,
+    pub colab_available_mcu: MilliCu,
+    pub colab_floor_mcu: MilliCu,
+    pub combined_rate_mcu_h: MilliCu,
+    pub max_combined_rate_mcu_h: MilliCu,
+    pub active_lease_count: u32,
+    pub reconciliation_pending: bool,
+    pub gcp_spent_uusd: MicroUsd,
+    pub gcp_active_cap_uusd: MicroUsd,
+    pub gcp_hourly_uusd: MicroUsd,
+    pub flow_video_cap: FlowCredits,
+    pub flow_music_cap: FlowCredits,
+    pub g1_passed: bool,
+    pub g11_passed: bool,
+    pub monitor: Option<Box<ColabMonitor>>,
+    pub gcp_billing: Option<GcpBillingView>,
+    pub colab_api: Option<ColabApiStatusView>,
+    pub agy: Option<AccountAgyStatusView>,
 }
 
 /// Immutable UI snapshot published over `tokio::sync::watch` (TUI never queries SQL directly).
@@ -333,6 +474,8 @@ pub struct CockpitSnapshot {
     pub local_services: Vec<LiveServiceProbeView>,
     #[serde(default)]
     pub colab_api: Option<ColabApiStatusView>,
+    #[serde(default)]
+    pub accounts: Vec<AccountSnapshotView>,
 }
 
 /// Explicit kill-switch lifecycle outcomes (Astral TUI ergonomics spec).
@@ -373,6 +516,8 @@ pub enum IpcRequest {
     Ping,
     GetSnapshot,
     RequestLease {
+        #[serde(default)]
+        account_id: Option<String>,
         owner_id: String,
         accelerator: Accelerator,
         ttl_s: Seconds,
@@ -400,6 +545,8 @@ pub enum IpcRequest {
         note: String,
     },
     RecordBalanceRefresh {
+        #[serde(default)]
+        account_id: Option<String>,
         balance_mcu: MilliCu,
         observed_wall_s: i64,
         oldest_tranche_age_days: u16,
@@ -429,10 +576,32 @@ pub enum IpcRequest {
         note: String,
     },
     RecordGcpSpend {
+        #[serde(default)]
+        account_id: Option<String>,
         owner_id: String,
         project_id: String,
         route: String,
         cost_uusd: MicroUsd,
+    },
+    RefreshColab,
+    RefreshColabAccount {
+        profile_id: String,
+    },
+    UpsertAccount {
+        profile_id: String,
+        alias: String,
+        short_code: String,
+        colab_auth: ColabAuth,
+        keychain_service: String,
+        keychain_account: String,
+        gcp_project_id: Option<String>,
+        bq_billing_table: Option<String>,
+        gcloud_config: Option<String>,
+        adc_credentials_path: Option<String>,
+        enabled: bool,
+    },
+    SetActiveAgyAccount {
+        profile_id: String,
     },
 }
 

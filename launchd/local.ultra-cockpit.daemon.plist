@@ -18,12 +18,14 @@
     <string>info</string>
   </dict>
   <key>RunAtLoad</key>
-  <false/>
+  <true/>
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>/Users/shriramsunder/.local/share/ultra-cockpit/daemon.stdout.log</string>
   <key>StandardErrorPath</key>

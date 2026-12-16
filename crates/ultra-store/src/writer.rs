@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use ultra_contract::{GateStatus, KillOutcome};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use ultra_contract::{AccountProfileView, DEFAULT_PROFILE_ID, GateStatus, KillOutcome};
 use ultra_domain::{
     Accelerator, AdmissionInput, AdmissionPolicy, BenchReceipt, DataTier, LeaseState, MicroUsd,
     MilliCu, Provenance, Seconds, TaintLabel, admission::ActiveLeaseSummary,
@@ -10,7 +10,9 @@ use ultra_domain::{
 
 use crate::{
     NewOutboxEffect, OutboxStatus, PendingOutboxItem, StoreError, append_audit_event,
-    enqueue_effect, mark_effect_status, verify_and_apply_migrations,
+    enqueue_effect, mark_effect_status,
+    monitor::{auth_key, parse_auth_key},
+    verify_and_apply_migrations,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +23,7 @@ pub enum OpenMode {
 
 /// Exclusive single-writer handle for `cockpit.db` (owned strictly by `ultra-daemon` or offline init/tests).
 pub struct LedgerWriter {
-    conn: Connection,
+    pub(crate) conn: Connection,
     path: Option<PathBuf>,
     schema_version: i64,
 }
@@ -134,7 +136,360 @@ impl LedgerWriter {
         &self.conn
     }
 
-    /// Atomic `BEGIN IMMEDIATE` Colab admission evaluation + lease + `effect_outbox` commit.
+    /// List all configured Google AI Ultra subscription profiles in display order.
+    pub fn list_accounts(&self) -> Result<Vec<AccountProfileView>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT profile_id, alias, short_code, display_order, enabled, colab_auth,
+                    keychain_service, keychain_account, gcp_project_id, bq_billing_table,
+                    gcloud_config, adc_credentials_path, verified_subject_id
+             FROM accounts
+             ORDER BY display_order ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AccountProfileView {
+                profile_id: r.get(0)?,
+                alias: r.get(1)?,
+                short_code: r.get(2)?,
+                display_order: r.get::<_, i64>(3)? as u32,
+                enabled: r.get::<_, i64>(4)? != 0,
+                colab_auth: parse_auth_key(&r.get::<_, String>(5)?),
+                keychain_service: r.get(6)?,
+                keychain_account: r.get(7)?,
+                gcp_project_id: r.get(8)?,
+                bq_billing_table: r.get(9)?,
+                gcloud_config: r.get(10)?,
+                adc_credentials_path: r.get(11)?,
+                verified_subject_id: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Create or update a subscription profile and ensure its isolated ledger state exists.
+    pub fn upsert_account(
+        &mut self,
+        profile: &AccountProfileView,
+        wall_s: i64,
+    ) -> Result<AccountProfileView, StoreError> {
+        let pid = profile.profile_id.trim().to_ascii_lowercase();
+        let alias = profile.alias.trim();
+        let short_code = profile.short_code.trim().to_ascii_uppercase();
+        if pid.is_empty()
+            || pid.len() > 32
+            || !pid
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(StoreError::Domain(
+                "profile_id must be 1..32 lowercase alphanumeric, '-', or '_' characters".into(),
+            ));
+        }
+        if alias.is_empty() || alias.len() > 32 {
+            return Err(StoreError::Domain("alias must be 1..32 characters".into()));
+        }
+        if short_code.is_empty()
+            || short_code.len() > 6
+            || !short_code.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(StoreError::Domain(
+                "short_code must be 1..6 ASCII alphanumeric characters".into(),
+            ));
+        }
+        if profile.keychain_service.trim().is_empty() || profile.keychain_account.trim().is_empty()
+        {
+            return Err(StoreError::Domain(
+                "keychain_service and keychain_account must be non-empty".into(),
+            ));
+        }
+        if profile.colab_auth == ultra_contract::ColabAuth::Invalid {
+            return Err(StoreError::Domain("invalid colab_auth mode".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_order: Option<i64> = tx
+            .query_row(
+                "SELECT display_order FROM accounts WHERE profile_id = ?1",
+                params![&pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let order = match existing_order {
+            Some(existing) => existing,
+            None => {
+                let next: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(display_order) + 1, 0) FROM accounts",
+                    [],
+                    |r| r.get(0),
+                )?;
+                next.max(i64::from(profile.display_order))
+            }
+        };
+        tx.execute(
+            "INSERT INTO accounts(
+                profile_id, alias, short_code, display_order, enabled, colab_auth,
+                keychain_service, keychain_account, gcp_project_id, bq_billing_table,
+                gcloud_config, adc_credentials_path, created_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                alias = excluded.alias,
+                short_code = excluded.short_code,
+                enabled = excluded.enabled,
+                colab_auth = excluded.colab_auth,
+                keychain_service = excluded.keychain_service,
+                keychain_account = excluded.keychain_account,
+                gcp_project_id = excluded.gcp_project_id,
+                bq_billing_table = excluded.bq_billing_table,
+                gcloud_config = excluded.gcloud_config,
+                adc_credentials_path = excluded.adc_credentials_path",
+            params![
+                &pid,
+                alias,
+                &short_code,
+                order,
+                i64::from(profile.enabled),
+                auth_key(profile.colab_auth),
+                profile.keychain_service.trim(),
+                profile.keychain_account.trim(),
+                profile
+                    .gcp_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                profile
+                    .bq_billing_table
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                profile
+                    .gcloud_config
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                profile
+                    .adc_credentials_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                wall_s.max(0),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO account_ledger_state(profile_id, balance_observed_wall_s) VALUES (?1, ?2)",
+            params![&pid, wall_s.max(0)],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s.max(0),
+            "INFO",
+            &format!("Account profile updated: {alias} ({short_code}, id={pid})"),
+        )?;
+        let saved = tx.query_row(
+            "SELECT profile_id, alias, short_code, display_order, enabled, colab_auth,
+                    keychain_service, keychain_account, gcp_project_id, bq_billing_table,
+                    gcloud_config, adc_credentials_path, verified_subject_id
+             FROM accounts WHERE profile_id = ?1",
+            params![&pid],
+            |r| {
+                Ok(AccountProfileView {
+                    profile_id: r.get(0)?,
+                    alias: r.get(1)?,
+                    short_code: r.get(2)?,
+                    display_order: r.get::<_, i64>(3)? as u32,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    colab_auth: parse_auth_key(&r.get::<_, String>(5)?),
+                    keychain_service: r.get(6)?,
+                    keychain_account: r.get(7)?,
+                    gcp_project_id: r.get(8)?,
+                    bq_billing_table: r.get(9)?,
+                    gcloud_config: r.get(10)?,
+                    adc_credentials_path: r.get(11)?,
+                    verified_subject_id: r.get(12)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Tag which account owns live `agy usage --json` readings while preserving inactive snapshots (Decision 3A).
+    pub fn set_active_agy_account(
+        &mut self,
+        profile_id: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE profile_id = ?1)",
+            params![profile_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::Domain(format!(
+                "Unknown account profile: {profile_id}"
+            )));
+        }
+        tx.execute(
+            "UPDATE account_agy_cache SET is_active_cli_account = 0 WHERE is_active_cli_account = 1",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
+             VALUES (?1, 1, 0, 0, '')
+             ON CONFLICT(profile_id) DO UPDATE SET is_active_cli_account = 1",
+            params![profile_id],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s.max(0),
+            "INFO",
+            &format!("Active agy CLI account set to {profile_id} (inactive snapshot preserved)"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update the active `agy` account's live quota cache row, leaving inactive cached snapshots untouched.
+    pub fn upsert_active_agy_quota(
+        &mut self,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+    ) -> Result<String, StoreError> {
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let res = (|| -> Result<String, StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let active_id: String = tx
+                .query_row(
+                    "SELECT profile_id FROM account_agy_cache WHERE is_active_cli_account = 1 LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+            tx.execute(
+                "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
+                 VALUES (?1, 1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id) DO UPDATE SET
+                     observed_wall_s = excluded.observed_wall_s,
+                     ok = excluded.ok,
+                     payload_json = excluded.payload_json",
+                params![&active_id, observed_wall_s.max(0), i64::from(ok), payload_json],
+            )?;
+            tx.commit()?;
+            Ok(active_id)
+        })();
+        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        res
+    }
+
+    /// Store per-account GCP billing or Colab API service status cache row.
+    pub fn upsert_account_telemetry(
+        &mut self,
+        profile_id: &str,
+        source_key: &str,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+        audit_note: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let res = (|| -> Result<(), StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO account_telemetry_cache(profile_id, source_key, observed_wall_s, ok, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(profile_id, source_key) DO UPDATE SET
+                     observed_wall_s = excluded.observed_wall_s,
+                     ok = excluded.ok,
+                     payload_json = excluded.payload_json",
+                params![
+                    profile_id,
+                    source_key,
+                    observed_wall_s.max(0),
+                    i64::from(ok),
+                    payload_json
+                ],
+            )?;
+            if profile_id == DEFAULT_PROFILE_ID {
+                tx.execute(
+                    "INSERT INTO live_telemetry_cache(source_key, observed_wall_s, ok, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(source_key) DO UPDATE SET
+                         observed_wall_s = excluded.observed_wall_s,
+                         ok = excluded.ok,
+                         payload_json = excluded.payload_json",
+                    params![source_key, observed_wall_s.max(0), i64::from(ok), payload_json],
+                )?;
+            }
+            if let Some(note) = audit_note {
+                append_audit_event(&tx, observed_wall_s.max(0), if ok { "INFO" } else { "WARN" }, note)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        res
+    }
+
+    /// Record a per-account verification gate (e.g. G1 teardown or G11 burn calibration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_account_gate(
+        &mut self,
+        profile_id: &str,
+        gate_id: &str,
+        status: GateStatus,
+        tail_s_unlocked: Option<u64>,
+        evidence_summary: &str,
+        detail: &str,
+        verified_wall_s: i64,
+    ) -> Result<i64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO account_gate_audit_seq(
+                profile_id, gate_id, status, tail_s_unlocked, evidence_summary, detail, verified_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                profile_id,
+                gate_id,
+                status.as_str(),
+                tail_s_unlocked.map(|v| v as i64),
+                evidence_summary,
+                detail,
+                verified_wall_s,
+            ],
+        )?;
+        let seq = tx.last_insert_rowid();
+        append_audit_event(
+            &tx,
+            verified_wall_s,
+            if status == GateStatus::Fail {
+                "CRITICAL"
+            } else {
+                "INFO"
+            },
+            &format!(
+                "Account {profile_id} gate {gate_id} -> {} (#seq {seq}): {evidence_summary}",
+                status.as_str()
+            ),
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` Colab admission evaluation + lease + `effect_outbox` commit (default profile).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_lease(
         &mut self,
@@ -149,6 +504,42 @@ impl LedgerWriter {
         replacing_lease_id: Option<&str>,
         now_wall_s: i64,
     ) -> Result<(Option<String>, ultra_domain::AdmissionDecision), StoreError> {
+        self.admit_lease_for_account(
+            policy,
+            DEFAULT_PROFILE_ID,
+            idempotency_key,
+            lease_id,
+            owner_id,
+            accelerator,
+            ttl_s,
+            requested_tail_s,
+            job_label,
+            replacing_lease_id,
+            now_wall_s,
+        )
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` Colab admission scoped to `profile_id` while pooling `owner_budgets` across accounts (Decision 2A).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_lease_for_account(
+        &mut self,
+        policy: &AdmissionPolicy,
+        profile_id: &str,
+        idempotency_key: &str,
+        lease_id: &str,
+        owner_id: &str,
+        accelerator: Accelerator,
+        ttl_s: Seconds,
+        requested_tail_s: Option<Seconds>,
+        job_label: &str,
+        replacing_lease_id: Option<&str>,
+        now_wall_s: i64,
+    ) -> Result<(Option<String>, ultra_domain::AdmissionDecision), StoreError> {
+        if self.path.is_some() {
+            return Err(StoreError::Domain(
+                "Runtime control requires verified lease evidence. Simulation only.".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -199,24 +590,26 @@ impl LedgerWriter {
             unsettled_delayed_charges_mcu,
             reconciliation_pending,
             last_release_confirmed_wall_s,
-        ): (i64, i64, i64, i64, i64, i64, Option<i64>) = tx.query_row(
-            "SELECT observed_balance_mcu, balance_observed_wall_s, expiring_tranche_mcu, 
-                    oldest_tranche_age_days, unsettled_delayed_charges_mcu, reconciliation_pending, 
-                    last_release_confirmed_wall_s 
-             FROM ledger_state WHERE id = 1",
-            [],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )?;
+        ): (i64, i64, i64, i64, i64, i64, Option<i64>) = tx
+            .query_row(
+                "SELECT observed_balance_mcu, balance_observed_wall_s, expiring_tranche_mcu,
+                        oldest_tranche_age_days, unsettled_delayed_charges_mcu, reconciliation_pending,
+                        last_release_confirmed_wall_s
+                 FROM account_ledger_state WHERE profile_id = ?1",
+                params![profile_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .map_err(|_| StoreError::Domain(format!("Unknown account profile: {profile_id}")))?;
 
         let (owner_limit, owner_used): (i64, i64) = tx
             .query_row(
@@ -226,13 +619,19 @@ impl LedgerWriter {
             )
             .map_err(|_| StoreError::OwnerNotFound(owner_id.to_string()))?;
 
+        // Owner budget is pooled across accounts (Decision 2A).
+        let reserved_by_owner: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(reserved_mcu), 0) FROM leases WHERE owner_id = ?1 AND state <> 'RELEASED'",
+            [owner_id], |row| row.get(0),
+        )?;
+        // Safety floor, lane occupancy, and 18,000 mCU/h cap are isolated per account (Decision 2A).
         let mut active_leases = Vec::new();
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT lease_id, lane, accelerator, state, rate_max_mcu_h, reserved_mcu, release_confirmed_wall_s 
-                 FROM leases WHERE state <> 'RELEASED'",
+                "SELECT lease_id, lane, accelerator, state, rate_max_mcu_h, reserved_mcu, release_confirmed_wall_s
+                 FROM leases WHERE state <> 'RELEASED' AND profile_id = ?1",
             )?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map(params![profile_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -281,7 +680,12 @@ impl LedgerWriter {
             proposed_accelerator: accelerator,
             proposed_ttl_s: ttl_s,
             requested_tail_s,
-            owner_remaining_mcu: MilliCu((owner_limit - owner_used).max(0)),
+            owner_remaining_mcu: MilliCu(
+                owner_limit
+                    .saturating_sub(owner_used)
+                    .saturating_sub(reserved_by_owner)
+                    .max(0),
+            ),
             replacing_lease_id: replacing_lease_id.map(str::to_string),
         };
 
@@ -292,8 +696,9 @@ impl LedgerWriter {
                 now_wall_s,
                 "WARN",
                 &format!(
-                    "Admission REJECTED for {} ({}): {:?}",
+                    "Admission REJECTED for {} on {} ({}): {:?}",
                     owner_id,
+                    profile_id,
                     accelerator.short_name(),
                     decision.reasons
                 ),
@@ -303,10 +708,10 @@ impl LedgerWriter {
         }
 
         tx.execute(
-            "INSERT INTO leases( 
-                lease_id, idempotency_key, owner_id, lane, accelerator, state, 
-                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label 
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO leases(
+                lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 lease_id,
                 idempotency_key,
@@ -319,6 +724,7 @@ impl LedgerWriter {
                 decision.proposed_reserved_mcu.0,
                 now_wall_s,
                 job_label,
+                profile_id,
             ],
         )?;
 
@@ -330,6 +736,7 @@ impl LedgerWriter {
                 effect_kind: "START_RUNTIME",
                 payload_json: &serde_json::json!({
                     "lease_id": lease_id,
+                    "account_id": profile_id,
                     "accelerator": accelerator.short_name(),
                     "ttl_s": ttl_s.0,
                     "tail_s": decision.effective_tail_s.0,
@@ -344,8 +751,9 @@ impl LedgerWriter {
             now_wall_s,
             "INFO",
             &format!(
-                "Lease {} RESERVED ({} {} mCU held, tail {}s)",
+                "Lease {} RESERVED on {} ({} {} mCU held, tail {}s)",
                 lease_id,
+                profile_id,
                 accelerator.short_name(),
                 decision.proposed_reserved_mcu.0,
                 decision.effective_tail_s.0
@@ -364,14 +772,19 @@ impl LedgerWriter {
         wall_s: i64,
         note: &str,
     ) -> Result<(), StoreError> {
+        if self.path.is_some() {
+            return Err(StoreError::Domain(
+                "Runtime control requires verified lease evidence. Simulation only.".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_s: String = tx
+        let (current_s, lease_profile_id): (String, String) = tx
             .query_row(
-                "SELECT state FROM leases WHERE lease_id = ?1",
+                "SELECT state, profile_id FROM leases WHERE lease_id = ?1",
                 params![lease_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| StoreError::LeaseNotFound(lease_id.to_string()))?;
         let current = LeaseState::parse(&current_s)
@@ -391,9 +804,15 @@ impl LedgerWriter {
                     params![wall_s, lease_id],
                 )?;
                 tx.execute(
-                    "UPDATE ledger_state SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1) WHERE id = 1",
-                    params![wall_s],
+                    "UPDATE account_ledger_state SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1) WHERE profile_id = ?2",
+                    params![wall_s, &lease_profile_id],
                 )?;
+                if lease_profile_id == DEFAULT_PROFILE_ID {
+                    tx.execute(
+                        "UPDATE ledger_state SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1) WHERE id = 1",
+                        params![wall_s],
+                    )?;
+                }
             }
             LeaseState::Settling => {
                 tx.execute(
@@ -402,11 +821,11 @@ impl LedgerWriter {
                 )?;
             }
             LeaseState::Released => {
-                // Verify fresh balance observation >= release_confirmed_wall_s + 1200 before releasing.
-                let (rel_wall, owner_id, reserved_mcu): (Option<i64>, String, i64) = tx.query_row(
-                    "SELECT release_confirmed_wall_s, owner_id, reserved_mcu FROM leases WHERE lease_id = ?1",
+                // Verify fresh balance observation >= release_confirmed_wall_s + 1200 for THIS account before releasing.
+                let rel_wall: Option<i64> = tx.query_row(
+                    "SELECT release_confirmed_wall_s FROM leases WHERE lease_id = ?1",
                     params![lease_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| r.get(0),
                 )?;
                 let rel_wall = rel_wall.ok_or_else(|| {
                     StoreError::Domain(
@@ -414,8 +833,8 @@ impl LedgerWriter {
                     )
                 })?;
                 let bal_wall: i64 = tx.query_row(
-                    "SELECT balance_observed_wall_s FROM ledger_state WHERE id = 1",
-                    [],
+                    "SELECT balance_observed_wall_s FROM account_ledger_state WHERE profile_id = ?1",
+                    params![&lease_profile_id],
                     |r| r.get(0),
                 )?;
                 if bal_wall < rel_wall + 1_200 {
@@ -429,10 +848,7 @@ impl LedgerWriter {
                     "UPDATE leases SET state = 'RELEASED', settled_wall_s = ?1 WHERE lease_id = ?2",
                     params![wall_s, lease_id],
                 )?;
-                tx.execute(
-                    "UPDATE owner_budgets SET colab_used_mcu = colab_used_mcu + ?1 WHERE owner_id = ?2",
-                    params![reserved_mcu, owner_id],
-                )?;
+                // Releasing a hold does not prove the amount consumed.
             }
             _ => {
                 tx.execute(
@@ -488,6 +904,9 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<(KillOutcome, Vec<String>, Vec<i64>), StoreError> {
+        if self.path.is_some() {
+            return Err(StoreError::Domain("Runtime control is disabled".into()));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -593,8 +1012,20 @@ impl LedgerWriter {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE ledger_state SET reconciliation_pending = 1, boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
+            "UPDATE ledger_state SET reconciliation_pending = CASE
+                WHEN EXISTS (SELECT 1 FROM leases WHERE state <> 'RELEASED') THEN 1
+                ELSE reconciliation_pending END, boot_uuid = ?1, last_uptime_ns = ?2, last_monotonic_ns = ?3, last_wall_s = ?4 WHERE id = 1",
             params![boot_uuid, uptime_ns as i64, monotonic_ns as i64, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE account_ledger_state
+             SET reconciliation_pending = 1
+             WHERE EXISTS (
+                 SELECT 1 FROM leases
+                 WHERE leases.profile_id = account_ledger_state.profile_id
+                   AND leases.state <> 'RELEASED'
+             )",
+            [],
         )?;
 
         let mut affected = Vec::new();
@@ -715,35 +1146,31 @@ impl LedgerWriter {
         now_wall_s: i64,
         cooldown_s: u64,
     ) -> Result<Vec<String>, StoreError> {
+        if self.path.is_some() {
+            return Err(StoreError::Domain(
+                "Runtime control requires verified lease evidence. Simulation only.".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let bal_wall: i64 = tx.query_row(
-            "SELECT balance_observed_wall_s FROM ledger_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?;
         let cooldown = cooldown_s as i64;
-        let ready: Vec<(String, String, i64, i64)> = {
+        let ready: Vec<String> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT lease_id, owner_id, reserved_mcu, release_confirmed_wall_s
-                 FROM leases
-                 WHERE state = 'SETTLING' AND release_confirmed_wall_s IS NOT NULL",
+                "SELECT l.lease_id, l.release_confirmed_wall_s, s.balance_observed_wall_s
+                 FROM leases l
+                 JOIN account_ledger_state s ON s.profile_id = l.profile_id
+                 WHERE l.state = 'SETTLING' AND l.release_confirmed_wall_s IS NOT NULL",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (lid, owner, res, rel_wall) = row?;
+                let (lid, rel_wall, bal_wall) = row?;
                 let ready_at = rel_wall.saturating_add(cooldown);
                 if now_wall_s >= ready_at && bal_wall >= ready_at {
-                    out.push((lid, owner, res, rel_wall));
+                    out.push(lid);
                 }
             }
             out
@@ -753,14 +1180,10 @@ impl LedgerWriter {
             return Ok(Vec::new());
         }
         let mut finalized = Vec::with_capacity(ready.len());
-        for (lid, owner_id, reserved_mcu, _rel_wall) in ready {
+        for lid in ready {
             tx.execute(
                 "UPDATE leases SET state = 'RELEASED', settled_wall_s = ?1 WHERE lease_id = ?2",
                 params![now_wall_s, lid],
-            )?;
-            tx.execute(
-                "UPDATE owner_budgets SET colab_used_mcu = colab_used_mcu + ?1 WHERE owner_id = ?2",
-                params![reserved_mcu, owner_id],
             )?;
             append_audit_event(
                 &tx,
@@ -772,66 +1195,6 @@ impl LedgerWriter {
         }
         tx.commit()?;
         Ok(finalized)
-    }
-
-    /// Reconcile `UNKNOWN` / `STOP_REQUESTED` leases when live provider probe confirms zero active
-    /// runtimes, advancing them cleanly `-> RELEASE_CONFIRMED -> SETTLING` and clearing
-    /// `reconciliation_pending`.
-    pub fn reconcile_unknown_leases_zero_active(
-        &mut self,
-        wall_s: i64,
-        note: &str,
-    ) -> Result<Vec<String>, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let targets: Vec<String> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT lease_id FROM leases WHERE state IN ('UNKNOWN', 'STOP_REQUESTED') ORDER BY lease_id",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
-        for lid in &targets {
-            tx.execute(
-                "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = ?1 WHERE lease_id = ?2",
-                params![wall_s, lid],
-            )?;
-            tx.execute(
-                "UPDATE ledger_state SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1) WHERE id = 1",
-                params![wall_s],
-            )?;
-            tx.execute(
-                "UPDATE leases SET state = 'SETTLING' WHERE lease_id = ?1",
-                params![lid],
-            )?;
-            tx.execute(
-                "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?1 WHERE lease_id = ?2 AND status IN ('PENDING','DISPATCHED','FAILED')",
-                params![wall_s, lid],
-            )?;
-            append_audit_event(
-                &tx,
-                wall_s,
-                "INFO",
-                &format!("Lease {lid} -> SETTLING: {note}"),
-            )?;
-        }
-        tx.execute(
-            "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
-            [],
-        )?;
-        append_audit_event(
-            &tx,
-            wall_s,
-            "INFO",
-            &format!("Reconciliation complete: {note}"),
-        )?;
-        tx.commit()?;
-        Ok(targets)
     }
 
     pub fn clear_reconciliation_flag(&mut self, wall_s: i64, note: &str) -> Result<(), StoreError> {
@@ -852,6 +1215,10 @@ impl LedgerWriter {
             "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
             [],
         )?;
+        tx.execute(
+            "UPDATE account_ledger_state SET reconciliation_pending = 0",
+            [],
+        )?;
         append_audit_event(
             &tx,
             wall_s,
@@ -868,19 +1235,58 @@ impl LedgerWriter {
         observed_wall_s: i64,
         oldest_tranche_age_days: u16,
     ) -> Result<(), StoreError> {
+        self.record_balance_refresh_for_account(
+            DEFAULT_PROFILE_ID,
+            balance_mcu,
+            observed_wall_s,
+            oldest_tranche_age_days,
+        )
+    }
+
+    pub fn record_balance_refresh_for_account(
+        &mut self,
+        profile_id: &str,
+        balance_mcu: MilliCu,
+        observed_wall_s: i64,
+        oldest_tranche_age_days: u16,
+    ) -> Result<(), StoreError> {
+        if self.path.is_some() {
+            return Err(StoreError::Domain(
+                "Runtime control requires verified lease evidence. Simulation only.".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE ledger_state SET observed_balance_mcu = ?1, balance_observed_wall_s = ?2, oldest_tranche_age_days = ?3, colab_balance_recorded = 1 WHERE id = 1",
-            params![balance_mcu.0, observed_wall_s, i64::from(oldest_tranche_age_days)],
+        let updated = tx.execute(
+            "UPDATE account_ledger_state
+             SET observed_balance_mcu = ?1, balance_observed_wall_s = ?2,
+                 oldest_tranche_age_days = ?3, colab_balance_recorded = 1
+             WHERE profile_id = ?4",
+            params![
+                balance_mcu.0,
+                observed_wall_s,
+                i64::from(oldest_tranche_age_days),
+                profile_id,
+            ],
         )?;
+        if updated == 0 {
+            return Err(StoreError::Domain(format!(
+                "Unknown account profile: {profile_id}"
+            )));
+        }
+        if profile_id == DEFAULT_PROFILE_ID {
+            tx.execute(
+                "UPDATE ledger_state SET observed_balance_mcu = ?1, balance_observed_wall_s = ?2, oldest_tranche_age_days = ?3, colab_balance_recorded = 1 WHERE id = 1",
+                params![balance_mcu.0, observed_wall_s, i64::from(oldest_tranche_age_days)],
+            )?;
+        }
         append_audit_event(
             &tx,
             observed_wall_s,
             "INFO",
             &format!(
-                "Colab balance refreshed: {} CU (oldest tranche {}d)",
+                "Colab balance refreshed ({profile_id}): {} CU (oldest tranche {}d)",
                 balance_mcu.format_cu(),
                 oldest_tranche_age_days
             ),
@@ -995,20 +1401,43 @@ impl LedgerWriter {
         max_cost_uusd: MicroUsd,
         wall_s: i64,
     ) -> Result<i64, StoreError> {
+        self.reserve_gcp_spend_for_account(
+            DEFAULT_PROFILE_ID,
+            idempotency_key,
+            owner_id,
+            project_id,
+            route,
+            max_cost_uusd,
+            wall_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_gcp_spend_for_account(
+        &mut self,
+        profile_id: &str,
+        idempotency_key: &str,
+        owner_id: &str,
+        project_id: &str,
+        route: &str,
+        max_cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<i64, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO gcp_spend_ledger( 
-                idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s 
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6)",
+            "INSERT INTO gcp_spend_ledger(
+                idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s, profile_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7)",
             params![
                 idempotency_key,
                 owner_id,
                 project_id,
                 route,
                 max_cost_uusd.0,
-                wall_s
+                wall_s,
+                profile_id,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1018,6 +1447,28 @@ impl LedgerWriter {
 
     pub fn record_gcp_spend_settled(
         &mut self,
+        idempotency_key: &str,
+        owner_id: &str,
+        project_id: &str,
+        route: &str,
+        cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<i64, StoreError> {
+        self.record_gcp_spend_settled_for_account(
+            DEFAULT_PROFILE_ID,
+            idempotency_key,
+            owner_id,
+            project_id,
+            route,
+            cost_uusd,
+            wall_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gcp_spend_settled_for_account(
+        &mut self,
+        profile_id: &str,
         idempotency_key: &str,
         owner_id: &str,
         project_id: &str,
@@ -1042,9 +1493,17 @@ impl LedgerWriter {
         }
         tx.execute(
             "INSERT INTO gcp_spend_ledger(
-                idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'SETTLED', ?6, ?6)",
-            params![idempotency_key, owner_id, project_id, route, cost_uusd.0, wall_s],
+                idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s, profile_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'SETTLED', ?6, ?6, ?7)",
+            params![
+                idempotency_key,
+                owner_id,
+                project_id,
+                route,
+                cost_uusd.0,
+                wall_s,
+                profile_id,
+            ],
         )?;
         let id = tx.last_insert_rowid();
         append_audit_event(
@@ -1052,7 +1511,7 @@ impl LedgerWriter {
             wall_s,
             "INFO",
             &format!(
-                "GCP spend settled ({owner_id} · {route}): {}",
+                "GCP spend settled ({profile_id} · {owner_id} · {route}): {}",
                 cost_uusd.format_usd()
             ),
         )?;
@@ -1449,7 +1908,7 @@ mod tests {
     #[test]
     fn ddl_core_invariants_and_no_delete_replace_guards() {
         let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
-        assert_eq!(w.schema_version(), 3);
+        assert_eq!(w.schema_version(), 5);
         pass_all_12_gates(&mut w, 1_796_000_000);
 
         // 1. P0-1 exact SQLite ceiling CHECK rejects 19,323 for (12880, 1, 5400)
@@ -1717,5 +2176,209 @@ mod tests {
         assert_eq!(snap.allowances.flow_music_used.0, 10);
         assert_eq!(snap.allowances.gcp_spent_uusd.0, 250_000);
         assert_eq!(snap.agy_quota.unwrap().buckets[0].remaining_pct, 93);
+    }
+
+    #[test]
+    fn multi_account_isolation_triggers_agy_cache_and_duplicate_subject_guard() {
+        let t0 = 1_797_000_000i64;
+        let mut w = LedgerWriter::open_in_memory(t0).unwrap();
+        let accounts = w.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].profile_id, "per");
+        assert_eq!(accounts[0].alias, "Personal");
+        assert_eq!(accounts[0].short_code, "PER");
+        assert_eq!(accounts[1].profile_id, "lsc");
+        assert_eq!(accounts[1].alias, "LSC");
+        assert_eq!(accounts[1].short_code, "LSC");
+        assert_eq!(accounts[1].keychain_service, "ultra-cockpit.colab");
+        assert_eq!(accounts[1].keychain_account, "lsc");
+
+        // Independent per-account GPU lanes and 18,000 mCU/h triggers (Decision 2A).
+        pass_all_12_gates(&mut w, t0);
+        w.record_balance_refresh_for_account("per", MilliCu(1_400_000), t0, 10)
+            .unwrap();
+        w.record_balance_refresh_for_account("lsc", MilliCu(1_000_000), t0, 10)
+            .unwrap();
+        let (l_per, dec_per) = w
+            .admit_lease_for_account(
+                &AdmissionPolicy::default(),
+                "per",
+                "idem-per-gpu",
+                "lease-per-gpu",
+                "TPSExperiments",
+                Accelerator::G4Blackwell,
+                Seconds(1_800),
+                None,
+                "per G4",
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+        assert!(l_per.is_some() && dec_per.allowed);
+
+        // Same local owner can concurrently launch a second G4 on LSC (cross-account pool, independent GPU lane)!
+        let (l_lsc, dec_lsc) = w
+            .admit_lease_for_account(
+                &AdmissionPolicy::default(),
+                "lsc",
+                "idem-lsc-gpu",
+                "lease-lsc-gpu",
+                "TPSExperiments",
+                Accelerator::G4Blackwell,
+                Seconds(1_800),
+                None,
+                "lsc G4",
+                None,
+                t0 + 2,
+            )
+            .unwrap();
+        assert!(l_lsc.is_some() && dec_lsc.allowed);
+
+        // Second GPU or >18,000 mCU/h on LSC MUST still fail per-account SQLite trigger!
+        assert!(
+            w.raw_connection()
+                .execute(
+                    "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                     rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id)
+                     VALUES ('l-lsc-tpu','k-lsc-tpu','TPSExperiments','TPU','TPU v6e-1','RESERVED',
+                     7004,600,960,3036,1797000003,'over','lsc')",
+                    [],
+                )
+                .is_err()
+        );
+
+        // Independent $36.00 GCP ceiling per account ($72 total fleet).
+        w.reserve_gcp_spend_for_account(
+            "per",
+            "gcp-per-full",
+            "mag-collector",
+            "proj-per",
+            "batch",
+            MicroUsd(36_000_000),
+            t0 + 5,
+        )
+        .unwrap();
+        w.reserve_gcp_spend_for_account(
+            "lsc",
+            "gcp-lsc-full",
+            "mag-collector",
+            "proj-lsc",
+            "batch",
+            MicroUsd(36_000_000),
+            t0 + 6,
+        )
+        .unwrap();
+        assert!(
+            w.reserve_gcp_spend_for_account(
+                "lsc",
+                "gcp-lsc-over",
+                "mag-collector",
+                "proj-lsc",
+                "batch",
+                MicroUsd(1),
+                t0 + 7,
+            )
+            .is_err()
+        );
+
+        // Decision 3A: live active + cached inactive agy snapshot preserved across account switch.
+        let agy_per = ultra_contract::AgyQuotaView {
+            observed_wall_s: Some(t0 + 10),
+            cli_version: "1.5.31".into(),
+            ok: true,
+            summary_label: "Gemini 90% 5h · 80% 7d".into(),
+            buckets: vec![],
+            error: None,
+        };
+        let active_id = w
+            .upsert_active_agy_quota(t0 + 10, true, &serde_json::to_string(&agy_per).unwrap())
+            .unwrap();
+        assert_eq!(active_id, "per");
+        w.set_active_agy_account("lsc", t0 + 20).unwrap();
+        let agy_lsc = ultra_contract::AgyQuotaView {
+            observed_wall_s: Some(t0 + 30),
+            cli_version: "1.5.31".into(),
+            ok: true,
+            summary_label: "Gemini 100% 5h · 100% 7d".into(),
+            buckets: vec![],
+            error: None,
+        };
+        let active_id2 = w
+            .upsert_active_agy_quota(t0 + 30, true, &serde_json::to_string(&agy_lsc).unwrap())
+            .unwrap();
+        assert_eq!(active_id2, "lsc");
+
+        // Record two distinct Colab subjects and verify combined fleet CU (1400 + 1000 = 2400 CU).
+        let mk_check = |sub: char, balance_mcu: i64| ultra_contract::ColabCheck {
+            checked_wall_s: t0 + 40,
+            auth: ultra_contract::ColabAuth::Oauth,
+            account_id: Some(sub.to_string().repeat(64)),
+            stage: ultra_contract::ColabStage::Usage,
+            issue: None,
+            reading: Some(ultra_contract::AccountReading {
+                observed_wall_s: t0 + 40,
+                balance_mcu: MilliCu(balance_mcu),
+                rate_mcu_h: MilliCu::ZERO,
+                active_assignments: 0,
+            }),
+            inventory: Default::default(),
+        };
+        w.record_colab_check_for_profile("per", &mk_check('a', 1_400_000))
+            .unwrap();
+        w.record_colab_check_for_profile("lsc", &mk_check('b', 1_000_000))
+            .unwrap();
+
+        let snap = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            t0 + 45,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: t0 + 45,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(snap.accounts.len(), 2);
+        assert_eq!(snap.allowances.colab_available_mcu, MilliCu(2_400_000));
+        assert_eq!(snap.allowances.gcp_active_cap_uusd, MicroUsd(72_000_000));
+        assert_eq!(snap.allowances.flow_video_cap.0, 19_000);
+        assert_eq!(snap.allowances.flow_music_cap.0, 58_000);
+        assert_eq!(snap.max_combined_rate_mcu_h, MilliCu(36_000));
+        assert_eq!(snap.combined_rate_mcu_h, MilliCu(25_760));
+        // Inactive per agy snapshot was preserved!
+        let per_agy = snap.accounts[0].agy.as_ref().unwrap();
+        assert!(!per_agy.is_active_cli_account);
+        assert_eq!(per_agy.observed_wall_s, Some(t0 + 10));
+        assert_eq!(
+            per_agy.quota.as_ref().unwrap().summary_label,
+            "Gemini 90% 5h · 80% 7d"
+        );
+        let lsc_agy = snap.accounts[1].agy.as_ref().unwrap();
+        assert!(lsc_agy.is_active_cli_account);
+        assert_eq!(lsc_agy.observed_wall_s, Some(t0 + 30));
+
+        // Duplicate Google subject guard: if LSC authenticates as subject 'a', NEVER double-count!
+        w.record_colab_check_for_profile("lsc", &mk_check('a', 1_400_000))
+            .unwrap();
+        let dup_snap = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            2,
+            t0 + 50,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: t0 + 50,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(dup_snap.accounts[1].duplicate_of_profile_id.as_deref(), Some("per"));
+        assert_eq!(dup_snap.allowances.colab_available_mcu, MilliCu(1_400_000));
     }
 }

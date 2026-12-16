@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 use tokio::sync::watch;
 use tracing::{info, warn};
-use ultra_control::colab::{run_outbox_worker, run_settlement_watcher};
 use ultra_control::collectors::{CollectorConfig, run_telemetry_loop};
 use ultra_control::ipc::serve_unix_ipc;
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
@@ -88,14 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         daemon.sync_notifier(),
         shutdown_rx.clone(),
     ));
-    let outbox_handle = (!collector_cfg.disabled)
-        .then(|| tokio::spawn(run_outbox_worker(daemon.clone(), shutdown_rx.clone())));
-    let settlement_handle = (!collector_cfg.disabled).then(|| {
-        tokio::spawn(run_settlement_watcher(
-            daemon.clone(),
-            shutdown_rx.clone(),
-        ))
-    });
+    // This daemon observes Colab only. Pending runtime commands stay in the ledger.
     let ipc_sock = sock_path.clone();
     let ipc_daemon = daemon.clone();
     let ipc_rx = shutdown_rx.clone();
@@ -115,12 +107,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(true);
     let _ = reaper_handle.await;
     let _ = telemetry_handle.await;
-    if let Some(h) = outbox_handle {
-        let _ = h.await;
-    }
-    if let Some(h) = settlement_handle {
-        let _ = h.await;
-    }
     let _ = ipc_handle.await;
     Ok(())
 }

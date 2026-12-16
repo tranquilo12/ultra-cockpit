@@ -272,7 +272,7 @@ async fn mcp_rpc_handler(
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match tool_name {
                 "ultra_lease_status" | "ultra_budget_summary" | "ultra_gate_status" => {
-                    let snap = state.daemon.latest_snapshot();
+                    let snap = state.daemon.latest_snapshot_bundle().public_snapshot();
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -336,6 +336,10 @@ async fn mcp_rpc_handler(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let account_id = args
+                        .get("account_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     let resp = state
                         .daemon
                         .dispatch(IpcEnvelope {
@@ -343,6 +347,7 @@ async fn mcp_rpc_handler(
                             idempotency_key: idem,
                             caller: "mcp-proxy".to_string(),
                             request: IpcRequest::RequestLease {
+                                account_id,
                                 owner_id,
                                 accelerator,
                                 ttl_s: Seconds(ttl_s),
@@ -373,27 +378,10 @@ async fn mcp_rpc_handler(
                             })),
                         );
                     }
-                    let lease_id = args.get("lease_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let snap = state.daemon.latest_snapshot_arc();
-                    let active = snap.active_leases.iter().any(|l| {
-                        l.lease_id == lease_id && l.state == ultra_domain::LeaseState::Active
-                    });
-                    if !active {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32002, "message": "No ACTIVE LeaseGrant for lease_id" }
-                            })),
-                        );
-                    }
                     (
-                        StatusCode::OK,
-                        Json(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": { "accepted": true, "lease_id": lease_id }
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32002, "message": "Colab runtime control is disabled." }
                         })),
                     )
                 }
@@ -513,7 +501,11 @@ async fn kill_handler(
         })
         .await;
     (
-        StatusCode::OK,
+        if resp.ok {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        },
         Json(serde_json::to_value(resp).unwrap_or(json!({}))),
     )
 }

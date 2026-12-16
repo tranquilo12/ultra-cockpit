@@ -4,10 +4,11 @@ use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags};
 use ultra_contract::{
-    AdmissionBannerState, AgyQuotaView, AllowanceSummaryView, AuditEventView, BenchReceiptView,
-    CockpitSnapshot, ColabApiStatusView, DoctorReport, GateRecordView, GateStatus, GcpBillingView,
-    LeaseView, LiveServiceProbeView, OutboxItemView, OwnerBudgetView, PROTOCOL_VERSION,
-    SearchHitView, SettlementStatusView, SocketEvidenceState,
+    AccountAgyStatusView, AccountProfileView, AccountSnapshotView, AdmissionBannerState,
+    AgyQuotaView, AllowanceSummaryView, AuditEventView, BenchReceiptView, CockpitSnapshot,
+    ColabApiStatusView, DEFAULT_PROFILE_ID, DoctorReport, GateRecordView, GateStatus,
+    GcpBillingView, LeaseView, LiveServiceProbeView, OutboxItemView, OwnerBudgetView,
+    PROTOCOL_VERSION, SearchHitView, SettlementStatusView, SocketEvidenceState,
 };
 use ultra_domain::{
     Accelerator, AdmissionPolicy, BenchVerdict, DataTier, FlowCredits, LaneKind, LeaseState,
@@ -15,6 +16,7 @@ use ultra_domain::{
 };
 
 use crate::StoreError;
+use crate::monitor::parse_auth_key;
 
 /// Typed live telemetry cached in daemon memory to bypass JSON serialize/deserialize on every snapshot.
 #[derive(Debug, Clone, Default)]
@@ -23,6 +25,14 @@ pub struct InMemoryTelemetry {
     pub gcp_billing: Option<GcpBillingView>,
     pub local_services: Vec<LiveServiceProbeView>,
     pub colab_api: Option<ColabApiStatusView>,
+    pub colab_verified: bool,
+    pub colab_storage_error: bool,
+    pub account_colab_verified: HashMap<String, bool>,
+    pub account_colab_storage_error: HashMap<String, bool>,
+    pub account_gcp_billing: HashMap<String, GcpBillingView>,
+    pub account_colab_api: HashMap<String, ColabApiStatusView>,
+    pub active_agy_profile_id: Option<String>,
+    pub account_agy_cache: HashMap<String, AccountAgyStatusView>,
 }
 
 /// Short-transaction read-only snapshot reader for `cockpit.db`.
@@ -101,84 +111,33 @@ pub fn read_snapshot_with_in_memory_telemetry(
 ) -> Result<CockpitSnapshot, StoreError> {
     let policy = AdmissionPolicy::default();
 
-    let (
-        observed_balance_mcu,
-        balance_observed_wall_s,
-        oldest_tranche_age_days,
-        reconciliation_pending,
-        last_release_confirmed_wall_s,
-        colab_socket_state_s,
-        colab_socket_detail,
-        colab_balance_recorded,
-    ): (i64, i64, i64, i64, Option<i64>, String, String, bool) = match conn
+    let (reconciliation_pending, colab_socket_state_s, colab_socket_detail): (i64, String, String) =
+        conn.query_row(
+            "SELECT reconciliation_pending, colab_socket_state, colab_socket_detail
+            FROM ledger_state WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+    let has_accounts_table: bool = conn
         .prepare_cached(
-            "SELECT observed_balance_mcu, balance_observed_wall_s, oldest_tranche_age_days,
-                    reconciliation_pending, last_release_confirmed_wall_s, colab_socket_state,
-                    colab_socket_detail, colab_balance_recorded
-             FROM ledger_state WHERE id = 1",
-        )
-        .and_then(|mut s| {
-            s.query_row([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get::<_, i64>(7)? != 0,
-                ))
-            })
-        }) {
-        Ok(row) => row,
-        Err(_) => {
-            // Backward-compatible fallback for pre-v3 read-only DBs.
-            let (ob, bw, age, rp, lrc, css, csd): (
-                i64,
-                i64,
-                i64,
-                i64,
-                Option<i64>,
-                String,
-                String,
-            ) = conn.query_row(
-                "SELECT observed_balance_mcu, balance_observed_wall_s, oldest_tranche_age_days,
-                        reconciliation_pending, last_release_confirmed_wall_s, colab_socket_state,
-                        colab_socket_detail
-                 FROM ledger_state WHERE id = 1",
-                [],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )?;
-            let recorded: bool = conn.query_row(
-                "SELECT COALESCE((SELECT 1 FROM audit_events
-                  WHERE wall_s = ?1 AND summary GLOB 'Colab balance refreshed: *'
-                  ORDER BY event_id DESC LIMIT 1), 0)",
-                [bw],
-                |r| r.get(0),
-            )?;
-            (ob, bw, age, rp, lrc, css, csd, recorded)
-        }
-    };
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts')",
+        )?
+        .query_row([], |r| r.get(0))?;
 
     let mut active_leases = Vec::new();
     let mut combined_rate: i64 = 0;
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT lease_id, owner_id, lane, accelerator, state, rate_max_mcu_h, 
-                    reserved_mcu, ttl_s, tail_s, created_wall_s, release_confirmed_wall_s, job_label 
-             FROM leases WHERE state <> 'RELEASED' ORDER BY lane ASC, created_wall_s ASC",
-        )?;
+        let sql = if has_accounts_table {
+            "SELECT lease_id, profile_id, owner_id, lane, accelerator, state, rate_max_mcu_h,
+                    reserved_mcu, ttl_s, tail_s, created_wall_s, release_confirmed_wall_s, job_label
+             FROM leases WHERE state <> 'RELEASED' ORDER BY profile_id ASC, lane ASC, created_wall_s ASC"
+        } else {
+            "SELECT lease_id, 'per', owner_id, lane, accelerator, state, rate_max_mcu_h,
+                    reserved_mcu, ttl_s, tail_s, created_wall_s, release_confirmed_wall_s, job_label
+             FROM leases WHERE state <> 'RELEASED' ORDER BY lane ASC, created_wall_s ASC"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -186,17 +145,19 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, String>(11)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, String>(12)?,
             ))
         })?;
         for row in rows {
-            let (id, owner, lane_s, acc_s, st_s, rate, res, ttl, tail, created, rel, job) = row?;
+            let (id, acct_id, owner, lane_s, acc_s, st_s, rate, res, ttl, tail, created, rel, job) =
+                row?;
             let lane = LaneKind::parse(&lane_s)
                 .ok_or_else(|| StoreError::Domain(format!("invalid lane: {lane_s}")))?;
             let acc = Accelerator::parse(&acc_s)
@@ -208,6 +169,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
             }
             active_leases.push(LeaseView {
                 lease_id: id,
+                account_id: acct_id,
                 owner_id: owner,
                 lane,
                 accelerator: acc,
@@ -255,7 +217,19 @@ pub fn read_snapshot_with_in_memory_telemetry(
              FROM owner_budgets ORDER BY colab_limit_mcu DESC, gcp_limit_uusd DESC, owner_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let reserved = active_leases
+                .iter()
+                .filter(|l| l.owner_id == id)
+                .fold(0_i64, |sum, l| sum.saturating_add(l.reserved_mcu.0));
+            let remaining = r
+                .get::<_, i64>(2)?
+                .saturating_sub(r.get(1)?)
+                .saturating_sub(reserved)
+                .max(0);
             Ok(OwnerBudgetView {
+                colab_reserved_mcu: MilliCu(reserved),
+                colab_remaining_mcu: MilliCu(remaining),
                 owner_id: r.get(0)?,
                 colab_used_mcu: MilliCu(r.get(1)?),
                 colab_limit_mcu: MilliCu(r.get(2)?),
@@ -275,18 +249,39 @@ pub fn read_snapshot_with_in_memory_telemetry(
         }
     }
 
-    let (local_gcp_spent_uusd, local_reserved_uusd, local_gcp_hourly_uusd): (i64, i64, i64) = {
-        let mut stmt = conn.prepare_cached(
+    // Per-account local GCP spend totals.
+    let mut local_gcp_by_profile: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    {
+        let sql = if has_accounts_table {
             "SELECT
+                profile_id,
                 COALESCE(SUM(CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0),
                 COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_wall_s >= ?1 THEN (CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END) ELSE 0 END), 0)
-             FROM gcp_spend_ledger WHERE state <> 'CANCELLED'",
-        )?;
-        stmt.query_row([now_wall_s.saturating_sub(3_600)], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-    };
+             FROM gcp_spend_ledger WHERE state <> 'CANCELLED'
+             GROUP BY profile_id"
+        } else {
+            "SELECT
+                'per',
+                COALESCE(SUM(CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0),
+                COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_wall_s >= ?1 THEN (CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END) ELSE 0 END), 0)
+             FROM gcp_spend_ledger WHERE state <> 'CANCELLED'"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([now_wall_s.saturating_sub(3_600)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (pid, spent, reserved, hourly) = row?;
+            local_gcp_by_profile.insert(pid, (spent, reserved, hourly));
+        }
+    }
 
     let mut agy_quota: Option<AgyQuotaView> = None;
     let mut gcp_billing: Option<GcpBillingView> = None;
@@ -338,18 +333,384 @@ pub fn read_snapshot_with_in_memory_telemetry(
             }
         }
     }
-    let gcp_spent_uusd = match gcp_billing.as_ref().filter(|b| b.error.is_none()) {
-        Some(b) => b
-            .gross_uusd
-            .0
-            .saturating_add(local_reserved_uusd)
-            .max(local_gcp_spent_uusd),
-        None => local_gcp_spent_uusd,
-    };
-    let gcp_hourly_uusd = match gcp_billing.as_ref().filter(|b| b.error.is_none()) {
-        Some(b) => b.hourly_gross_uusd.0.max(local_gcp_hourly_uusd),
-        None => local_gcp_hourly_uusd,
-    };
+
+    // Read multi-account registry, per-account telemetry, Agy cache, and per-account gates.
+    let mut profiles: Vec<AccountProfileView> = Vec::new();
+    let mut account_recon_map: HashMap<String, bool> = HashMap::new();
+    let mut account_agy_map: HashMap<String, AccountAgyStatusView> = HashMap::new();
+    let mut account_gcp_map: HashMap<String, GcpBillingView> = HashMap::new();
+    let mut account_api_map: HashMap<String, ColabApiStatusView> = HashMap::new();
+    let mut account_gates_passed: HashMap<(String, String), bool> = HashMap::new();
+
+    if has_accounts_table {
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, alias, short_code, display_order, enabled, colab_auth,
+                        keychain_service, keychain_account, gcp_project_id, bq_billing_table,
+                        gcloud_config, adc_credentials_path, verified_subject_id
+                 FROM accounts
+                 ORDER BY display_order ASC, profile_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AccountProfileView {
+                    profile_id: r.get(0)?,
+                    alias: r.get(1)?,
+                    short_code: r.get(2)?,
+                    display_order: r.get::<_, i64>(3)? as u32,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    colab_auth: parse_auth_key(&r.get::<_, String>(5)?),
+                    keychain_service: r.get(6)?,
+                    keychain_account: r.get(7)?,
+                    gcp_project_id: r.get(8)?,
+                    bq_billing_table: r.get(9)?,
+                    gcloud_config: r.get(10)?,
+                    adc_credentials_path: r.get(11)?,
+                    verified_subject_id: r.get(12)?,
+                })
+            })?;
+            for row in rows {
+                profiles.push(row?);
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, reconciliation_pending FROM account_ledger_state",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (pid, recon) = row?;
+                account_recon_map.insert(pid, recon);
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, is_active_cli_account, observed_wall_s, payload_json
+                 FROM account_agy_cache",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, active, obs, payload) = row?;
+                let parsed = if payload.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<AgyQuotaView>(&payload).ok()
+                };
+                let effective_obs = parsed.as_ref().and_then(|q| q.observed_wall_s).or(
+                    if obs > 0 { Some(obs) } else { None },
+                );
+                account_agy_map.insert(
+                    pid,
+                    AccountAgyStatusView {
+                        is_active_cli_account: active,
+                        observed_wall_s: effective_obs,
+                        quota: parsed,
+                    },
+                );
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, source_key, payload_json FROM account_telemetry_cache",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, key, payload) = row?;
+                match key.as_str() {
+                    "gcp_billing" => {
+                        if let Ok(parsed) = serde_json::from_str::<GcpBillingView>(&payload) {
+                            account_gcp_map.insert(pid, parsed);
+                        }
+                    }
+                    "colab_api" => {
+                        if let Ok(parsed) = serde_json::from_str::<ColabApiStatusView>(&payload) {
+                            account_api_map.insert(pid, parsed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT g.profile_id, g.gate_id, g.status
+                 FROM account_gate_audit_seq g
+                 INNER JOIN (
+                     SELECT profile_id, gate_id, MAX(seq) AS max_seq
+                     FROM account_gate_audit_seq
+                     GROUP BY profile_id, gate_id
+                 ) m ON g.profile_id = m.profile_id AND g.gate_id = m.gate_id AND g.seq = m.max_seq",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, gid, st) = row?;
+                account_gates_passed.insert((pid, gid), st == "PASS");
+            }
+        }
+    }
+
+    if let Some(mem) = in_memory_telemetry {
+        for (pid, billing) in &mem.account_gcp_billing {
+            account_gcp_map.insert(pid.clone(), billing.clone());
+        }
+        for (pid, api_view) in &mem.account_colab_api {
+            account_api_map.insert(pid.clone(), api_view.clone());
+        }
+        for (pid, agy_status) in &mem.account_agy_cache {
+            account_agy_map.insert(pid.clone(), agy_status.clone());
+        }
+        if let Some(ref active_pid) = mem.active_agy_profile_id {
+            for (pid, st) in &mut account_agy_map {
+                st.is_active_cli_account = pid == active_pid;
+            }
+            if let Some(ref live_q) = agy_quota {
+                account_agy_map.insert(
+                    active_pid.clone(),
+                    AccountAgyStatusView {
+                        is_active_cli_account: true,
+                        observed_wall_s: live_q.observed_wall_s,
+                        quota: Some(live_q.clone()),
+                    },
+                );
+            }
+        }
+    }
+
+    // Ensure the active agy account reflects live agy_quota if present in memory/cache.
+    if let Some(ref live_q) = agy_quota {
+        let active_pid = account_agy_map
+            .iter()
+            .find(|(_, v)| v.is_active_cli_account)
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+        let entry = account_agy_map
+            .entry(active_pid)
+            .or_insert(AccountAgyStatusView {
+                is_active_cli_account: true,
+                observed_wall_s: live_q.observed_wall_s,
+                quota: None,
+            });
+        if entry.quota.is_none()
+            || live_q.observed_wall_s.unwrap_or(0) >= entry.observed_wall_s.unwrap_or(0)
+        {
+            entry.is_active_cli_account = true;
+            entry.observed_wall_s = live_q.observed_wall_s;
+            entry.quota = Some(live_q.clone());
+        }
+    }
+
+    // Build per-account snapshots + duplicate-subject guard + fleet rollups.
+    let mut accounts: Vec<AccountSnapshotView> = Vec::with_capacity(profiles.len());
+    let mut seen_subjects: HashMap<String, String> = HashMap::new();
+    let mut primary_api: Option<ColabApiStatusView> = None;
+    let mut primary_ledger_age_s: u64 = 0;
+    let mut fleet_colab_recorded = false;
+    let mut fleet_colab_available_mcu: i64 = 0;
+    let mut fleet_gcp_spent_uusd: i64 = 0;
+    let mut fleet_gcp_hourly_uusd: i64 = 0;
+    let mut distinct_enabled_count: i64 = 0;
+
+    for profile in profiles {
+        let pid = profile.profile_id.clone();
+        let acct_recon =
+            account_recon_map.get(&pid).copied().unwrap_or(false)
+                || (pid == DEFAULT_PROFILE_ID && reconciliation_pending != 0);
+        let acct_leases_count = active_leases
+            .iter()
+            .filter(|l| l.account_id == pid)
+            .count() as u32;
+        let acct_rate: i64 = active_leases
+            .iter()
+            .filter(|l| l.account_id == pid && l.state.potentially_burning())
+            .fold(0_i64, |sum, l| sum.saturating_add(l.rate_max_mcu_h.0));
+
+        let acct_unresolved = acct_recon || !outbox_pending.is_empty() || !daemon_connected;
+        let mut acct_monitor = crate::monitor::read_monitor_for_profile(
+            conn,
+            &pid,
+            now_wall_s,
+            policy.max_balance_age_s.0,
+            &active_leases,
+            acct_unresolved,
+        )?;
+        let acct_verified = in_memory_telemetry.is_none_or(|mem| {
+            mem.account_colab_verified
+                .get(&pid)
+                .copied()
+                .unwrap_or(pid == DEFAULT_PROFILE_ID && mem.colab_verified)
+        });
+        if !daemon_connected || !acct_verified {
+            acct_monitor.stale = true;
+            acct_monitor.estimated_minutes = None;
+            acct_monitor.check = None;
+        }
+        let acct_storage_err = in_memory_telemetry.is_some_and(|mem| {
+            mem.account_colab_storage_error
+                .get(&pid)
+                .copied()
+                .unwrap_or(pid == DEFAULT_PROFILE_ID && mem.colab_storage_error)
+        });
+        acct_monitor.storage_error = acct_storage_err;
+        if acct_monitor.storage_error {
+            acct_monitor.history.clear();
+            acct_monitor.history_account_id = None;
+        }
+
+        let current_reading = acct_monitor
+            .check
+            .as_ref()
+            .and_then(|c| c.reading.as_ref())
+            .filter(|_| !acct_monitor.stale);
+        let acct_balance_recorded = current_reading.is_some();
+        let acct_available_mcu = current_reading.map_or(0, |r| r.balance_mcu.0);
+
+        // Duplicate Google subject guard: never double-count CU if two profiles signed into the same account!
+        let active_subject = acct_monitor
+            .check
+            .as_ref()
+            .and_then(|c| c.account_id.as_ref())
+            .or(profile.verified_subject_id.as_ref())
+            .cloned();
+        let duplicate_of_profile_id = if profile.enabled {
+            if let Some(ref subj) = active_subject {
+                if let Some(first_pid) = seen_subjects.get(subj) {
+                    Some(first_pid.clone())
+                } else {
+                    seen_subjects.insert(subj.clone(), pid.clone());
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (local_spent, local_reserved, local_hourly) = local_gcp_by_profile
+            .get(&pid)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let acct_gcp_billing = account_gcp_map.get(&pid).cloned().or_else(|| {
+            if pid == DEFAULT_PROFILE_ID {
+                gcp_billing.clone()
+            } else {
+                None
+            }
+        });
+        let acct_gcp_spent = match acct_gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+            Some(b) => b
+                .gross_uusd
+                .0
+                .saturating_add(local_reserved)
+                .max(local_spent),
+            None => local_spent,
+        };
+        let acct_gcp_hourly = match acct_gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+            Some(b) => b.hourly_gross_uusd.0.max(local_hourly),
+            None => local_hourly,
+        };
+
+        let mut acct_api = account_api_map
+            .get(&pid)
+            .cloned()
+            .or_else(|| {
+                if pid == DEFAULT_PROFILE_ID {
+                    colab_api.clone()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        if acct_api.project_id.is_empty()
+            && let Some(ref proj) = profile.gcp_project_id
+        {
+            acct_api.project_id = proj.clone();
+        }
+        acct_api.live_rate_mcu_h = current_reading.map(|r| r.rate_mcu_h);
+        acct_api.active_assignments = current_reading.map(|r| r.active_assignments);
+        acct_api.monitor = Some(Box::new(acct_monitor.clone()));
+
+        let acct_agy = account_agy_map
+            .get(&pid)
+            .cloned()
+            .or(Some(AccountAgyStatusView {
+                is_active_cli_account: false,
+                observed_wall_s: None,
+                quota: None,
+            }));
+
+        let g1_passed = account_gates_passed
+            .get(&(pid.clone(), "G1".to_string()))
+            .copied()
+            .unwrap_or(false);
+        let g11_passed = account_gates_passed
+            .get(&(pid.clone(), "G11".to_string()))
+            .copied()
+            .unwrap_or(false);
+
+        if pid == DEFAULT_PROFILE_ID || primary_api.is_none() {
+            primary_api = Some(acct_api.clone());
+            primary_ledger_age_s = acct_monitor.history.first().map_or(0, |r| {
+                now_wall_s.saturating_sub(r.observed_wall_s).max(0) as u64
+            });
+        }
+
+        if profile.enabled && duplicate_of_profile_id.is_none() {
+            distinct_enabled_count += 1;
+            if acct_balance_recorded {
+                fleet_colab_recorded = true;
+                fleet_colab_available_mcu =
+                    fleet_colab_available_mcu.saturating_add(acct_available_mcu);
+            }
+            fleet_gcp_spent_uusd = fleet_gcp_spent_uusd.saturating_add(acct_gcp_spent);
+            fleet_gcp_hourly_uusd = fleet_gcp_hourly_uusd.saturating_add(acct_gcp_hourly);
+        }
+
+        accounts.push(AccountSnapshotView {
+            profile,
+            duplicate_of_profile_id,
+            colab_balance_recorded: acct_balance_recorded,
+            colab_available_mcu: MilliCu(acct_available_mcu),
+            colab_floor_mcu: MilliCu::SOFT_FLOOR,
+            combined_rate_mcu_h: MilliCu(acct_rate),
+            max_combined_rate_mcu_h: policy.max_combined_rate_mcu_h,
+            active_lease_count: acct_leases_count,
+            reconciliation_pending: acct_recon,
+            gcp_spent_uusd: MicroUsd(acct_gcp_spent),
+            gcp_active_cap_uusd: policy.gcp_active_ceiling_uusd,
+            gcp_hourly_uusd: MicroUsd(acct_gcp_hourly),
+            flow_video_cap: FlowCredits(9_500),
+            flow_music_cap: FlowCredits(29_000),
+            g1_passed,
+            g11_passed,
+            monitor: Some(Box::new(acct_monitor)),
+            gcp_billing: acct_gcp_billing,
+            colab_api: Some(acct_api),
+            agy: acct_agy,
+        });
+    }
+
+    let fleet_scale = distinct_enabled_count.max(1);
     let coding_window_label = match agy_quota.as_ref() {
         Some(q) if q.ok => q.summary_label.clone(),
         Some(_) => "agy usage error (check System)".to_string(),
@@ -485,121 +846,42 @@ pub fn read_snapshot_with_in_memory_telemetry(
         _ => SocketEvidenceState::Unknown,
     };
 
-    // Derive settlement status
-    let has_stopping = active_leases
+    let any_pending_mcu = accounts.iter().any(|a| {
+        a.monitor
+            .as_ref()
+            .is_some_and(|m| m.pending_mcu.0 > 0)
+    });
+    let any_account_recon =
+        reconciliation_pending != 0 || accounts.iter().any(|a| a.reconciliation_pending);
+    let settling = active_leases
         .iter()
-        .any(|l| l.state == LeaseState::StopRequested);
-    let has_unknown = active_leases.iter().any(|l| l.state == LeaseState::Unknown);
-    let settlement = if has_stopping {
-        SettlementStatusView {
-            label: "Await release".to_string(),
-            cooldown_remaining_s: None,
-            awaiting_balance_refresh: false,
-        }
-    } else if let Some(rel_wall) = last_release_confirmed_wall_s {
-        let ready_at = rel_wall.saturating_add(policy.settle_cooldown_s.0 as i64);
-        if now_wall_s < ready_at {
-            let rem = (ready_at - now_wall_s) as u64;
-            SettlementStatusView {
-                label: format!("Settling {rem}s"),
-                cooldown_remaining_s: Some(rem),
-                awaiting_balance_refresh: true,
-            }
-        } else if balance_observed_wall_s < ready_at {
-            SettlementStatusView {
-                label: "Await balance".to_string(),
-                cooldown_remaining_s: Some(0),
-                awaiting_balance_refresh: true,
-            }
+        .any(|l| matches!(l.state, LeaseState::Settling | LeaseState::ReleaseConfirmed))
+        || any_pending_mcu;
+    let unresolved = any_account_recon
+        || active_leases
+            .iter()
+            .any(|l| matches!(l.state, LeaseState::Unknown | LeaseState::StopRequested));
+    let settlement = SettlementStatusView {
+        label: if unresolved {
+            "Release unverified"
+        } else if settling {
+            "Settlement unverified"
         } else {
-            SettlementStatusView {
-                label: "Settled".to_string(),
-                cooldown_remaining_s: None,
-                awaiting_balance_refresh: false,
-            }
+            "No pending local settlement"
         }
-    } else {
-        SettlementStatusView {
-            label: "Clear".to_string(),
-            cooldown_remaining_s: None,
-            awaiting_balance_refresh: false,
-        }
+        .into(),
+        cooldown_remaining_s: None,
+        awaiting_balance_refresh: settling,
     };
 
-    // Derive top-level operational admission banner (Operational State First!).
-    let ledger_age_s = now_wall_s.saturating_sub(balance_observed_wall_s).max(0) as u64;
-    let day83_unlocked = oldest_tranche_age_days >= i64::from(policy.fifo_unlock_age_days);
-    let active_cap = if day83_unlocked {
-        MilliCu(960_000)
-    } else {
-        MilliCu(920_000)
-    };
-    let floor_mcu = if day83_unlocked {
-        policy.hard_cliff_mcu
-    } else {
-        MilliCu::SOFT_FLOOR
-    };
-
-    let (admission_state, admission_reason) = if !daemon_connected {
-        (
-            AdmissionBannerState::Blocked,
-            "Daemon offline (read-only diagnostics)".to_string(),
-        )
-    } else if colab_socket_evidence == SocketEvidenceState::Violation {
-        (
-            AdmissionBannerState::Blocked,
-            "Zero-Port socket violation detected".to_string(),
-        )
-    } else if reconciliation_pending != 0 || has_unknown {
-        (
-            AdmissionBannerState::Hold,
-            "Reconciliation pending after sleep/interruption".to_string(),
-        )
-    } else if has_stopping {
-        (
-            AdmissionBannerState::Hold,
-            "Release confirmation pending".to_string(),
-        )
-    } else if settlement.cooldown_remaining_s.is_some() || settlement.awaiting_balance_refresh {
-        (
-            AdmissionBannerState::Hold,
-            format!("Settlement active ({})", settlement.label),
-        )
-    } else if combined_rate > policy.max_combined_rate_mcu_h.0 {
-        (
-            AdmissionBannerState::Blocked,
-            format!("Combined rate {combined_rate} > 18,000 mCU/h"),
-        )
-    } else if observed_balance_mcu <= floor_mcu.0 {
-        (
-            AdmissionBannerState::Blocked,
-            format!(
-                "Balance {} <= {} CU floor",
-                MilliCu(observed_balance_mcu).format_cu_short(),
-                floor_mcu.format_cu_short()
-            ),
-        )
-    } else if let Some(ref g) = first_non_pass_gate {
-        (
-            AdmissionBannerState::Blocked,
-            format!("Gate {g} blocks production compute"),
-        )
-    } else if !colab_balance_recorded {
-        (
-            AdmissionBannerState::Hold,
-            "No Colab balance on record".to_owned(),
-        )
-    } else if ledger_age_s > policy.max_balance_age_s.0 {
-        (
-            AdmissionBannerState::Hold,
-            format!("Stale balance observation ({}s)", ledger_age_s),
-        )
-    } else {
-        (
-            AdmissionBannerState::Allow,
-            "All 12 gates current; reserves healthy".to_string(),
-        )
-    };
+    let admission_state = AdmissionBannerState::Blocked;
+    let mut admission_reason = String::from("Monitoring only. Runtime control is disabled.");
+    if unresolved || settling {
+        admission_reason.push_str(&format!(" {}.", settlement.label));
+    }
+    if let Some(gate) = first_non_pass_gate {
+        admission_reason.push_str(&format!(" {gate}."));
+    }
 
     let mac_binding_status = if doctor.mac_loopback_ok {
         "Loopback only".to_string()
@@ -620,9 +902,9 @@ pub fn read_snapshot_with_in_memory_telemetry(
         protocol_version: PROTOCOL_VERSION,
         snapshot_seq,
         captured_wall_s: now_wall_s,
-        ledger_age_s,
+        ledger_age_s: primary_ledger_age_s,
         daemon_connected,
-        reconciliation_pending: reconciliation_pending != 0,
+        reconciliation_pending: any_account_recon,
         admission_state,
         admission_reason,
         mac_binding_status,
@@ -630,24 +912,34 @@ pub fn read_snapshot_with_in_memory_telemetry(
         colab_socket_detail,
         active_leases,
         combined_rate_mcu_h: MilliCu(combined_rate),
-        max_combined_rate_mcu_h: policy.max_combined_rate_mcu_h,
+        max_combined_rate_mcu_h: MilliCu(
+            policy
+                .max_combined_rate_mcu_h
+                .0
+                .saturating_mul(fleet_scale),
+        ),
         outbox_pending,
         settlement,
         allowances: AllowanceSummaryView {
-            colab_balance_recorded,
-            colab_available_mcu: MilliCu(observed_balance_mcu),
-            colab_active_cap_mcu: active_cap,
-            colab_floor_mcu: floor_mcu,
-            colab_day83_unlocked: day83_unlocked,
-            oldest_tranche_age_days: oldest_tranche_age_days as u16,
-            gcp_spent_uusd: MicroUsd(gcp_spent_uusd),
-            gcp_active_cap_uusd: policy.gcp_active_ceiling_uusd,
-            gcp_hourly_uusd: MicroUsd(gcp_hourly_uusd),
+            colab_balance_recorded: fleet_colab_recorded,
+            colab_available_mcu: MilliCu(fleet_colab_available_mcu),
+            colab_active_cap_mcu: MilliCu::ZERO,
+            colab_floor_mcu: MilliCu::SOFT_FLOOR,
+            colab_day83_unlocked: false,
+            oldest_tranche_age_days: 0,
+            gcp_spent_uusd: MicroUsd(fleet_gcp_spent_uusd),
+            gcp_active_cap_uusd: MicroUsd(
+                policy
+                    .gcp_active_ceiling_uusd
+                    .0
+                    .saturating_mul(fleet_scale),
+            ),
+            gcp_hourly_uusd: MicroUsd(fleet_gcp_hourly_uusd),
             gcp_hourly_stop_uusd: policy.gcp_hourly_stop_uusd,
             flow_video_used: FlowCredits(total_fv_used),
-            flow_video_cap: FlowCredits(9_500),
+            flow_video_cap: FlowCredits(9_500_i64.saturating_mul(fleet_scale)),
             flow_music_used: FlowCredits(total_fm_used),
-            flow_music_cap: FlowCredits(29_000),
+            flow_music_cap: FlowCredits(29_000_i64.saturating_mul(fleet_scale)),
             coding_window_label,
             jules_deadline_note,
         },
@@ -662,7 +954,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
         agy_quota,
         gcp_billing,
         local_services,
-        colab_api,
+        colab_api: primary_api.or(colab_api),
+        accounts,
     })
 }
 

@@ -199,7 +199,9 @@ async fn handle_client(
             }
         };
 
-        if let IpcRequest::Subscribe { since_seq } = envelope.request {
+        if envelope.protocol_version == PROTOCOL_VERSION
+            && let IpcRequest::Subscribe { since_seq } = envelope.request
+        {
             let mut seq_rx = daemon.subscribe_seq();
             let initial = daemon.latest_snapshot_bundle();
             if initial.snapshot.snapshot_seq > since_seq {

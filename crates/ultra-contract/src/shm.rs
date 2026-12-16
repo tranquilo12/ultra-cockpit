@@ -1,7 +1,7 @@
 //! Zero-syscall 4 KiB `mmap` seqlock status header (`status.shm`, mode `0600`).
 //!
-//! Enables ~15–25 ns reads of scalar cockpit admission and allowance state from any
-//! local process without socket round-trips or SQLite queries.
+//! Enables ~15–25 ns reads of scalar cockpit admission, fleet allowance, and up to four
+//! per-account CU status slots from any local process without socket round-trips or SQLite queries.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -12,8 +12,26 @@ use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, fen
 use crate::{AdmissionBannerState, CockpitSnapshot, SocketEvidenceState};
 
 pub const SHM_MAGIC: u64 = 0x554C_5452_4153_4831; // "ULTRASH1"
-pub const SHM_VERSION: u32 = 1;
+pub const SHM_VERSION: u32 = 2;
 pub const SHM_PAGE_BYTES: usize = 4096;
+pub const SHM_MAX_ACCOUNTS: usize = 4;
+
+pub const ACCOUNT_FLAG_ENABLED: u8 = 1 << 0;
+pub const ACCOUNT_FLAG_DUPLICATE: u8 = 1 << 1;
+
+#[repr(C)]
+pub struct AccountShmSlot {
+    pub colab_available_mcu: AtomicI64,
+    pub live_rate_mcu_h: AtomicI64,
+    pub observed_wall_s: AtomicI64,
+    pub short_code: [AtomicU8; 4],
+    pub balance_recorded: AtomicU8,
+    pub stale: AtomicU8,
+    pub active_assignments: AtomicU8,
+    pub flags: AtomicU8,
+}
+
+const _: () = assert!(std::mem::size_of::<AccountShmSlot>() == 32);
 
 #[repr(C, align(64))]
 pub struct StatusShmPage {
@@ -36,10 +54,39 @@ pub struct StatusShmPage {
     pub colab_socket_evidence: AtomicU8,
     pub active_lease_count: AtomicU8,
     pub outbox_pending_count: AtomicU8,
-    _reserved: [u8; 4096 - 102],
+    pub account_count: AtomicU8,
+    pub _pad0: u8,
+    pub accounts: [AccountShmSlot; SHM_MAX_ACCOUNTS],
+    _reserved: [u8; SHM_PAGE_BYTES - 232],
 }
 
 const _: () = assert!(std::mem::size_of::<StatusShmPage>() == SHM_PAGE_BYTES);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, account_count) == 102);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, accounts) == 104);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountShmCopy {
+    pub colab_available_mcu: i64,
+    pub live_rate_mcu_h: i64,
+    pub observed_wall_s: i64,
+    pub short_code: [u8; 4],
+    pub balance_recorded: bool,
+    pub stale: bool,
+    pub active_assignments: u8,
+    pub enabled: bool,
+    pub duplicate_subject: bool,
+}
+
+impl AccountShmCopy {
+    pub fn short_code_str(&self) -> String {
+        let end = self
+            .short_code
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.short_code.len());
+        String::from_utf8_lossy(&self.short_code[..end]).into_owned()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusShmCopy {
@@ -59,6 +106,8 @@ pub struct StatusShmCopy {
     pub colab_socket_evidence: SocketEvidenceState,
     pub active_lease_count: u8,
     pub outbox_pending_count: u8,
+    pub account_count: u8,
+    pub accounts: [AccountShmCopy; SHM_MAX_ACCOUNTS],
 }
 
 fn encode_admission(s: AdmissionBannerState) -> u8 {
@@ -93,6 +142,14 @@ fn decode_socket(v: u8) -> SocketEvidenceState {
         2 => SocketEvidenceState::Violation,
         _ => SocketEvidenceState::Unknown,
     }
+}
+
+fn encode_short_code(code: &str) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    for (dst, src) in out.iter_mut().zip(code.bytes()) {
+        *dst = src;
+    }
+    out
 }
 
 pub struct StatusShmWriter {
@@ -222,6 +279,67 @@ impl StatusShmWriter {
             Ordering::Relaxed,
         );
 
+        let count = snap.accounts.len().min(SHM_MAX_ACCOUNTS);
+        p.account_count.store(count as u8, Ordering::Relaxed);
+        for (idx, slot) in p.accounts.iter().enumerate() {
+            if let Some(acct) = snap.accounts.get(idx) {
+                let current_reading = acct.monitor.as_ref().and_then(|m| {
+                    if m.stale || m.storage_error {
+                        return None;
+                    }
+                    let c = m.check.as_ref()?;
+                    if c.issue.is_some() {
+                        return None;
+                    }
+                    c.reading.as_ref()
+                });
+                let stale = acct.monitor.as_ref().is_none_or(|m| m.stale);
+                let live_rate = current_reading.map_or(0, |r| r.rate_mcu_h.0);
+                let observed_wall = current_reading
+                    .map(|r| r.observed_wall_s)
+                    .or_else(|| {
+                        acct.monitor
+                            .as_ref()
+                            .and_then(|m| m.history.first().map(|r| r.observed_wall_s))
+                    })
+                    .unwrap_or(0);
+                let assignments = current_reading
+                    .map_or(0, |r| r.active_assignments.min(u32::from(u8::MAX)) as u8);
+                let code = encode_short_code(&acct.profile.short_code);
+                let mut flags = 0u8;
+                if acct.profile.enabled {
+                    flags |= ACCOUNT_FLAG_ENABLED;
+                }
+                if acct.duplicate_of_profile_id.is_some() {
+                    flags |= ACCOUNT_FLAG_DUPLICATE;
+                }
+                slot.colab_available_mcu
+                    .store(acct.colab_available_mcu.0, Ordering::Relaxed);
+                slot.live_rate_mcu_h.store(live_rate, Ordering::Relaxed);
+                slot.observed_wall_s.store(observed_wall, Ordering::Relaxed);
+                for (dst, byte) in slot.short_code.iter().zip(code) {
+                    dst.store(byte, Ordering::Relaxed);
+                }
+                slot.balance_recorded
+                    .store(u8::from(acct.colab_balance_recorded), Ordering::Relaxed);
+                slot.stale.store(u8::from(stale), Ordering::Relaxed);
+                slot.active_assignments
+                    .store(assignments, Ordering::Relaxed);
+                slot.flags.store(flags, Ordering::Relaxed);
+            } else {
+                slot.colab_available_mcu.store(0, Ordering::Relaxed);
+                slot.live_rate_mcu_h.store(0, Ordering::Relaxed);
+                slot.observed_wall_s.store(0, Ordering::Relaxed);
+                for dst in &slot.short_code {
+                    dst.store(0, Ordering::Relaxed);
+                }
+                slot.balance_recorded.store(0, Ordering::Relaxed);
+                slot.stale.store(1, Ordering::Relaxed);
+                slot.active_assignments.store(0, Ordering::Relaxed);
+                slot.flags.store(0, Ordering::Relaxed);
+            }
+        }
+
         fence(Ordering::Release);
         p.seqlock.store(odd.wrapping_add(1), Ordering::Release);
     }
@@ -301,6 +419,29 @@ impl StatusShmReader {
             {
                 return None;
             }
+            let mut accounts = [AccountShmCopy::default(); SHM_MAX_ACCOUNTS];
+            let account_count = p
+                .account_count
+                .load(Ordering::Relaxed)
+                .min(SHM_MAX_ACCOUNTS as u8);
+            for (dst, src) in accounts.iter_mut().zip(p.accounts.iter()) {
+                let mut code = [0u8; 4];
+                for i in 0..4 {
+                    code[i] = src.short_code[i].load(Ordering::Relaxed);
+                }
+                let flags = src.flags.load(Ordering::Relaxed);
+                *dst = AccountShmCopy {
+                    colab_available_mcu: src.colab_available_mcu.load(Ordering::Relaxed),
+                    live_rate_mcu_h: src.live_rate_mcu_h.load(Ordering::Relaxed),
+                    observed_wall_s: src.observed_wall_s.load(Ordering::Relaxed),
+                    short_code: code,
+                    balance_recorded: src.balance_recorded.load(Ordering::Relaxed) != 0,
+                    stale: src.stale.load(Ordering::Relaxed) != 0,
+                    active_assignments: src.active_assignments.load(Ordering::Relaxed),
+                    enabled: (flags & ACCOUNT_FLAG_ENABLED) != 0,
+                    duplicate_subject: (flags & ACCOUNT_FLAG_DUPLICATE) != 0,
+                };
+            }
             let copy = StatusShmCopy {
                 daemon_pid: p.daemon_pid.load(Ordering::Relaxed),
                 snapshot_seq: p.snapshot_seq.load(Ordering::Relaxed),
@@ -320,6 +461,8 @@ impl StatusShmReader {
                 ),
                 active_lease_count: p.active_lease_count.load(Ordering::Relaxed),
                 outbox_pending_count: p.outbox_pending_count.load(Ordering::Relaxed),
+                account_count,
+                accounts,
             };
             fence(Ordering::Acquire);
             let s2 = p.seqlock.load(Ordering::Relaxed);
@@ -344,7 +487,10 @@ impl Drop for StatusShmReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AllowanceSummaryView, DoctorReport, PROTOCOL_VERSION, SettlementStatusView};
+    use crate::{
+        AccountProfileView, AccountSnapshotView, AllowanceSummaryView, ColabAuth, DoctorReport,
+        PROTOCOL_VERSION, SettlementStatusView,
+    };
     use ultra_domain::{FlowCredits, MicroUsd, MilliCu};
 
     fn sample_snapshot(seq: u64) -> CockpitSnapshot {
@@ -362,7 +508,7 @@ mod tests {
             colab_socket_detail: "ok".into(),
             active_leases: vec![],
             combined_rate_mcu_h: MilliCu(12_880),
-            max_combined_rate_mcu_h: MilliCu(18_000),
+            max_combined_rate_mcu_h: MilliCu(36_000),
             outbox_pending: vec![],
             settlement: SettlementStatusView {
                 label: "Clear".into(),
@@ -371,19 +517,19 @@ mod tests {
             },
             allowances: AllowanceSummaryView {
                 colab_balance_recorded: true,
-                colab_available_mcu: MilliCu(750_000),
-                colab_active_cap_mcu: MilliCu(920_000),
+                colab_available_mcu: MilliCu(2_400_000),
+                colab_active_cap_mcu: MilliCu(1_840_000),
                 colab_floor_mcu: MilliCu(80_000),
                 colab_day83_unlocked: false,
                 oldest_tranche_age_days: 12,
                 gcp_spent_uusd: MicroUsd(1_250_000),
-                gcp_active_cap_uusd: MicroUsd(36_000_000),
+                gcp_active_cap_uusd: MicroUsd(72_000_000),
                 gcp_hourly_uusd: MicroUsd(0),
                 gcp_hourly_stop_uusd: MicroUsd(500_000),
                 flow_video_used: FlowCredits(0),
-                flow_video_cap: FlowCredits(9_500),
+                flow_video_cap: FlowCredits(19_000),
                 flow_music_used: FlowCredits(0),
-                flow_music_cap: FlowCredits(29_000),
+                flow_music_cap: FlowCredits(58_000),
                 coding_window_label: "93%".into(),
                 jules_deadline_note: None,
             },
@@ -404,6 +550,80 @@ mod tests {
             gcp_billing: None,
             local_services: vec![],
             colab_api: None,
+            accounts: vec![
+                AccountSnapshotView {
+                    profile: AccountProfileView {
+                        profile_id: "per".into(),
+                        alias: "Personal".into(),
+                        short_code: "PER".into(),
+                        display_order: 0,
+                        enabled: true,
+                        colab_auth: ColabAuth::Oauth,
+                        keychain_service: "google-colab-cli".into(),
+                        keychain_account: "oauth_token".into(),
+                        gcp_project_id: None,
+                        bq_billing_table: None,
+                        gcloud_config: None,
+                        adc_credentials_path: None,
+                        verified_subject_id: None,
+                    },
+                    duplicate_of_profile_id: None,
+                    colab_balance_recorded: true,
+                    colab_available_mcu: MilliCu(1_400_000),
+                    colab_floor_mcu: MilliCu(80_000),
+                    combined_rate_mcu_h: MilliCu::ZERO,
+                    max_combined_rate_mcu_h: MilliCu(18_000),
+                    active_lease_count: 0,
+                    reconciliation_pending: false,
+                    gcp_spent_uusd: MicroUsd(1_250_000),
+                    gcp_active_cap_uusd: MicroUsd(36_000_000),
+                    gcp_hourly_uusd: MicroUsd::ZERO,
+                    flow_video_cap: FlowCredits(9_500),
+                    flow_music_cap: FlowCredits(29_000),
+                    g1_passed: false,
+                    g11_passed: false,
+                    monitor: None,
+                    gcp_billing: None,
+                    colab_api: None,
+                    agy: None,
+                },
+                AccountSnapshotView {
+                    profile: AccountProfileView {
+                        profile_id: "lsc".into(),
+                        alias: "LSC".into(),
+                        short_code: "LSC".into(),
+                        display_order: 1,
+                        enabled: true,
+                        colab_auth: ColabAuth::Oauth,
+                        keychain_service: "ultra-cockpit.colab".into(),
+                        keychain_account: "lsc".into(),
+                        gcp_project_id: None,
+                        bq_billing_table: None,
+                        gcloud_config: None,
+                        adc_credentials_path: None,
+                        verified_subject_id: None,
+                    },
+                    duplicate_of_profile_id: None,
+                    colab_balance_recorded: true,
+                    colab_available_mcu: MilliCu(1_000_000),
+                    colab_floor_mcu: MilliCu(80_000),
+                    combined_rate_mcu_h: MilliCu::ZERO,
+                    max_combined_rate_mcu_h: MilliCu(18_000),
+                    active_lease_count: 0,
+                    reconciliation_pending: false,
+                    gcp_spent_uusd: MicroUsd::ZERO,
+                    gcp_active_cap_uusd: MicroUsd(36_000_000),
+                    gcp_hourly_uusd: MicroUsd::ZERO,
+                    flow_video_cap: FlowCredits(9_500),
+                    flow_music_cap: FlowCredits(29_000),
+                    g1_passed: false,
+                    g11_passed: false,
+                    monitor: None,
+                    gcp_billing: None,
+                    colab_api: None,
+                    agy: None,
+                },
+            ],
         }
     }
 
@@ -419,9 +639,14 @@ mod tests {
         assert_eq!(got.snapshot_seq, 42);
         assert_eq!(got.admission_state, AdmissionBannerState::Allow);
         assert_eq!(got.combined_rate_mcu_h, 12_880);
-        assert_eq!(got.colab_available_mcu, 750_000);
+        assert_eq!(got.colab_available_mcu, 2_400_000);
         assert_eq!(got.gcp_spent_uusd, 1_250_000);
         assert!(got.colab_balance_recorded);
+        assert_eq!(got.account_count, 2);
+        assert_eq!(got.accounts[0].short_code_str(), "PER");
+        assert_eq!(got.accounts[0].colab_available_mcu, 1_400_000);
+        assert_eq!(got.accounts[1].short_code_str(), "LSC");
+        assert_eq!(got.accounts[1].colab_available_mcu, 1_000_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

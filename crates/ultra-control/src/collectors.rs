@@ -3,7 +3,6 @@
 //! Strictly read-only: never modifies cloud APIs, never bypasses UI controls,
 //! and never reads or logs raw OAuth tokens or API keys.
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,8 +16,8 @@ use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tracing::info;
 use ultra_contract::{
-    AgyQuotaView, ColabApiStatusView, GateStatus, GcpBillingView, GcpServiceSpendView,
-    LiveServiceProbeView,
+    AccountProfileView, AgyQuotaView, ColabApiStatusView, DEFAULT_PROFILE_ID, GateStatus,
+    GcpBillingView, GcpServiceSpendView, LiveServiceProbeView,
 };
 use ultra_domain::{LeaseState, MicroUsd, MilliCu};
 use ultra_gates::cached_agy_version;
@@ -79,16 +78,8 @@ async fn run_cmd_stdout(
         .map_err(|_| format!("{program} timed out after {}s", max_wait.as_secs()))?
         .map_err(|e| format!("{program} spawn error: {e}"))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!(
-            "{program} exited {}{}",
-            out.status,
-            if err.is_empty() {
-                String::new()
-            } else {
-                format!(": {err}")
-            }
-        ));
+        // Process diagnostics can contain account identifiers and credential material.
+        return Err(format!("{program} exited {}", out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -520,241 +511,27 @@ pub(crate) fn resolve_colab_bin() -> Option<String> {
     None
 }
 
-/// Shared pinned auth mode for `google-colab-cli`: `0 = Unknown`, `1 = OAuth`, `2 = Adc`.
-pub(crate) static COLAB_AUTH_MODE: AtomicU8 = AtomicU8::new(0);
-static COLAB_AUTH_BACKOFF: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
-    std::sync::OnceLock::new();
-
-pub(crate) async fn collect_colab_usage(colab_bin: &str) -> Result<ColabUsageReading, String> {
-    let backoff = COLAB_AUTH_BACKOFF.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = backoff.lock()
-        && let Some(until) = *guard
-        && std::time::Instant::now() < until
-    {
-        return Err("colab auth backoff active (run colab login)".into());
-    }
-
-    let preferred = COLAB_AUTH_MODE.load(Ordering::Relaxed);
-    let try_order: [&[&str]; 2] = if preferred == 2 {
-        [&["--auth", "adc", "usage"], &["usage"]]
-    } else {
-        [&["usage"], &["--auth", "adc", "usage"]]
-    };
-
-    let mut errs = Vec::new();
-    for args in try_order {
-        let mode_val = if args[0] == "--auth" { 2u8 } else { 1u8 };
-        match run_cmd_stdout(colab_bin, args, Duration::from_secs(10)).await {
-            Ok(out) => {
-                if let Ok(reading) = parse_colab_usage_output(&out) {
-                    COLAB_AUTH_MODE.store(mode_val, Ordering::Relaxed);
-                    if let Ok(mut guard) = backoff.lock() {
-                        *guard = None;
-                    }
-                    return Ok(reading);
-                } else {
-                    errs.push(format!("{}: parse error", args.join(" ")));
-                }
-            }
-            Err(e) => errs.push(format!("{}: {e}", args.join(" "))),
-        }
-    }
-    // Back off 60s on auth failure so warm polls don't re-spawn interactive OAuth prompts.
-    if let Ok(mut guard) = backoff.lock() {
-        *guard = Some(std::time::Instant::now() + Duration::from_secs(60));
-    }
-    Err(errs.join("; "))
-}
-
-async fn collect_budget_note(project: &str) -> Option<String> {
-    let billing_acct_raw = run_cmd_stdout(
-        "gcloud",
-        &[
-            "--quiet",
-            "billing",
-            "projects",
-            "describe",
-            project,
-            "--format=value(billingAccountName)",
-        ],
-        Duration::from_secs(8),
-    )
-    .await
-    .ok()?;
-    let acct = billing_acct_raw
-        .trim()
-        .strip_prefix("billingAccounts/")
-        .unwrap_or(billing_acct_raw.trim());
-    if acct.is_empty() {
-        return None;
-    }
-    let acct_flag = format!("--billing-account={acct}");
-    let out = run_cmd_stdout(
-        "gcloud",
-        &[
-            "--quiet",
-            "billing",
-            "budgets",
-            "list",
-            &acct_flag,
-            "--format=json",
-        ],
-        Duration::from_secs(10),
-    )
-    .await
-    .ok()?;
-    let (s, e) = (out.find('[')?, out.rfind(']')?);
-    let arr: Vec<Value> = serde_json::from_str(&out[s..=e]).ok()?;
-    if arr.len() == 1
-        && let Some(units) = arr[0]
-            .pointer("/amount/specifiedAmount/units")
-            .and_then(|v| v.as_str())
-    {
-        return Some(format!("1 budget (${units})"));
-    }
-    Some(format!("{} budgets", arr.len()))
-}
-
-pub async fn collect_colab_api_status(
-    project: &str,
-) -> (ColabApiStatusView, Option<ColabUsageReading>) {
-    let now = now_wall_s();
-    let colab_bin = resolve_colab_bin();
-    let cli_installed = colab_bin.is_some();
-
-    // Run ServiceUsage+Budgets HTTP/2 check AND Colab CLI usage concurrently!
-    let meta_fut = GcpHttpClient::shared().collect_service_metadata(project);
-    let usage_fut = async {
-        match colab_bin.as_deref() {
-            Some(bin) => collect_colab_usage(bin).await.ok(),
-            None => None,
-        }
-    };
-    let (meta_res, spec_usage) = tokio::join!(meta_fut, usage_fut);
-
-    match meta_res {
-        Ok(meta) => {
-            let usage = if meta.colaboratory_enabled && meta.notebook_enabled {
-                spec_usage
-            } else {
-                None
-            };
-            let base_summary = if meta.colaboratory_enabled && meta.notebook_enabled {
-                if usage.is_some() {
-                    "Live CU · API & CLI active".to_string()
-                } else if cli_installed {
-                    "APIs & CLI ready (run colab usage)".to_string()
-                } else {
-                    "APIs enabled (CLI absent)".to_string()
-                }
-            } else {
-                "APIs disabled (colaboratory / notebook)".to_string()
-            };
-            let summary = match meta.budget_note {
-                Some(b) => format!("{base_summary} · {b}"),
-                None => base_summary,
-            };
-            (
-                ColabApiStatusView {
-                    project_id: project.to_string(),
-                    colaboratory_enabled: meta.colaboratory_enabled,
-                    notebook_enabled: meta.notebook_enabled,
-                    billing_budgets_enabled: meta.billing_budgets_enabled,
-                    colab_cli_installed: cli_installed,
-                    checked_wall_s: Some(now),
-                    summary,
-                    live_rate_mcu_h: usage.as_ref().map(|r| r.rate_mcu_h),
-                    active_assignments: usage.as_ref().map(|r| r.active_assignments),
-                },
-                usage,
-            )
-        }
-        Err(_) => {
-            // CLI fallback if REST ServiceUsage fails.
-            let proj_flag = format!("--project={project}");
-            let res = run_cmd_stdout(
-                "gcloud",
-                &[
-                    "--quiet",
-                    "services",
-                    "list",
-                    "--enabled",
-                    &proj_flag,
-                    "--format=value(config.name)",
-                ],
-                Duration::from_secs(20),
-            )
-            .await;
-
-            match res {
-                Ok(out) => {
-                    let mut colaboratory_enabled = false;
-                    let mut notebook_enabled = false;
-                    let mut billing_budgets_enabled = false;
-                    for line in out.lines().map(str::trim) {
-                        match line {
-                            "colaboratory.googleapis.com" => colaboratory_enabled = true,
-                            "notebook.googleapis.com" => notebook_enabled = true,
-                            "billingbudgets.googleapis.com" => billing_budgets_enabled = true,
-                            _ => {}
-                        }
-                    }
-                    let budget_note = if billing_budgets_enabled {
-                        collect_budget_note(project).await
-                    } else {
-                        None
-                    };
-                    let usage = if colaboratory_enabled && notebook_enabled {
-                        spec_usage
-                    } else {
-                        None
-                    };
-                    let base_summary = if colaboratory_enabled && notebook_enabled {
-                        if usage.is_some() {
-                            "Live CU · API & CLI active".to_string()
-                        } else if cli_installed {
-                            "APIs & CLI ready (run colab usage)".to_string()
-                        } else {
-                            "APIs enabled (CLI absent)".to_string()
-                        }
-                    } else {
-                        "APIs disabled (colaboratory / notebook)".to_string()
-                    };
-                    let summary = match budget_note {
-                        Some(b) => format!("{base_summary} · {b}"),
-                        None => base_summary,
-                    };
-                    (
-                        ColabApiStatusView {
-                            project_id: project.to_string(),
-                            colaboratory_enabled,
-                            notebook_enabled,
-                            billing_budgets_enabled,
-                            colab_cli_installed: cli_installed,
-                            checked_wall_s: Some(now),
-                            summary,
-                            live_rate_mcu_h: usage.as_ref().map(|r| r.rate_mcu_h),
-                            active_assignments: usage.as_ref().map(|r| r.active_assignments),
-                        },
-                        usage,
-                    )
-                }
-                Err(e) => (
-                    ColabApiStatusView {
-                        project_id: project.to_string(),
-                        colaboratory_enabled: false,
-                        notebook_enabled: false,
-                        billing_budgets_enabled: false,
-                        colab_cli_installed: cli_installed,
-                        checked_wall_s: Some(now),
-                        summary: format!("gcloud query failed: {e}"),
-                        live_rate_mcu_h: None,
-                        active_assignments: None,
-                    },
-                    None,
-                ),
-            }
-        }
+/// Project service enablement is independent of the user's Colab account.
+pub async fn collect_colab_api_status(project: &str) -> ColabApiStatusView {
+    let meta = GcpHttpClient::shared()
+        .collect_service_metadata(project)
+        .await
+        .ok();
+    ColabApiStatusView {
+        project_id: project.into(),
+        colaboratory_enabled: meta.as_ref().is_some_and(|m| m.colaboratory_enabled),
+        notebook_enabled: meta.as_ref().is_some_and(|m| m.notebook_enabled),
+        billing_budgets_enabled: meta.as_ref().is_some_and(|m| m.billing_budgets_enabled),
+        colab_cli_installed: resolve_colab_bin().is_some(),
+        checked_wall_s: meta.as_ref().map(|_| now_wall_s()),
+        summary: meta.map_or_else(
+            || "Project service status unavailable".into(),
+            |m| {
+                m.budget_note
+                    .unwrap_or_else(|| "Project service status only".into())
+            },
+        ),
+        ..Default::default()
     }
 }
 
@@ -773,7 +550,6 @@ pub async fn collect_local_services() -> Vec<LiveServiceProbeView> {
 struct SyncLogState {
     agy_ok: Option<bool>,
     gcp_ok: Option<bool>,
-    colab_enabled: Option<bool>,
     g12_recorded: bool,
 }
 
@@ -867,30 +643,155 @@ async fn apply_billing_view(
     }
 }
 
-async fn apply_colab_view(
-    daemon: &DaemonHandle,
-    (colab, colab_reading): (ColabApiStatusView, Option<ColabUsageReading>),
-    state: &mut SyncLogState,
-) {
-    let c_now = colab.checked_wall_s.unwrap_or_else(now_wall_s);
-    if let Some(reading) = colab_reading {
-        let _ = daemon
-            .record_balance_refresh_internal(reading.balance_mcu, c_now, 1)
-            .await;
-    }
-    let c_note = if state.colab_enabled != Some(colab.colaboratory_enabled) {
-        state.colab_enabled = Some(colab.colaboratory_enabled);
-        Some(format!(
-            "GCP Colab API status ({}): {}",
-            colab.project_id, colab.summary
-        ))
-    } else {
-        None
+pub(crate) async fn collect_account(daemon: &DaemonHandle) {
+    collect_all_accounts(daemon).await;
+}
+
+/// Poll all enabled Google AI Ultra accounts in parallel using isolated per-account Keychain slots.
+pub(crate) async fn collect_all_accounts(daemon: &DaemonHandle) {
+    // Coalesce a button press with a scheduled multi-account check.
+    static FLIGHT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let lock = FLIGHT.get_or_init(Default::default);
+    let Ok(_guard) = lock.try_lock() else {
+        drop(lock.lock().await);
+        return;
     };
-    let colab_ok = colab.colaboratory_enabled;
-    if let Ok(json) = serde_json::to_string(&colab) {
+    let profiles: Vec<AccountProfileView> = daemon
+        .latest_snapshot_arc()
+        .accounts
+        .iter()
+        .filter(|a| a.profile.enabled)
+        .map(|a| a.profile.clone())
+        .collect();
+    if profiles.is_empty() {
+        let check = crate::monitor::collect(now_wall_s()).await;
+        if !daemon.record_colab(check).await {
+            tracing::warn!("Colab ledger update failed");
+        }
+        return;
+    }
+    let at = now_wall_s();
+    let mut set = tokio::task::JoinSet::new();
+    for profile in profiles {
+        set.spawn(async move {
+            let pid = profile.profile_id.clone();
+            let check = crate::monitor::collect_for_account(&profile, at).await;
+            (pid, check)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((pid, check)) = res
+            && !daemon.record_colab_for_profile(&pid, check).await
+        {
+            tracing::warn!(profile_id = %pid, "Colab ledger update failed");
+        }
+    }
+}
+
+/// Poll a single configured account by `profile_id`.
+pub(crate) async fn collect_single_account(daemon: &DaemonHandle, profile_id: &str) -> bool {
+    let profile = daemon
+        .latest_snapshot_arc()
+        .accounts
+        .iter()
+        .find(|a| a.profile.profile_id == profile_id)
+        .map(|a| a.profile.clone());
+    let Some(profile) = profile else {
+        return false;
+    };
+    let check = crate::monitor::collect_for_account(&profile, now_wall_s()).await;
+    daemon.record_colab_for_profile(&profile.profile_id, check).await
+}
+
+async fn collect_secondary_accounts_gcp(daemon: &DaemonHandle) {
+    let profiles: Vec<AccountProfileView> = daemon
+        .latest_snapshot_arc()
+        .accounts
+        .iter()
+        .filter(|a| a.profile.enabled && a.profile.profile_id != DEFAULT_PROFILE_ID)
+        .map(|a| a.profile.clone())
+        .collect();
+    for profile in profiles {
+        let Some(proj) = profile.gcp_project_id.clone().or_else(|| {
+            profile.gcloud_config.as_deref().and_then(|cfg| {
+                crate::gcp_http::resolve_gcp_project_for_config(None, Some(cfg))
+            })
+        }) else {
+            continue;
+        };
+        let cred_id = format!("acct-{}", profile.profile_id);
+        let adc_path = profile.adc_credentials_path.as_deref();
+        let gcloud_cfg = profile.gcloud_config.as_deref();
+        let client = GcpHttpClient::shared();
+        if let Ok(meta) = client
+            .collect_service_metadata_for(&cred_id, adc_path, gcloud_cfg, &proj)
+            .await
+        {
+            let api_view = ColabApiStatusView {
+                project_id: proj.clone(),
+                colaboratory_enabled: meta.colaboratory_enabled,
+                notebook_enabled: meta.notebook_enabled,
+                billing_budgets_enabled: meta.billing_budgets_enabled,
+                colab_cli_installed: resolve_colab_bin().is_some(),
+                checked_wall_s: Some(now_wall_s()),
+                summary: meta
+                    .budget_note
+                    .unwrap_or_else(|| "Project service status only".into()),
+                ..Default::default()
+            };
+            if let Ok(json) = serde_json::to_string(&api_view) {
+                daemon
+                    .apply_telemetry_typed(
+                        TypedTelemetry::AccountColabApi {
+                            profile_id: profile.profile_id.clone(),
+                            view: api_view,
+                        },
+                        now_wall_s(),
+                        true,
+                        json,
+                        None,
+                    )
+                    .await;
+            }
+        }
+        let table = if let Some(ref explicit_tbl) = profile.bq_billing_table {
+            explicit_tbl.clone()
+        } else {
+            client
+                .discover_bq_table_for(&cred_id, adc_path, gcloud_cfg, &proj, "")
+                .await
+        };
+        if !table.is_empty()
+            && let Ok(billing) = client
+                .collect_gcp_billing_for(&cred_id, adc_path, gcloud_cfg, &proj, &table)
+                .await
+        {
+            let b_now = billing.observed_wall_s.unwrap_or_else(now_wall_s);
+            let ok = billing.error.is_none();
+            if let Ok(json) = serde_json::to_string(&billing) {
+                daemon
+                    .apply_telemetry_typed(
+                        TypedTelemetry::AccountGcpBilling {
+                            profile_id: profile.profile_id.clone(),
+                            view: billing,
+                        },
+                        b_now,
+                        ok,
+                        json,
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+async fn collect_project_metadata(daemon: &DaemonHandle, project: &str) {
+    let view = collect_colab_api_status(project).await;
+    let ok = view.checked_wall_s.is_some();
+    if let Ok(json) = serde_json::to_string(&view) {
         daemon
-            .apply_telemetry_typed(TypedTelemetry::ColabApi(colab), c_now, colab_ok, json, c_note)
+            .apply_telemetry_typed(TypedTelemetry::ColabApi(view), now_wall_s(), ok, json, None)
             .await;
     }
 }
@@ -906,13 +807,11 @@ async fn run_billing_cycle(
     bq_table: &str,
     state: &mut SyncLogState,
 ) {
-    let billing = collect_gcp_billing(project, bq_table).await;
+    let (billing, ()) = tokio::join!(
+        collect_gcp_billing(project, bq_table),
+        collect_secondary_accounts_gcp(daemon),
+    );
     apply_billing_view(daemon, billing, state).await;
-}
-
-async fn run_colab_cycle(daemon: &DaemonHandle, project: &str, state: &mut SyncLogState) {
-    let colab_res = collect_colab_api_status(project).await;
-    apply_colab_view(daemon, colab_res, state).await;
 }
 
 async fn run_parallel_full_sync(
@@ -921,15 +820,16 @@ async fn run_parallel_full_sync(
     bq_table: &str,
     state: &mut SyncLogState,
 ) {
-    let ((), agy_res, bq_res, colab_res) = tokio::join!(
+    let ((), agy_res, bq_res, (), (), ()) = tokio::join!(
         run_fast_cycle(daemon),
         collect_agy_quota(),
         collect_gcp_billing(project, bq_table),
-        collect_colab_api_status(project),
+        collect_all_accounts(daemon),
+        collect_project_metadata(daemon, project),
+        collect_secondary_accounts_gcp(daemon),
     );
     apply_agy_view(daemon, agy_res, state).await;
     apply_billing_view(daemon, bq_res, state).await;
-    apply_colab_view(daemon, colab_res, state).await;
     daemon.mark_sync_completed();
 }
 
@@ -970,24 +870,23 @@ pub async fn run_telemetry_loop(
         _ = async {
             project = resolve_gcp_project(&cfg).await;
             let cfg_tbl = cfg.bq_billing_table.clone();
-            let ((), discovered_tbl, (), ()) = tokio::join!(
-                run_fast_cycle(&daemon),
-                async {
-                    let _ = GcpHttpClient::shared().warm_token(&project).await;
-                    let tbl = discover_bq_billing_table(&project, cfg_tbl.as_deref()).await;
-                    let bq_view = collect_gcp_billing(&project, &tbl).await;
-                    apply_billing_view(&daemon, bq_view, &mut SyncLogState::default()).await;
-                    tbl
-                },
-                async {
-                    let agy = collect_agy_quota().await;
-                    apply_agy_view(&daemon, agy, &mut log_state).await;
-                },
-                async {
-                    let colab = collect_colab_api_status(&project).await;
-                    apply_colab_view(&daemon, colab, &mut SyncLogState::default()).await;
-                },
-            );
+                let ((), discovered_tbl, (), (), (), ()) = tokio::join!(
+                    run_fast_cycle(&daemon),
+                    async {
+                        let _ = GcpHttpClient::shared().warm_token(&project).await;
+                        let tbl = discover_bq_billing_table(&project, cfg_tbl.as_deref()).await;
+                        let bq_view = collect_gcp_billing(&project, &tbl).await;
+                        apply_billing_view(&daemon, bq_view, &mut SyncLogState::default()).await;
+                        tbl
+                    },
+                    async {
+                        let agy = collect_agy_quota().await;
+                        apply_agy_view(&daemon, agy, &mut log_state).await;
+                    },
+                    collect_all_accounts(&daemon),
+                    collect_project_metadata(&daemon, &project),
+                    collect_secondary_accounts_gcp(&daemon),
+                );
             bq_table = discovered_tbl;
             info!(%project, %bq_table, "starting live telemetry collectors (parallel HTTP/2 DAG)");
             daemon.mark_sync_completed();
@@ -1048,13 +947,21 @@ pub async fn run_telemetry_loop(
                         l.state,
                         LeaseState::Reserved | LeaseState::Starting | LeaseState::Active | LeaseState::StopRequested | LeaseState::Unknown
                     )
-                }) || snap.settlement.awaiting_balance_refresh;
+                }) || snap.settlement.awaiting_balance_refresh
+                    || snap.colab_api.as_ref().is_some_and(|api| api.active_assignments.is_some_and(|n| n > 0)
+                        || api.live_rate_mcu_h.is_some_and(|rate| rate.0 > 0))
+                    || snap.accounts.iter().any(|a| {
+                        a.colab_api.as_ref().is_some_and(|api| {
+                            api.active_assignments.is_some_and(|n| n > 0)
+                                || api.live_rate_mcu_h.is_some_and(|rate| rate.0 > 0)
+                        })
+                    });
                 let cadence = if busy { Duration::from_secs(20) } else { Duration::from_secs(180) };
                 if last_colab_poll.elapsed() >= cadence {
                     last_colab_poll = tokio::time::Instant::now();
                     tokio::select! {
                         _ = wait_shutdown(&mut shutdown) => return,
-                        _ = run_colab_cycle(&daemon, &project, &mut log_state) => {}
+                        _ = collect_account(&daemon) => {}
                     }
                 }
             }

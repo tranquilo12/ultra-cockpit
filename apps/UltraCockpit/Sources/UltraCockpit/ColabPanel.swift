@@ -7,20 +7,34 @@ struct ColabPanel: View {
     let monitor: ColabMonitor
     let connected: Bool
     let age: UInt64
+    let now: Int64
+    var profile: AccountProfileView? = nil
+    var floorMcu: Int64? = nil
+    var duplicateOf: String? = nil
     @State private var expanded = false
+    @State private var disclosureHovered = false
     @Environment(\.colorScheme) private var colorScheme
-
-    private var now: Int64 { Int64(Date().timeIntervalSince1970) }
 
     var body: some View {
         let at = now
         let current = monitor.current(at: at, connected: connected)
         let check = monitor.check
         let account = check?.accountId ?? monitor.historyAccountId
+        let effectiveFloor = floorMcu ?? snapshot.allowances.colabFloorMcu
         VStack(alignment: .leading, spacing: 5) {
             Text(monitor.connection(at: at, connected: connected))
                 .foregroundStyle(current == nil ? HudInk.warning(colorScheme) : HudInk.secondary(colorScheme))
-            if let account {
+            if let dup = duplicateOf {
+                Text("Same Google account as \(dup) — excluded from fleet totals.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(HudInk.warning(colorScheme))
+            }
+            if let profile {
+                let idSnippet = account.map { " · \($0.prefix(10))" } ?? ""
+                let tier = check?.inventory.tierLabel ?? "Tier unknown"
+                Text("\(profile.alias) (\(profile.shortCode))\(idSnippet) · \(tier)")
+                    .foregroundStyle(HudInk.secondary(colorScheme))
+            } else if let account {
                 let prefix = check?.accountId == nil ? "Previous account" : "Account"
                 Text("\(prefix) · \(account.prefix(10)) · \(check?.inventory.tierLabel ?? "Tier unknown")")
                     .foregroundStyle(HudInk.secondary(colorScheme))
@@ -40,7 +54,7 @@ struct ColabPanel: View {
                         .help("Eligibility does not guarantee available hardware. Expand the list for details.")
                 }
                 if let estimate = monitor.forecast(at: at, connected: connected) {
-                    Text("Estimate to \(CockpitFormatters.cuShort(snapshot.allowances.colabFloorMcu)) CU floor · \(estimate)")
+                    Text("Estimate to \(CockpitFormatters.cuShort(effectiveFloor)) CU floor · \(estimate)")
                         .help("This assumes a constant account rate. Session duration and grant expiry are unknown.")
                 } else if reading.rateMcuH == 0 {
                     Text("No time estimate at zero usage")
@@ -54,15 +68,42 @@ struct ColabPanel: View {
                 Text("Balance, rate and assignment count unknown")
             }
             if check?.issue == "credentials_missing" || check?.issue == "rejected" {
+                let signInCmd = profile.map { "ultra account auth \($0.shortCode)" } ?? "colab usage"
                 Text(check?.auth == "adc" ? "Check the ADC sign-in in Terminal." :
-                     "Run colab usage in Terminal to sign in. Then select Refresh.")
+                     "Run \(signInCmd) in Terminal to sign in. Then select Refresh.")
                     .textSelection(.enabled)
             }
             if let manual = monitor.manual {
                 Text("Manual · \(ColabMonitor.units(manual.balanceMcu)) CU · \(date(manual.observedWallS))")
                     .foregroundStyle(HudInk.secondary(colorScheme))
             }
-            DisclosureGroup("Runtimes, budgets and history", isExpanded: $expanded) {
+            Button {
+                withAnimation(HudMotion.expand) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(HudInk.secondary(colorScheme))
+                        .frame(width: 10)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Text("Runtimes, budgets and history")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(disclosureHovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme))
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(QuietPressButtonStyle(pressedScale: 0.99))
+            .onHover { isOver in
+                withAnimation(HudMotion.hover) {
+                    disclosureHovered = isOver
+                }
+            }
+
+            AccordionReveal(isExpanded: expanded) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(snapshot.admissionReason)

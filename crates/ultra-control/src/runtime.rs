@@ -1,6 +1,6 @@
 //! Exclusive single-writer daemon actor loop on a pinned OS thread (`ultra-ledger-writer`),
 //! priority shutdown preemption, lock-free `ArcSwap<SnapshotBundle>` read plane, and
-//! event-driven `Notify` wakeups for outbox dispatch and 1,200 s settlement completion.
+//! simulated outbox and settlement events for in-memory tests only.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -11,9 +11,10 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use ultra_contract::shm::StatusShmWriter;
 use ultra_contract::{
-    AgyQuotaView, CockpitSnapshot, ColabApiStatusView, DoctorReport, GateStatus, GcpBillingView,
-    IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, LiveServiceProbeView, PROTOCOL_VERSION,
-    SearchHitView, encode_postcard_frame,
+    AccountAgyStatusView, AccountProfileView, AgyQuotaView, CockpitSnapshot, ColabApiStatusView,
+    DEFAULT_PROFILE_ID, DoctorReport, GateStatus, GcpBillingView, IpcEnvelope, IpcPayload,
+    IpcRequest, IpcResponse, LiveServiceProbeView, PROTOCOL_VERSION, SearchHitView,
+    encode_postcard_frame,
 };
 use ultra_domain::{DataTier, MilliCu, Provenance};
 use ultra_engine::{CockpitEngine, EngineError, SleepDetection, read_host_clock};
@@ -49,9 +50,34 @@ impl SnapshotBundle {
         })
     }
 
+    /// The unauthenticated loopback surfaces do not receive account or runtime identifiers.
+    pub fn public_snapshot(&self) -> CockpitSnapshot {
+        let mut public = (*self.snapshot).clone();
+        if let Some(api) = &mut public.colab_api {
+            api.monitor = None;
+        }
+        for acct in &mut public.accounts {
+            acct.monitor = None;
+            acct.profile.verified_subject_id = None;
+            acct.profile.keychain_service.clear();
+            acct.profile.keychain_account.clear();
+            acct.profile.gcp_project_id = None;
+            acct.profile.bq_billing_table = None;
+            acct.profile.gcloud_config = None;
+            acct.profile.adc_credentials_path = None;
+            if let Some(api) = &mut acct.colab_api {
+                api.monitor = None;
+                api.project_id.clear();
+            }
+        }
+        public
+    }
+
     pub fn snapshot_json(&self) -> &Bytes {
         self.snapshot_json.get_or_init(|| {
-            Bytes::from(serde_json::to_vec(&*self.snapshot).unwrap_or_else(|_| b"{}".to_vec()))
+            Bytes::from(
+                serde_json::to_vec(&self.public_snapshot()).unwrap_or_else(|_| b"{}".to_vec()),
+            )
         })
     }
 }
@@ -63,26 +89,67 @@ pub enum TypedTelemetry {
     GcpBilling(GcpBillingView),
     LocalServices(Vec<LiveServiceProbeView>),
     ColabApi(ColabApiStatusView),
-    RawJson { source_key: String, payload_json: String },
+    AccountGcpBilling {
+        profile_id: String,
+        view: GcpBillingView,
+    },
+    AccountColabApi {
+        profile_id: String,
+        view: ColabApiStatusView,
+    },
+    RawJson {
+        source_key: String,
+        payload_json: String,
+    },
 }
 
 impl TypedTelemetry {
     fn source_key(&self) -> &str {
         match self {
             Self::AgyQuota(_) => "agy_quota",
-            Self::GcpBilling(_) => "gcp_billing",
+            Self::GcpBilling(_) | Self::AccountGcpBilling { .. } => "gcp_billing",
             Self::LocalServices(_) => "local_services",
-            Self::ColabApi(_) => "colab_api",
+            Self::ColabApi(_) | Self::AccountColabApi { .. } => "colab_api",
             Self::RawJson { source_key, .. } => source_key.as_str(),
+        }
+    }
+
+    fn account_profile_id(&self) -> Option<&str> {
+        match self {
+            Self::AccountGcpBilling { profile_id, .. }
+            | Self::AccountColabApi { profile_id, .. } => Some(profile_id.as_str()),
+            _ => None,
         }
     }
 
     fn apply_to_memory(&self, mem: &mut InMemoryTelemetry) {
         match self {
             Self::AgyQuota(v) => mem.agy_quota = Some(v.clone()),
-            Self::GcpBilling(v) => mem.gcp_billing = Some(v.clone()),
+            Self::GcpBilling(v) => {
+                mem.gcp_billing = Some(v.clone());
+                mem.account_gcp_billing
+                    .insert(DEFAULT_PROFILE_ID.to_string(), v.clone());
+            }
             Self::LocalServices(v) => mem.local_services = v.clone(),
-            Self::ColabApi(v) => mem.colab_api = Some(v.clone()),
+            Self::ColabApi(v) => {
+                mem.colab_api = Some(v.clone());
+                mem.account_colab_api
+                    .insert(DEFAULT_PROFILE_ID.to_string(), v.clone());
+            }
+            Self::AccountGcpBilling { profile_id, view } => {
+                mem.account_gcp_billing
+                    .insert(profile_id.clone(), view.clone());
+                if profile_id == DEFAULT_PROFILE_ID {
+                    mem.gcp_billing = Some(view.clone());
+                }
+            }
+            Self::AccountColabApi { profile_id, view } => {
+                mem.account_colab_api
+                    .insert(profile_id.clone(), view.clone());
+                if profile_id == DEFAULT_PROFILE_ID {
+                    mem.colab_api = Some(view.clone());
+                }
+            }
             Self::RawJson {
                 source_key,
                 payload_json,
@@ -94,7 +161,9 @@ impl TypedTelemetry {
                 }
                 "gcp_billing" => {
                     if let Ok(v) = serde_json::from_str::<GcpBillingView>(payload_json) {
-                        mem.gcp_billing = Some(v);
+                        mem.gcp_billing = Some(v.clone());
+                        mem.account_gcp_billing
+                            .insert(DEFAULT_PROFILE_ID.to_string(), v);
                     }
                 }
                 "local_services" => {
@@ -104,7 +173,9 @@ impl TypedTelemetry {
                 }
                 "colab_api" => {
                     if let Ok(v) = serde_json::from_str::<ColabApiStatusView>(payload_json) {
-                        mem.colab_api = Some(v);
+                        mem.colab_api = Some(v.clone());
+                        mem.account_colab_api
+                            .insert(DEFAULT_PROFILE_ID.to_string(), v);
                     }
                 }
                 _ => {}
@@ -131,6 +202,11 @@ enum ActorMsg {
         reply: oneshot::Sender<Result<SleepDetection, String>>,
     },
     ApplyTelemetry(TelemetryMsg),
+    ColabCheck {
+        profile_id: String,
+        check: Box<ultra_contract::ColabCheck>,
+        reply: oneshot::Sender<bool>,
+    },
     UpdateDoctor {
         report: DoctorReport,
         reply: oneshot::Sender<()>,
@@ -149,10 +225,6 @@ enum ActorMsg {
     },
     FinalizeReadySettlements {
         reply: oneshot::Sender<Vec<String>>,
-    },
-    ReconcileZeroActive {
-        note: String,
-        reply: oneshot::Sender<Result<Vec<String>, String>>,
     },
 }
 
@@ -208,9 +280,27 @@ impl DaemonHandle {
         Self::spawn_with_shm(engine, None)
     }
 
+    /// Only test/benchmark engines with no persistent ledger can execute simulated effects.
+    pub fn spawn_simulation(mut engine: CockpitEngine) -> Result<Self, EngineError> {
+        if engine.writer_mut().path().is_some() {
+            return Err(
+                StoreError::Domain("Simulation requires an in-memory ledger".into()).into(),
+            );
+        }
+        Self::start(engine, None, true)
+    }
+
     pub fn spawn_with_shm(
+        engine: CockpitEngine,
+        shm_path: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        Self::start(engine, shm_path, false)
+    }
+
+    fn start(
         mut engine: CockpitEngine,
         shm_path: Option<&Path>,
+        simulation: bool,
     ) -> Result<Self, EngineError> {
         let shm_writer = match shm_path {
             Some(p) => Some(StatusShmWriter::open_or_create(p).map_err(|e| {
@@ -227,16 +317,45 @@ impl DaemonHandle {
         };
         let _ = engine.reaper_clock_tick(&initial_clock, 5);
         let initial_snap =
-            engine.capture_snapshot(initial_clock.wall_s, true, initial_doctor.clone())?;
-        if let Some(ref s) = shm_writer {
-            s.publish(&initial_snap);
-        }
-        let initial_telemetry = InMemoryTelemetry {
+            engine.capture_snapshot(initial_clock.wall_s, false, initial_doctor.clone())?;
+        let mut initial_telemetry = InMemoryTelemetry {
             agy_quota: initial_snap.agy_quota.clone(),
             gcp_billing: initial_snap.gcp_billing.clone(),
             local_services: initial_snap.local_services.clone(),
             colab_api: initial_snap.colab_api.clone(),
+            colab_verified: false,
+            colab_storage_error: false,
+            ..Default::default()
         };
+        for acct in &initial_snap.accounts {
+            if let Some(ref b) = acct.gcp_billing {
+                initial_telemetry
+                    .account_gcp_billing
+                    .insert(acct.profile.profile_id.clone(), b.clone());
+            }
+            if let Some(ref api) = acct.colab_api {
+                initial_telemetry
+                    .account_colab_api
+                    .insert(acct.profile.profile_id.clone(), api.clone());
+            }
+            if let Some(ref agy) = acct.agy {
+                if agy.is_active_cli_account {
+                    initial_telemetry.active_agy_profile_id = Some(acct.profile.profile_id.clone());
+                }
+                initial_telemetry
+                    .account_agy_cache
+                    .insert(acct.profile.profile_id.clone(), agy.clone());
+            }
+        }
+        let initial_snap = engine.capture_snapshot_with_telemetry(
+            initial_clock.wall_s,
+            true,
+            initial_doctor.clone(),
+            &initial_telemetry,
+        )?;
+        if let Some(ref s) = shm_writer {
+            s.publish(&initial_snap);
+        }
         let initial_seq = initial_snap.snapshot_seq;
         let schema_version = engine.schema_version();
         let cooldown_s = engine.policy().settle_cooldown_s.0;
@@ -302,7 +421,17 @@ impl DaemonHandle {
                                         det
                                     })
                                     .map_err(|e| e.to_string());
-                                let _ = engine.auto_finalize_settled_leases(now.wall_s);
+                                if matches!(
+                                    res,
+                                    Ok(SleepDetection::RebootDetected
+                                        | SleepDetection::SleepGapDetected { .. })
+                                ) {
+                                    telemetry.colab_verified = false;
+                                    telemetry.account_colab_verified.clear();
+                                }
+                                if simulation {
+                                    let _ = engine.auto_finalize_settled_leases(now.wall_s);
+                                }
                                 publish_snapshot(
                                     &mut engine,
                                     now.wall_s,
@@ -314,6 +443,35 @@ impl DaemonHandle {
                                     shm_writer.as_ref(),
                                 );
                                 let _ = reply.send(res);
+                            }
+                            ActorMsg::ColabCheck {
+                                profile_id,
+                                check,
+                                reply,
+                            } => {
+                                let ok = engine
+                                    .writer_mut()
+                                    .record_colab_check_for_profile(&profile_id, &check)
+                                    .is_ok();
+                                telemetry.account_colab_verified.insert(profile_id.clone(), ok);
+                                telemetry
+                                    .account_colab_storage_error
+                                    .insert(profile_id.clone(), !ok);
+                                if profile_id == DEFAULT_PROFILE_ID {
+                                    telemetry.colab_verified = ok;
+                                    telemetry.colab_storage_error = !ok;
+                                }
+                                publish_snapshot(
+                                    &mut engine,
+                                    now.wall_s,
+                                    &cached_doctor,
+                                    &telemetry,
+                                    &writer_bundle,
+                                    &writer_snap_tx,
+                                    &writer_seq_tx,
+                                    shm_writer.as_ref(),
+                                );
+                                let _ = reply.send(ok);
                             }
                             ActorMsg::ApplyTelemetry(first) => {
                                 // Group-commit any already-queued telemetry updates unless priority stop awaits.
@@ -328,22 +486,50 @@ impl DaemonHandle {
                                         Err(_) => break,
                                     }
                                 }
+                                let mut global_sql_items: Vec<(&str, i64, bool, &str, Option<&str>)> =
+                                    Vec::new();
                                 for item in &batch {
                                     item.payload.apply_to_memory(&mut telemetry);
-                                }
-                                let sql_items: Vec<(&str, i64, bool, &str, Option<&str>)> = batch
-                                    .iter()
-                                    .map(|item| {
-                                        (
+                                    if let Some(pid) = item.payload.account_profile_id() {
+                                        let _ = engine.upsert_account_telemetry(
+                                            pid,
                                             item.payload.source_key(),
                                             item.observed_wall_s,
                                             item.ok,
                                             item.payload_json.as_str(),
                                             item.audit_note.as_deref(),
-                                        )
-                                    })
-                                    .collect();
-                                let _ = engine.upsert_telemetry_batch(&sql_items);
+                                        );
+                                    } else {
+                                        global_sql_items.push((
+                                            item.payload.source_key(),
+                                            item.observed_wall_s,
+                                            item.ok,
+                                            item.payload_json.as_str(),
+                                            item.audit_note.as_deref(),
+                                        ));
+                                        if let TypedTelemetry::AgyQuota(ref view) = item.payload
+                                            && let Ok(active_pid) = engine.upsert_active_agy_quota(
+                                                item.observed_wall_s,
+                                                item.ok,
+                                                item.payload_json.as_str(),
+                                            )
+                                        {
+                                            telemetry.active_agy_profile_id =
+                                                Some(active_pid.clone());
+                                            telemetry.account_agy_cache.insert(
+                                                active_pid,
+                                                AccountAgyStatusView {
+                                                    is_active_cli_account: true,
+                                                    observed_wall_s: view
+                                                        .observed_wall_s
+                                                        .or(Some(item.observed_wall_s)),
+                                                    quota: Some(view.clone()),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                let _ = engine.upsert_telemetry_batch(&global_sql_items);
                                 publish_snapshot(
                                     &mut engine,
                                     now.wall_s,
@@ -373,6 +559,10 @@ impl DaemonHandle {
                                 let _ = reply.send(());
                             }
                             ActorMsg::QueryOutbox { limit, reply } => {
+                                if !simulation {
+                                    let _ = reply.send(vec![]);
+                                    continue;
+                                }
                                 let items = engine.pending_outbox_items(limit).unwrap_or_default();
                                 let _ = reply.send(items);
                             }
@@ -381,6 +571,10 @@ impl DaemonHandle {
                                 status,
                                 reply,
                             } => {
+                                if !simulation {
+                                    let _ = reply.send(());
+                                    continue;
+                                }
                                 let _ = engine.set_outbox_status(outbox_id, status, now.wall_s);
                                 publish_snapshot(
                                     &mut engine,
@@ -395,10 +589,18 @@ impl DaemonHandle {
                                 let _ = reply.send(());
                             }
                             ActorMsg::QuerySettling { reply } => {
+                                if !simulation {
+                                    let _ = reply.send(vec![]);
+                                    continue;
+                                }
                                 let items = engine.settling_leases().unwrap_or_default();
                                 let _ = reply.send(items);
                             }
                             ActorMsg::FinalizeReadySettlements { reply } => {
+                                if !simulation {
+                                    let _ = reply.send(vec![]);
+                                    continue;
+                                }
                                 let finalized = engine
                                     .auto_finalize_settled_leases(now.wall_s)
                                     .unwrap_or_default();
@@ -416,34 +618,33 @@ impl DaemonHandle {
                                 }
                                 let _ = reply.send(finalized);
                             }
-                            ActorMsg::ReconcileZeroActive { note, reply } => {
-                                let res = engine
-                                    .reconcile_unknown_leases_zero_active(now.wall_s, &note)
-                                    .map_err(|e| e.to_string());
-                                if let Ok(ref moved) = res {
-                                    if !moved.is_empty() {
-                                        writer_settlement_notify.notify_one();
-                                    }
-                                    publish_snapshot(
-                                        &mut engine,
-                                        now.wall_s,
-                                        &cached_doctor,
-                                        &telemetry,
-                                        &writer_bundle,
-                                        &writer_snap_tx,
-                                        &writer_seq_tx,
-                                        shm_writer.as_ref(),
-                                    );
-                                }
-                                let _ = reply.send(res);
-                            }
                             ActorMsg::Command { envelope, reply } => {
+                                if !simulation
+                                    && matches!(
+                                        envelope.request,
+                                        IpcRequest::RequestLease { .. }
+                                            | IpcRequest::RequestStop { .. }
+                                            | IpcRequest::StopTargets { .. }
+                                            | IpcRequest::ConfirmRelease { .. }
+                                            | IpcRequest::FinalizeSettlement { .. }
+                                            | IpcRequest::ClearReconciliation { .. }
+                                            | IpcRequest::TriggerReconcile
+                                    )
+                                {
+                                    let _ = reply.send(error_resp(
+                                        envelope.idempotency_key,
+                                        "monitor_only",
+                                        "Colab monitoring only. Check the runtime in Google Colab.",
+                                    ));
+                                    continue;
+                                }
                                 let effects = handle_envelope(
                                     &mut engine,
+                                    simulation,
                                     envelope,
                                     now.wall_s,
                                     &cached_doctor,
-                                    &telemetry,
+                                    &mut telemetry,
                                 );
                                 if effects.wake_outbox {
                                     writer_outbox_notify.notify_one();
@@ -609,6 +810,15 @@ impl DaemonHandle {
                     payload: IpcPayload::Snapshot(self.latest_snapshot_arc()),
                 };
             }
+            IpcRequest::SyncTelemetry | IpcRequest::SyncTelemetryWait
+                if crate::collectors::CollectorConfig::from_env().disabled =>
+            {
+                return error_resp(
+                    envelope.idempotency_key,
+                    "disabled",
+                    "Telemetry checks are disabled.",
+                );
+            }
             IpcRequest::SyncTelemetry => {
                 self.trigger_sync();
                 return IpcResponse {
@@ -620,11 +830,49 @@ impl DaemonHandle {
                     },
                 };
             }
+            IpcRequest::RefreshColab => {
+                if crate::collectors::CollectorConfig::from_env().disabled {
+                    return error_resp(
+                        envelope.idempotency_key,
+                        "disabled",
+                        "Colab checks are disabled.",
+                    );
+                }
+                crate::collectors::collect_all_accounts(self).await;
+                return IpcResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    ok: true,
+                    idempotency_key: envelope.idempotency_key,
+                    payload: IpcPayload::Snapshot(self.latest_snapshot_arc()),
+                };
+            }
+            IpcRequest::RefreshColabAccount { profile_id } => {
+                if crate::collectors::CollectorConfig::from_env().disabled {
+                    return error_resp(
+                        envelope.idempotency_key,
+                        "disabled",
+                        "Colab checks are disabled.",
+                    );
+                }
+                if !crate::collectors::collect_single_account(self, profile_id).await {
+                    return error_resp(
+                        envelope.idempotency_key,
+                        "account_not_found",
+                        &format!("Unknown or failed Colab account refresh: {profile_id}"),
+                    );
+                }
+                return IpcResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    ok: true,
+                    idempotency_key: envelope.idempotency_key,
+                    payload: IpcPayload::Snapshot(self.latest_snapshot_arc()),
+                };
+            }
             IpcRequest::SyncTelemetryWait => {
                 let mut rx = self.subscribe_sync_generation();
                 let before = *rx.borrow_and_update();
                 self.trigger_sync();
-                let _ = tokio::time::timeout(Duration::from_secs(20), async {
+                let waited = tokio::time::timeout(Duration::from_secs(20), async {
                     while *rx.borrow() == before {
                         if rx.changed().await.is_err() {
                             break;
@@ -632,6 +880,13 @@ impl DaemonHandle {
                     }
                 })
                 .await;
+                if waited.is_err() || *rx.borrow() == before {
+                    return error_resp(
+                        envelope.idempotency_key,
+                        "timeout",
+                        "Telemetry check timed out.",
+                    );
+                }
                 return IpcResponse {
                     protocol_version: PROTOCOL_VERSION,
                     ok: true,
@@ -738,6 +993,32 @@ impl DaemonHandle {
         }
         rx.await
             .unwrap_or_else(|_| error_resp(idem, "actor_dropped", "Daemon actor dropped reply"))
+    }
+
+    pub(crate) async fn record_colab(&self, check: ultra_contract::ColabCheck) -> bool {
+        self.record_colab_for_profile(DEFAULT_PROFILE_ID, check)
+            .await
+    }
+
+    pub(crate) async fn record_colab_for_profile(
+        &self,
+        profile_id: &str,
+        check: ultra_contract::ColabCheck,
+    ) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .normal_tx
+            .send(ActorMsg::ColabCheck {
+                profile_id: profile_id.to_string(),
+                check: Box::new(check),
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     pub async fn trigger_clock_tick(&self) -> Result<SleepDetection, String> {
@@ -863,19 +1144,6 @@ impl DaemonHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn reconcile_zero_active_internal(&self, note: &str) -> Result<Vec<String>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.normal_tx
-            .send(ActorMsg::ReconcileZeroActive {
-                note: note.to_string(),
-                reply: tx,
-            })
-            .await
-            .map_err(|_| "Daemon closed".to_string())?;
-        rx.await
-            .map_err(|_| "Daemon dropped reconcile reply".to_string())?
-    }
-
     pub async fn record_gate_internal(
         &self,
         gate_id: &str,
@@ -926,7 +1194,7 @@ impl DaemonHandle {
         .await
     }
 
-    pub async fn record_balance_refresh_internal(
+    pub(crate) async fn record_balance_refresh_internal(
         &self,
         balance_mcu: MilliCu,
         observed_wall_s: i64,
@@ -937,6 +1205,7 @@ impl DaemonHandle {
             idempotency_key: format!("bal-{observed_wall_s}-{}", uuid::Uuid::new_v4()),
             caller: "colab-usage".into(),
             request: IpcRequest::RecordBalanceRefresh {
+                account_id: None,
                 balance_mcu,
                 observed_wall_s,
                 oldest_tranche_age_days,
@@ -975,10 +1244,11 @@ impl CommandOutcome {
 
 fn handle_envelope(
     engine: &mut CockpitEngine,
+    simulation: bool,
     envelope: IpcEnvelope,
     now_wall_s: i64,
     doctor: &DoctorReport,
-    telemetry: &InMemoryTelemetry,
+    telemetry: &mut InMemoryTelemetry,
 ) -> CommandOutcome {
     if envelope.protocol_version != PROTOCOL_VERSION {
         return CommandOutcome::unchanged(error_resp(
@@ -1004,6 +1274,8 @@ fn handle_envelope(
         IpcRequest::GetSnapshot
         | IpcRequest::RunDoctor
         | IpcRequest::SyncTelemetry
+        | IpcRequest::RefreshColab
+        | IpcRequest::RefreshColabAccount { .. }
         | IpcRequest::SyncTelemetryWait
         | IpcRequest::Subscribe { .. }
         | IpcRequest::Search { .. }
@@ -1026,13 +1298,15 @@ fn handle_envelope(
             }
         }
         IpcRequest::RequestLease {
+            account_id,
             owner_id,
             accelerator,
             ttl_s,
             tail_s,
             job_label,
             replacing_lease_id,
-        } => match engine.request_lease(
+        } => match engine.request_lease_for_account(
+            account_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID),
             &idem,
             &owner_id,
             accelerator,
@@ -1151,29 +1425,38 @@ fn handle_envelope(
             }
         }
         IpcRequest::RecordBalanceRefresh {
+            account_id,
             balance_mcu,
             observed_wall_s,
             oldest_tranche_age_days,
-        } => match engine.record_balance_refresh(
-            balance_mcu,
-            observed_wall_s,
-            oldest_tranche_age_days,
-        ) {
-            Ok(()) => {
-                let _ = engine.auto_finalize_settled_leases(now_wall_s);
-                CommandOutcome::mutated(IpcResponse {
+        } => {
+            let pid = account_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+            match if simulation {
+                engine.record_balance_refresh_for_account(
+                    pid,
+                    balance_mcu,
+                    observed_wall_s,
+                    oldest_tranche_age_days,
+                )
+            } else {
+                engine
+                    .writer_mut()
+                    .record_manual_balance_for_profile(pid, balance_mcu, observed_wall_s)
+                    .map_err(EngineError::from)
+            } {
+                Ok(()) => CommandOutcome::mutated(IpcResponse {
                     protocol_version: PROTOCOL_VERSION,
                     ok: true,
                     idempotency_key: idem,
                     payload: IpcPayload::Ack {
-                        message: "Balance refreshed".into(),
+                        message: format!("Manual balance saved ({pid})"),
                     },
-                })
+                }),
+                Err(e) => {
+                    CommandOutcome::unchanged(error_resp(idem, "balance_error", &e.to_string()))
+                }
             }
-            Err(e) => {
-                CommandOutcome::unchanged(error_resp(idem, "balance_error", &e.to_string()))
-            }
-        },
+        }
         IpcRequest::RecordGate {
             gate_id,
             status,
@@ -1219,11 +1502,13 @@ fn handle_envelope(
             }
         },
         IpcRequest::RecordGcpSpend {
+            account_id,
             owner_id,
             project_id,
             route,
             cost_uusd,
-        } => match engine.record_gcp_spend_settled(
+        } => match engine.record_gcp_spend_settled_for_account(
+            account_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID),
             &idem,
             &owner_id,
             &project_id,
@@ -1246,6 +1531,106 @@ fn handle_envelope(
                 CommandOutcome::unchanged(error_resp(idem, "gcp_spend_error", &e.to_string()))
             }
         },
+        IpcRequest::UpsertAccount {
+            profile_id,
+            alias,
+            short_code,
+            colab_auth,
+            keychain_service,
+            keychain_account,
+            gcp_project_id,
+            bq_billing_table,
+            gcloud_config,
+            adc_credentials_path,
+            enabled,
+        } => {
+            let profile = AccountProfileView {
+                profile_id,
+                alias,
+                short_code,
+                display_order: 0,
+                enabled,
+                colab_auth,
+                keychain_service,
+                keychain_account,
+                gcp_project_id,
+                bq_billing_table,
+                gcloud_config,
+                adc_credentials_path,
+                verified_subject_id: None,
+            };
+            match engine.upsert_account(&profile, now_wall_s) {
+                Ok(saved) => match engine.capture_snapshot_with_telemetry(
+                    now_wall_s,
+                    true,
+                    doctor.clone(),
+                    telemetry,
+                ) {
+                    Ok(snap) => CommandOutcome::mutated(IpcResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        ok: true,
+                        idempotency_key: idem,
+                        payload: IpcPayload::Snapshot(Arc::new(snap)),
+                    }),
+                    Err(_) => CommandOutcome::mutated(IpcResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        ok: true,
+                        idempotency_key: idem,
+                        payload: IpcPayload::Ack {
+                            message: format!(
+                                "Saved account {} ({})",
+                                saved.alias, saved.short_code
+                            ),
+                        },
+                    }),
+                },
+                Err(e) => {
+                    CommandOutcome::unchanged(error_resp(idem, "account_error", &e.to_string()))
+                }
+            }
+        }
+        IpcRequest::SetActiveAgyAccount { profile_id } => {
+            match engine.set_active_agy_account(&profile_id, now_wall_s) {
+                Ok(()) => {
+                    telemetry.active_agy_profile_id = Some(profile_id.clone());
+                    for (pid, st) in &mut telemetry.account_agy_cache {
+                        st.is_active_cli_account = *pid == profile_id;
+                    }
+                    telemetry
+                        .account_agy_cache
+                        .entry(profile_id)
+                        .and_modify(|st| st.is_active_cli_account = true)
+                        .or_insert(AccountAgyStatusView {
+                            is_active_cli_account: true,
+                            observed_wall_s: None,
+                            quota: None,
+                        });
+                    match engine.capture_snapshot_with_telemetry(
+                        now_wall_s,
+                        true,
+                        doctor.clone(),
+                        telemetry,
+                    ) {
+                        Ok(snap) => CommandOutcome::mutated(IpcResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            ok: true,
+                            idempotency_key: idem,
+                            payload: IpcPayload::Snapshot(Arc::new(snap)),
+                        }),
+                        Err(e) => CommandOutcome::mutated(error_resp(
+                            idem,
+                            "snapshot_error",
+                            &e.to_string(),
+                        )),
+                    }
+                }
+                Err(e) => CommandOutcome::unchanged(error_resp(
+                    idem,
+                    "active_agy_error",
+                    &e.to_string(),
+                )),
+            }
+        }
         IpcRequest::TriggerReconcile => {
             let clk = read_host_clock();
             match engine.reaper_clock_tick(&clk, 5) {

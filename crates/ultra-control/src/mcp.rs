@@ -33,6 +33,7 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
             input_schema: schema(
                 json!({
                     "idempotency_key": {"type": "string", "minLength": 8},
+                    "account_id": {"type": "string", "minLength": 1, "maxLength": 32},
                     "owner_id": {"type": "string"},
                     "accelerator": {"type": "string", "enum": ["G4", "A100-80G", "L4", "TPU v6e-1", "TPU v5e-1"]},
                     "ttl_s": {"type": "integer", "minimum": 60, "maximum": 21600},

@@ -19,8 +19,14 @@ pub async fn run_reaper_loop(daemon: DaemonHandle, mut shutdown: watch::Receiver
                 }
             }
             _ = interval.tick() => {
-                if let Err(e) = daemon.trigger_clock_tick().await {
-                    warn!("reaper clock tick failed: {e}");
+                use ultra_engine::SleepDetection;
+                match daemon.trigger_clock_tick().await {
+                    Ok(SleepDetection::RebootDetected | SleepDetection::SleepGapDetected { .. })
+                        if !crate::collectors::CollectorConfig::from_env().disabled => {
+                        crate::collectors::collect_account(&daemon).await;
+                    }
+                    Err(e) => warn!("reaper clock tick failed: {e}"),
+                    _ => {}
                 }
             }
         }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-static OAUTH_REFRESH_BACKOFF: OnceLock<RwLock<Option<Instant>>> = OnceLock::new();
+static OAUTH_REFRESH_BACKOFF: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
 
 use serde::Deserialize;
 use tokio::process::Command;
@@ -153,15 +153,37 @@ impl SingleFlightAdc {
         res
     }
 
-    /// Obtain a live Google OAuth2 bearer token + quota project + whether it came from `gcloud` CLI.
+    /// Obtain a live Google OAuth2 bearer token + quota project + whether it came from `gcloud` CLI
+    /// for the default ADC identity (`"google-adc"`).
     pub async fn get_google_access_token(
         &self,
         http: &reqwest::Client,
         scope: &str,
         quota_project_fallback: &str,
     ) -> Result<(SecretToken, String, bool), String> {
+        self.get_google_access_token_for(
+            http,
+            "google-adc",
+            None,
+            None,
+            scope,
+            quota_project_fallback,
+        )
+        .await
+    }
+
+    /// Obtain a live Google OAuth2 bearer token scoped strictly to `credential_id` (isolated per account).
+    pub async fn get_google_access_token_for(
+        &self,
+        http: &reqwest::Client,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        scope: &str,
+        quota_project_fallback: &str,
+    ) -> Result<(SecretToken, String, bool), String> {
         let key = ScopeKey {
-            credential_id: "google-adc".into(),
+            credential_id: credential_id.to_string(),
             quota_project: quota_project_fallback.to_string(),
             scope: scope.to_string(),
         };
@@ -198,7 +220,13 @@ impl SingleFlightAdc {
 
         let res = tokio::time::timeout(
             self.timeout,
-            refresh_google_adc_token(http, quota_project_fallback),
+            refresh_google_adc_token(
+                http,
+                credential_id,
+                adc_path,
+                gcloud_config,
+                quota_project_fallback,
+            ),
         )
         .await
         .unwrap_or_else(|_| Err("ADC OAuth2 refresh timed out".to_string()));
@@ -222,8 +250,17 @@ impl SingleFlightAdc {
 
     /// Invalidate cached Google access token (e.g., on HTTP 401 before single retry).
     pub fn invalidate_google_token(&self, scope: &str, quota_project_fallback: &str) {
+        self.invalidate_google_token_for("google-adc", scope, quota_project_fallback);
+    }
+
+    pub fn invalidate_google_token_for(
+        &self,
+        credential_id: &str,
+        scope: &str,
+        quota_project_fallback: &str,
+    ) {
         let key = ScopeKey {
-            credential_id: "google-adc".into(),
+            credential_id: credential_id.to_string(),
             quota_project: quota_project_fallback.to_string(),
             scope: scope.to_string(),
         };
@@ -233,7 +270,14 @@ impl SingleFlightAdc {
     }
 }
 
-fn adc_file_path() -> Option<PathBuf> {
+fn adc_file_path(explicit_adc: Option<&str>) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_adc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return explicit.is_file().then_some(explicit);
+    }
     if let Some(explicit) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -251,17 +295,22 @@ fn adc_file_path() -> Option<PathBuf> {
 
 async fn refresh_google_adc_token(
     http: &reqwest::Client,
+    credential_id: &str,
+    explicit_adc: Option<&str>,
+    gcloud_config: Option<&str>,
     quota_project_fallback: &str,
 ) -> Result<CachedGoogleAuth, String> {
-    let backoff = OAUTH_REFRESH_BACKOFF.get_or_init(|| RwLock::new(None));
+    let backoff = OAUTH_REFRESH_BACKOFF.get_or_init(|| RwLock::new(HashMap::new()));
     let oauth_backed_off = backoff
         .read()
         .ok()
-        .and_then(|g| *g)
+        .and_then(|g| g.get(credential_id).copied())
         .is_some_and(|until| Instant::now() < until);
 
-    if !oauth_backed_off
-        && let Some(path) = adc_file_path()
+    let use_adc_file = explicit_adc.is_some() || gcloud_config.is_none();
+    if use_adc_file
+        && !oauth_backed_off
+        && let Some(path) = adc_file_path(explicit_adc)
         && let Ok(raw) = std::fs::read_to_string(&path)
         && let Ok(adc) = serde_json::from_str::<AdcFile>(&raw)
         && adc.cred_type.as_deref() == Some("authorized_user")
@@ -304,13 +353,20 @@ async fn refresh_google_adc_token(
             reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
         ) && let Ok(mut guard) = backoff.write()
         {
-            *guard = Some(Instant::now() + Duration::from_secs(600));
+            guard.insert(
+                credential_id.to_string(),
+                Instant::now() + Duration::from_secs(600),
+            );
         }
     }
 
-    // Fallback: single-flight `gcloud auth print-access-token` (never logged).
+    // Fallback: single-flight `gcloud auth print-access-token` scoped by optional named configuration.
     let mut cmd = Command::new("gcloud");
-    cmd.args(["--quiet", "auth", "print-access-token"])
+    cmd.arg("--quiet");
+    if let Some(cfg) = gcloud_config.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--configuration", cfg]);
+    }
+    cmd.args(["auth", "print-access-token"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = cmd

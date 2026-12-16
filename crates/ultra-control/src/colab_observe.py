@@ -54,13 +54,20 @@ def read_credentials(mode):
     from google.oauth2.credentials import Credentials
 
     if mode == "oauth":
+        service = os.environ.get("ULTRA_KEYCHAIN_SERVICE", "google-colab-cli")
+        account = os.environ.get("ULTRA_KEYCHAIN_ACCOUNT", "oauth_token")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service)
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", account)
+        ):
+            raise ValueError()
         # This affects only the helper process. A locked Keychain must not open a dialog.
         security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
         if security.SecKeychainSetUserInteractionAllowed(False) != 0:
             raise PermissionError()
         from keyring.backends.macOS import Keyring
 
-        token = Keyring().get_password("google-colab-cli", "oauth_token")
+        token = Keyring().get_password(service, account)
         if not token:
             return None
         data = json.loads(token)

@@ -456,7 +456,7 @@ fn bench_m5_sqlite_aged(rt_dir: &Path) -> Result<DistStats, Box<dyn std::error::
 
     // Seed deterministic aged rows inside a single transaction.
     writer.seed_aged_bench_data(t0_wall)?;
-    writer.record_balance_refresh(MilliCu(750_000), t0_wall + 20_000, 30)?;
+    writer.record_manual_balance(MilliCu(750_000), t0_wall + 20_000)?;
     let _ = writer.record_bench_receipt(
         &BenchReceipt {
             receipt_id: "rec-latest".into(),
@@ -711,7 +711,7 @@ async fn bench_m8_stop_outbox() -> Result<f64, Box<dyn std::error::Error>> {
     writer.transition_lease(&lease_id, ultra_domain::LeaseState::Active, t0_wall + 3, "active")?;
 
     let engine = CockpitEngine::new(writer, AdmissionPolicy::default());
-    let daemon = DaemonHandle::spawn(engine)?;
+    let daemon = DaemonHandle::spawn_simulation(engine)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut snap_rx = daemon.subscribe_snapshots();
 
@@ -806,7 +806,7 @@ async fn bench_m9_settlement_unlock() -> Result<f64, Box<dyn std::error::Error>>
     writer.transition_lease(&lease_id, ultra_domain::LeaseState::Starting, now - 1_350, "start")?;
     writer.transition_lease(&lease_id, ultra_domain::LeaseState::Active, now - 1_300, "active")?;
 
-    let daemon = DaemonHandle::spawn(CockpitEngine::new(writer, AdmissionPolicy::default()))?;
+    let daemon = DaemonHandle::spawn_simulation(CockpitEngine::new(writer, AdmissionPolicy::default()))?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut snap_rx = daemon.subscribe_snapshots();
     let watcher = tokio::spawn(run_settlement_watcher_with_provider(
@@ -852,7 +852,7 @@ async fn run_one_cloud_sync(cfg: &CollectorConfig, measure_live_bq_probe: bool) 
 
     // True parallel DAG from t=0: warm OAuth2 token concurrently with agy & local probes.
     let (
-        (gcp_project_ms, bq_table, bq_discover_ms, bq_ms, billing, colab_ms, (colab, _usage), meta_ms),
+        (gcp_project_ms, bq_table, bq_discover_ms, bq_ms, billing, colab_ms, colab, meta_ms),
         (agy_quota_ms, agy),
         (local_probes_ms, svcs),
     ) = tokio::join!(

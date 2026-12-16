@@ -7,7 +7,6 @@ members = [
     "crates/ultra-engine",
     "crates/ultra-gates",
     "crates/ultra-control",
-    "crates/ultra-tui",
     "crates/ultra-cli",
 ]
 
@@ -23,17 +22,14 @@ ultra-contract = { path = "crates/ultra-contract" }
 ultra-store = { path = "crates/ultra-store" }
 ultra-engine = { path = "crates/ultra-engine" }
 ultra-gates = { path = "crates/ultra-gates" }
-ultra-tui = { path = "crates/ultra-tui" }
 
 axum = "0.8"
 arc-swap = "1.7"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
-crossterm = "0.28"
 hex = "0.4"
 libc = "0.2"
 postcard = { version = "1.1", features = ["alloc"] }
-ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "gzip"] }
 rusqlite = { version = "0.34", features = ["modern_sqlite"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -45,8 +41,6 @@ tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "net", "syn
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-unicode-segmentation = "1.12"
-unicode-width = "0.2"
 uuid = { version = "1.12", features = ["v4"] }
 
 [workspace.lints.rust]

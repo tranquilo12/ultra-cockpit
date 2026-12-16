@@ -26,6 +26,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0003_frontier_indexes",
         sql: include_str!("../migrations/0003_frontier_indexes.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_colab_monitor",
+        sql: include_str!("../migrations/0004_colab_monitor.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "0005_multi_account",
+        sql: include_str!("../migrations/0005_multi_account.sql"),
+    },
 ];
 
 pub fn sha256_hex(content: &str) -> String {
@@ -111,6 +121,14 @@ pub fn verify_and_apply_migrations(
                 last_release_confirmed_wall_s, boot_uuid, last_uptime_ns, last_monotonic_ns, 
                 last_wall_s, colab_socket_state, colab_socket_detail 
              ) VALUES (1, 1000000, ?1, 0, 1, 0, 0, NULL, '', 0, 0, ?1, 'UNKNOWN', 'Not yet probed')",
+            params![now_wall_s],
+        )?;
+        tx.execute(
+            "UPDATE accounts SET created_wall_s = ?1 WHERE created_wall_s = 0",
+            params![now_wall_s],
+        )?;
+        tx.execute(
+            "UPDATE account_ledger_state SET balance_observed_wall_s = ?1 WHERE balance_observed_wall_s = 0",
             params![now_wall_s],
         )?;
         tx.execute(

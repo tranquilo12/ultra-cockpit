@@ -12,6 +12,7 @@ pub mod collectors;
 pub mod gcp_http;
 pub mod ipc;
 pub mod mcp;
+mod monitor;
 pub mod pwa;
 pub mod reaper;
 pub mod runtime;

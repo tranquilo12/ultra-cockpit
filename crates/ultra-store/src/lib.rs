@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod migrations;
+mod monitor;
 pub mod outbox;
 pub mod snapshot;
 pub mod writer;

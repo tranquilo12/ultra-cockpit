@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use thiserror::Error;
-use ultra_contract::{CockpitSnapshot, DoctorReport, GateStatus, KillOutcome};
+use ultra_contract::{
+    AccountProfileView, CockpitSnapshot, DEFAULT_PROFILE_ID, DoctorReport, GateStatus, KillOutcome,
+};
 use ultra_domain::{
     Accelerator, AdmissionDecision, AdmissionPolicy, BenchReceipt, LeaseState, MicroUsd, MilliCu,
     Seconds,
@@ -48,7 +50,7 @@ impl CockpitEngine {
         &mut self.writer
     }
 
-    /// Evaluate and atomically admit (or reject) a Colab lease.
+    /// Evaluate and atomically admit (or reject) a Colab lease on the default profile (`per`).
     #[allow(clippy::too_many_arguments)]
     pub fn request_lease(
         &mut self,
@@ -61,9 +63,37 @@ impl CockpitEngine {
         replacing_lease_id: Option<&str>,
         now_wall_s: i64,
     ) -> Result<(Option<String>, AdmissionDecision), EngineError> {
+        self.request_lease_for_account(
+            DEFAULT_PROFILE_ID,
+            idempotency_key,
+            owner_id,
+            accelerator,
+            ttl_s,
+            tail_s,
+            job_label,
+            replacing_lease_id,
+            now_wall_s,
+        )
+    }
+
+    /// Evaluate and atomically admit (or reject) a Colab lease on a specific account profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_lease_for_account(
+        &mut self,
+        account_id: &str,
+        idempotency_key: &str,
+        owner_id: &str,
+        accelerator: Accelerator,
+        ttl_s: Seconds,
+        tail_s: Option<Seconds>,
+        job_label: &str,
+        replacing_lease_id: Option<&str>,
+        now_wall_s: i64,
+    ) -> Result<(Option<String>, AdmissionDecision), EngineError> {
         let lease_id = format!("lease-{}", &Uuid::new_v4().to_string()[..8]);
-        let res = self.writer.admit_lease(
+        let res = self.writer.admit_lease_for_account(
             &self.policy,
+            account_id,
             idempotency_key,
             &lease_id,
             owner_id,
@@ -75,6 +105,52 @@ impl CockpitEngine {
             now_wall_s,
         )?;
         Ok(res)
+    }
+
+    pub fn upsert_account(
+        &mut self,
+        profile: &AccountProfileView,
+        wall_s: i64,
+    ) -> Result<AccountProfileView, EngineError> {
+        Ok(self.writer.upsert_account(profile, wall_s)?)
+    }
+
+    pub fn set_active_agy_account(
+        &mut self,
+        profile_id: &str,
+        wall_s: i64,
+    ) -> Result<(), EngineError> {
+        Ok(self.writer.set_active_agy_account(profile_id, wall_s)?)
+    }
+
+    pub fn upsert_active_agy_quota(
+        &mut self,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+    ) -> Result<String, EngineError> {
+        Ok(self
+            .writer
+            .upsert_active_agy_quota(observed_wall_s, ok, payload_json)?)
+    }
+
+    pub fn upsert_account_telemetry(
+        &mut self,
+        profile_id: &str,
+        source_key: &str,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+        audit_note: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Ok(self.writer.upsert_account_telemetry(
+            profile_id,
+            source_key,
+            observed_wall_s,
+            ok,
+            payload_json,
+            audit_note,
+        )?)
     }
 
     pub fn transition_lease(
@@ -204,7 +280,23 @@ impl CockpitEngine {
         observed_wall_s: i64,
         oldest_tranche_age_days: u16,
     ) -> Result<(), EngineError> {
-        self.writer.record_balance_refresh(
+        self.record_balance_refresh_for_account(
+            DEFAULT_PROFILE_ID,
+            balance_mcu,
+            observed_wall_s,
+            oldest_tranche_age_days,
+        )
+    }
+
+    pub fn record_balance_refresh_for_account(
+        &mut self,
+        account_id: &str,
+        balance_mcu: MilliCu,
+        observed_wall_s: i64,
+        oldest_tranche_age_days: u16,
+    ) -> Result<(), EngineError> {
+        self.writer.record_balance_refresh_for_account(
+            account_id,
             balance_mcu,
             observed_wall_s,
             oldest_tranche_age_days,
@@ -261,7 +353,30 @@ impl CockpitEngine {
         cost_uusd: MicroUsd,
         wall_s: i64,
     ) -> Result<i64, EngineError> {
-        Ok(self.writer.record_gcp_spend_settled(
+        self.record_gcp_spend_settled_for_account(
+            DEFAULT_PROFILE_ID,
+            idempotency_key,
+            owner_id,
+            project_id,
+            route,
+            cost_uusd,
+            wall_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gcp_spend_settled_for_account(
+        &mut self,
+        account_id: &str,
+        idempotency_key: &str,
+        owner_id: &str,
+        project_id: &str,
+        route: &str,
+        cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<i64, EngineError> {
+        Ok(self.writer.record_gcp_spend_settled_for_account(
+            account_id,
             idempotency_key,
             owner_id,
             project_id,
@@ -315,16 +430,6 @@ impl CockpitEngine {
         Ok(self
             .writer
             .auto_finalize_settled_leases(now_wall_s, self.policy.settle_cooldown_s.0)?)
-    }
-
-    pub fn reconcile_unknown_leases_zero_active(
-        &mut self,
-        wall_s: i64,
-        note: &str,
-    ) -> Result<Vec<String>, EngineError> {
-        Ok(self
-            .writer
-            .reconcile_unknown_leases_zero_active(wall_s, note)?)
     }
 
     pub fn upsert_telemetry_batch(
@@ -403,15 +508,16 @@ mod tests {
         };
         let before = eng.capture_snapshot(t0, true, doctor.clone()).unwrap();
         assert!(!before.allowances.colab_balance_recorded);
-        eng.record_balance_refresh(MilliCu::MONTHLY_GRANT, t0, 1)
+        eng.writer_mut()
+            .record_manual_balance(MilliCu::MONTHLY_GRANT, t0)
             .unwrap();
         seed_all_gates(&mut eng, t0);
         let after = eng.capture_snapshot(t0, true, doctor).unwrap();
-        assert!(after.allowances.colab_balance_recorded);
-        assert_eq!(
-            before.allowances.colab_available_mcu,
-            after.allowances.colab_available_mcu
-        );
+        assert!(!after.allowances.colab_balance_recorded);
+        assert_eq!(after.allowances.colab_available_mcu, MilliCu::ZERO);
+        let monitor = after.colab_api.unwrap().monitor.unwrap();
+        assert_eq!(monitor.manual.unwrap().balance_mcu, MilliCu::MONTHLY_GRANT);
+        assert!(monitor.history.is_empty());
     }
 
     /// Astra 6.3 First Acceptance Demonstration:

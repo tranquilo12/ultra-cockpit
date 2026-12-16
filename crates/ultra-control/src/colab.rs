@@ -1,42 +1,24 @@
-//! Honest Colab provider boundary, event-driven outbox dispatch worker,
-//! post-sleep reconciliation, and exact-deadline 1,200 s settlement watcher.
-//!
-//! Strictly refuses to fabricate teardown confirmations when `colaboratory.googleapis.com`
-//! is disabled or when `colab stop` fails/requires OAuth sign-in.
+//! Offline provider simulation for the test suite and the local benchmark.
+//! No production runtime command adapter is part of Release 1.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::process::Command;
 use tokio::sync::watch;
-use tokio::time::timeout;
 use tracing::{info, warn};
 use ultra_contract::CockpitSnapshot;
 use ultra_store::OutboxStatus;
 
-use crate::adc::SingleFlightAdc;
-use crate::collectors::{
-    COLAB_AUTH_MODE, ColabUsageReading, collect_colab_usage, resolve_colab_bin,
-};
+use crate::collectors::ColabUsageReading;
 use crate::runtime::DaemonHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderDispatchResult {
     ReleasedConfirmed { wall_s: i64 },
     Dispatched { note: String },
-}
-
-pub trait ColabProvider: Send + Sync {
-    fn dispatch_effect(
-        &self,
-        snapshot: &CockpitSnapshot,
-        lease_id: &str,
-        effect_kind: &str,
-    ) -> Result<ProviderDispatchResult, String>;
 }
 
 pub trait AsyncColabProvider: Send + Sync {
@@ -51,167 +33,6 @@ pub trait AsyncColabProvider: Send + Sync {
         &'a self,
         snapshot: &'a CockpitSnapshot,
     ) -> Pin<Box<dyn Future<Output = Result<ColabUsageReading, String>> + Send + 'a>>;
-}
-
-pub struct GcpColabProvider {
-    _adc: Arc<SingleFlightAdc>,
-}
-
-impl Default for GcpColabProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GcpColabProvider {
-    pub fn new() -> Self {
-        Self {
-            _adc: SingleFlightAdc::new(Duration::from_secs(15)),
-        }
-    }
-
-    pub async fn dispatch_effect_async(
-        &self,
-        snapshot: &CockpitSnapshot,
-        lease_id: &str,
-        effect_kind: &str,
-    ) -> Result<ProviderDispatchResult, String> {
-        let enabled = snapshot
-            .colab_api
-            .as_ref()
-            .is_some_and(|c| c.colaboratory_enabled);
-        if !enabled {
-            return Err(format!(
-                "colaboratory.googleapis.com disabled on GCP project; cannot auto-execute {effect_kind} for {lease_id}"
-            ));
-        }
-
-        let Some(colab_bin) = resolve_colab_bin() else {
-            return Err(format!(
-                "google-colab-cli not installed; cannot auto-execute {effect_kind} for {lease_id}"
-            ));
-        };
-
-        if effect_kind == "RECONCILE_RUNTIME" {
-            let reading = collect_colab_usage(&colab_bin).await?;
-            if reading.active_assignments == 0 {
-                return Ok(ProviderDispatchResult::ReleasedConfirmed {
-                    wall_s: now_wall_s(),
-                });
-            }
-            return Err(format!(
-                "runtime still active on Colab (active_assignments={}); operator stop or reconciliation required for {lease_id}",
-                reading.active_assignments
-            ));
-        }
-
-        if !matches!(effect_kind, "UNASSIGN_RUNTIME" | "EMERGENCY_KILL") {
-            return Err(format!(
-                "effect_kind '{effect_kind}' requires interactive session setup for {lease_id}"
-            ));
-        }
-
-        let preferred = COLAB_AUTH_MODE.load(Ordering::Relaxed);
-        let try_order: [Vec<&str>; 2] = if preferred == 2 {
-            [
-                vec!["--auth", "adc", "stop", "-s", lease_id],
-                vec!["stop", "-s", lease_id],
-            ]
-        } else {
-            [
-                vec!["stop", "-s", lease_id],
-                vec!["--auth", "adc", "stop", "-s", lease_id],
-            ]
-        };
-
-        let mut last_err = String::new();
-        for auth_args in try_order {
-            let mode_val = if auth_args[0] == "--auth" { 2u8 } else { 1u8 };
-            let mut cmd = Command::new(&colab_bin);
-            cmd.args(&auth_args)
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true);
-            match timeout(Duration::from_secs(15), cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    COLAB_AUTH_MODE.store(mode_val, Ordering::Relaxed);
-                    return Ok(ProviderDispatchResult::ReleasedConfirmed {
-                        wall_s: now_wall_s(),
-                    });
-                }
-                Ok(Ok(out)) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    last_err = format!("colab {} exited {}: {}", auth_args.join(" "), out.status, err);
-                }
-                Ok(Err(e)) => {
-                    return Err(format!("colab stop spawn error for {lease_id}: {e}"));
-                }
-                Err(_) => {
-                    last_err = format!("colab {} timed out after 15s for {lease_id}", auth_args.join(" "));
-                }
-            }
-        }
-        Err(if last_err.is_empty() {
-            format!("colab stop did not confirm release for {lease_id}")
-        } else {
-            last_err
-        })
-    }
-
-    pub async fn probe_usage_async(
-        &self,
-        snapshot: &CockpitSnapshot,
-    ) -> Result<ColabUsageReading, String> {
-        let enabled = snapshot
-            .colab_api
-            .as_ref()
-            .is_some_and(|c| c.colaboratory_enabled);
-        if !enabled {
-            return Err("colaboratory.googleapis.com disabled on GCP project".into());
-        }
-        let colab_bin =
-            resolve_colab_bin().ok_or_else(|| "google-colab-cli not installed".to_string())?;
-        collect_colab_usage(&colab_bin).await
-    }
-}
-
-impl ColabProvider for GcpColabProvider {
-    fn dispatch_effect(
-        &self,
-        snapshot: &CockpitSnapshot,
-        lease_id: &str,
-        effect_kind: &str,
-    ) -> Result<ProviderDispatchResult, String> {
-        let enabled = snapshot
-            .colab_api
-            .as_ref()
-            .is_some_and(|c| c.colaboratory_enabled);
-        if !enabled {
-            return Err(format!(
-                "colaboratory.googleapis.com disabled on GCP project; cannot auto-execute {effect_kind} for {lease_id}"
-            ));
-        }
-        Err(format!(
-            "use async dispatch_effect_async for {lease_id} ({effect_kind})"
-        ))
-    }
-}
-
-impl AsyncColabProvider for GcpColabProvider {
-    fn dispatch_effect<'a>(
-        &'a self,
-        snapshot: &'a CockpitSnapshot,
-        lease_id: &'a str,
-        effect_kind: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<ProviderDispatchResult, String>> + Send + 'a>> {
-        Box::pin(self.dispatch_effect_async(snapshot, lease_id, effect_kind))
-    }
-
-    fn probe_usage<'a>(
-        &'a self,
-        snapshot: &'a CockpitSnapshot,
-    ) -> Pin<Box<dyn Future<Output = Result<ColabUsageReading, String>> + Send + 'a>> {
-        Box::pin(self.probe_usage_async(snapshot))
-    }
 }
 
 fn now_wall_s() -> i64 {
@@ -233,11 +54,6 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
 }
 
 /// Event-driven outbox dispatch loop woken immediately via `Notify` on stop/admit/reconcile.
-pub async fn run_outbox_worker(daemon: DaemonHandle, shutdown: watch::Receiver<bool>) {
-    let provider = Arc::new(GcpColabProvider::new());
-    run_outbox_worker_with_provider(daemon, provider, shutdown).await;
-}
-
 pub async fn run_outbox_worker_with_provider(
     daemon: DaemonHandle,
     provider: Arc<dyn AsyncColabProvider>,
@@ -272,14 +88,13 @@ pub async fn run_outbox_worker_with_provider(
                 {
                     Ok(ProviderDispatchResult::ReleasedConfirmed { wall_s }) => {
                         next_retry_at.remove(&outbox_id);
-                        daemon.mark_outbox(outbox_id, OutboxStatus::Acked).await;
                         if effect_kind == "RECONCILE_RUNTIME" {
-                            let _ = daemon
-                                .reconcile_zero_active_internal(
-                                    "Colab active_assignments=0 verified post-wake",
-                                )
-                                .await;
-                        } else if matches!(effect_kind.as_str(), "UNASSIGN_RUNTIME" | "EMERGENCY_KILL") {
+                            // An account count is never evidence about a particular lease.
+                            daemon.mark_outbox(outbox_id, OutboxStatus::Failed).await;
+                            continue;
+                        }
+                        daemon.mark_outbox(outbox_id, OutboxStatus::Acked).await;
+                        if matches!(effect_kind.as_str(), "UNASSIGN_RUNTIME" | "EMERGENCY_KILL") {
                             let resp = daemon.confirm_release_internal(&lease_id, wall_s).await;
                             if !resp.ok {
                                 warn!(%lease_id, ?resp.payload, "confirm_release_internal rejected");
@@ -315,11 +130,6 @@ pub async fn run_outbox_worker_with_provider(
 
 /// Exact-deadline settlement watcher: wakes at `release_confirmed_wall_s + cooldown_s`,
 /// captures a post-cooldown balance observation, and transitions `SETTLING -> RELEASED`.
-pub async fn run_settlement_watcher(daemon: DaemonHandle, shutdown: watch::Receiver<bool>) {
-    let provider = Arc::new(GcpColabProvider::new());
-    run_settlement_watcher_with_provider(daemon, provider, shutdown).await;
-}
-
 pub async fn run_settlement_watcher_with_provider(
     daemon: DaemonHandle,
     provider: Arc<dyn AsyncColabProvider>,
@@ -394,7 +204,6 @@ mod tests {
     use super::*;
     use ultra_domain::{Accelerator, AdmissionPolicy, LeaseState, MilliCu, Seconds};
     use ultra_engine::CockpitEngine;
-    use ultra_gates::synthetic_doctor_report;
     use ultra_store::LedgerWriter;
 
     struct MockColabProvider {
@@ -410,16 +219,7 @@ mod tests {
             _effect_kind: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<ProviderDispatchResult, String>> + Send + 'a>>
         {
-            let active = self.active_assignments;
-            Box::pin(async move {
-                if active == 0 {
-                    Ok(ProviderDispatchResult::ReleasedConfirmed {
-                        wall_s: now_wall_s(),
-                    })
-                } else {
-                    Err("runtime active".into())
-                }
-            })
+            Box::pin(async { Err("No named release evidence".into()) })
         }
 
         fn probe_usage<'a>(
@@ -436,25 +236,6 @@ mod tests {
                 })
             })
         }
-    }
-
-    #[tokio::test]
-    async fn provider_refuses_when_colab_api_disabled() {
-        let w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
-        let mut eng = CockpitEngine::new(w, AdmissionPolicy::default());
-        let snap = eng
-            .capture_snapshot(
-                1_797_000_000,
-                true,
-                synthetic_doctor_report(1_797_000_000, true),
-            )
-            .unwrap();
-        let provider = GcpColabProvider::new();
-        let err = provider
-            .dispatch_effect_async(&snap, "lease-test", "UNASSIGN_RUNTIME")
-            .await
-            .unwrap_err();
-        assert!(err.contains("disabled"));
     }
 
     #[tokio::test]
@@ -495,7 +276,8 @@ mod tests {
             .unwrap();
 
         let daemon =
-            DaemonHandle::spawn(CockpitEngine::new(w, AdmissionPolicy::default())).unwrap();
+            DaemonHandle::spawn_simulation(CockpitEngine::new(w, AdmissionPolicy::default()))
+                .unwrap();
         let (tx, rx) = watch::channel(false);
         let provider = Arc::new(MockColabProvider {
             balance_mcu: MilliCu(740_000),
@@ -526,7 +308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_outbox_dispatches_and_reconciles_sleep_immediately() {
+    async fn monitor_cannot_release_unknown_leases_on_zero_assignments() {
         let now = now_wall_s();
         let mut w = LedgerWriter::open_in_memory(now - 2_000).unwrap();
         for n in 1..=12 {
@@ -568,27 +350,15 @@ mod tests {
             DaemonHandle::spawn(CockpitEngine::new(w, AdmissionPolicy::default())).unwrap();
         assert!(daemon.latest_snapshot().reconciliation_pending);
 
-        let (tx, rx) = watch::channel(false);
-        let provider = Arc::new(MockColabProvider {
-            balance_mcu: MilliCu(745_000),
-            active_assignments: 0,
-        });
-        let worker = tokio::spawn(run_outbox_worker_with_provider(
-            daemon.clone(),
-            provider,
-            rx,
-        ));
-        let mut snap_rx = daemon.subscribe_snapshots();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if !snap_rx.borrow().reconciliation_pending {
-                break;
-            }
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!rem.is_zero(), "reconciliation_pending never cleared");
-            let _ = tokio::time::timeout(rem, snap_rx.changed()).await;
-        }
-        let _ = tx.send(true);
-        let _ = worker.await;
+        let before = daemon.latest_snapshot();
+        assert!(!before.outbox_pending.is_empty());
+        assert!(daemon.pending_outbox(8).await.is_empty());
+        assert!(!daemon.confirm_release_internal(&lid, now).await.ok);
+        assert!(!daemon.clear_reconciliation_internal("count zero").await.ok);
+        daemon.trigger_clock_tick().await.unwrap();
+        let after = daemon.latest_snapshot();
+        assert!(after.reconciliation_pending);
+        assert_eq!(before.active_leases, after.active_leases);
+        assert_eq!(before.outbox_pending, after.outbox_pending);
     }
 }

@@ -5,7 +5,8 @@ use serde::Deserialize;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use ultra_contract::{
-    AccountReading, ColabAuth, ColabCheck, ColabInventory, ColabIssue, ColabStage,
+    AccountProfileView, AccountReading, ColabAuth, ColabCheck, ColabInventory, ColabIssue,
+    ColabStage, DEFAULT_PROFILE_ID,
 };
 
 #[derive(Deserialize)]
@@ -80,18 +81,50 @@ fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
 }
 
 pub(crate) async fn collect(at: i64) -> ColabCheck {
-    let auth = match std::env::var("ULTRA_COLAB_AUTH").as_deref() {
-        Ok("adc") => ColabAuth::Adc,
-        Ok("oauth") | Err(std::env::VarError::NotPresent) => ColabAuth::Oauth,
-        _ => {
-            return failure(
-                ColabAuth::Invalid,
-                at,
-                ColabStage::Credentials,
-                ColabIssue::Configuration,
-            );
-        }
+    let default_profile = AccountProfileView {
+        profile_id: DEFAULT_PROFILE_ID.into(),
+        alias: "Personal".into(),
+        short_code: "PER".into(),
+        display_order: 0,
+        enabled: true,
+        colab_auth: ColabAuth::Oauth,
+        keychain_service: "google-colab-cli".into(),
+        keychain_account: "oauth_token".into(),
+        gcp_project_id: None,
+        bq_billing_table: None,
+        gcloud_config: None,
+        adc_credentials_path: None,
+        verified_subject_id: None,
     };
+    collect_for_account(&default_profile, at).await
+}
+
+pub(crate) async fn collect_for_account(profile: &AccountProfileView, at: i64) -> ColabCheck {
+    let auth = if profile.profile_id == DEFAULT_PROFILE_ID {
+        match std::env::var("ULTRA_COLAB_AUTH").as_deref() {
+            Ok("adc") => ColabAuth::Adc,
+            Ok("oauth") => ColabAuth::Oauth,
+            Err(std::env::VarError::NotPresent) => profile.colab_auth,
+            _ => {
+                return failure(
+                    ColabAuth::Invalid,
+                    at,
+                    ColabStage::Credentials,
+                    ColabIssue::Configuration,
+                );
+            }
+        }
+    } else {
+        profile.colab_auth
+    };
+    if auth == ColabAuth::Invalid {
+        return failure(
+            ColabAuth::Invalid,
+            at,
+            ColabStage::Credentials,
+            ColabIssue::Configuration,
+        );
+    }
     let fail = |issue| failure(auth, at, ColabStage::Cli, issue);
     let Some(cli) = resolve_colab_bin() else {
         return fail(ColabIssue::CliMissing);
@@ -123,21 +156,38 @@ pub(crate) async fn collect(at: i64) -> ColabCheck {
     .env_clear()
     .env("PATH", "/usr/bin:/bin")
     .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+    .env("ULTRA_KEYCHAIN_SERVICE", &profile.keychain_service)
+    .env("ULTRA_KEYCHAIN_ACCOUNT", &profile.keychain_account)
     .stdin(Stdio::null())
     .stderr(Stdio::null());
-    // Pin the configured quota project for this daemon. A subsequent gcloud switch in
-    // another terminal must not redirect requests. Never use the billing fallback.
-    static PROJECT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    if let Some(project) = PROJECT.get_or_init(|| {
-        let config = crate::collectors::CollectorConfig::from_env();
-        crate::gcp_http::resolve_gcp_project_fast(config.gcp_project.as_deref())
-    }) {
+
+    // Resolve per-account quota project without allowing an unrelated gcloud switch to redirect it.
+    static DEFAULT_PROJECT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let project = if let Some(ref explicit) = profile.gcp_project_id {
+        Some(explicit.clone())
+    } else if let Some(ref cfg_name) = profile.gcloud_config {
+        crate::gcp_http::resolve_gcp_project_for_config(None, Some(cfg_name))
+    } else if profile.profile_id == DEFAULT_PROFILE_ID {
+        DEFAULT_PROJECT
+            .get_or_init(|| {
+                let config = crate::collectors::CollectorConfig::from_env();
+                crate::gcp_http::resolve_gcp_project_fast(config.gcp_project.as_deref())
+            })
+            .clone()
+    } else {
+        None
+    };
+    if let Some(project) = project {
         cmd.env("ULTRA_GCP_PROJECT", project);
     }
-    if auth == ColabAuth::Adc
-        && let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
-    {
-        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", path);
+    if auth == ColabAuth::Adc {
+        if let Some(ref explicit_adc) = profile.adc_credentials_path {
+            cmd.env("GOOGLE_APPLICATION_CREDENTIALS", explicit_adc);
+        } else if profile.profile_id == DEFAULT_PROFILE_ID
+            && let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        {
+            cmd.env("GOOGLE_APPLICATION_CREDENTIALS", path);
+        }
     }
     run_helper(cmd, auth, at, Duration::from_secs(18)).await
 }
@@ -407,6 +457,7 @@ mod tests {
         };
         assert!(
             send(IpcRequest::RecordBalanceRefresh {
+                account_id: None,
                 balance_mcu: MilliCu(900000),
                 observed_wall_s: now,
                 oldest_tranche_age_days: 99
@@ -440,5 +491,35 @@ mod tests {
         assert_eq!(view.manual.unwrap().balance_mcu, MilliCu(900000));
         assert!(view.estimated_minutes.is_none());
         assert_eq!(view.history[0].balance_mcu, MilliCu(742500));
+    }
+
+    #[tokio::test]
+    async fn multi_account_actor_records_both_profiles_and_redacts_public_snapshot() {
+        let now = read_host_clock().wall_s;
+        let writer = LedgerWriter::open_in_memory(now).unwrap();
+        let daemon =
+            DaemonHandle::spawn(CockpitEngine::new(writer, AdmissionPolicy::default())).unwrap();
+        let mut per_check = sample(now, 'a', 0);
+        per_check.reading.as_mut().unwrap().balance_mcu = MilliCu(1_400_000);
+        per_check.reading.as_mut().unwrap().rate_mcu_h = MilliCu::ZERO;
+        let mut lsc_check = sample(now, 'b', 1);
+        lsc_check.reading.as_mut().unwrap().balance_mcu = MilliCu(1_000_000);
+        assert!(daemon.record_colab_for_profile("per", per_check).await);
+        assert!(daemon.record_colab_for_profile("lsc", lsc_check).await);
+
+        let snap = daemon.latest_snapshot();
+        assert_eq!(snap.accounts.len(), 2);
+        assert_eq!(snap.accounts[0].profile.short_code, "PER");
+        assert_eq!(snap.accounts[0].colab_available_mcu, MilliCu(1_400_000));
+        assert_eq!(snap.accounts[1].profile.short_code, "LSC");
+        assert_eq!(snap.accounts[1].colab_available_mcu, MilliCu(1_000_000));
+        assert_eq!(snap.allowances.colab_available_mcu, MilliCu(2_400_000));
+        assert!(snap.accounts[1].duplicate_of_profile_id.is_none());
+
+        let bundle = daemon.latest_snapshot_bundle();
+        let public = std::str::from_utf8(bundle.snapshot_json()).unwrap();
+        assert!(!public.contains("runtimes/r-123"));
+        assert!(!public.contains(&"a".repeat(64)));
+        assert!(!public.contains(&"b".repeat(64)));
     }
 }
