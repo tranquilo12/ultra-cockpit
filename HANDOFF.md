@@ -1,13 +1,13 @@
-# Ultra Cockpit · Release 1 verification · 16 December 2026
+# Ultra Cockpit · Release 1.1 verification · 16 December 2026
 
-Release 1 read 1,400.00 compute units (CU) from Google on this Mac.
-The live Swift panel test passed, but the Mac control tool could not open the installed menu.
+The installed Mac menu showed Colab Pro+, 1,400.00 compute units (CU) and 11 eligible configurations.
+The Colab refresh and the next automatic check returned the same values.
 
 ## Resume here
 
 Read [Release 1 acceptance tests](ULTRA_COCKPIT_ASSESSMENT.md#11-proposed-releases).
-The user approved Release 1 and V01, the live account check.
-Only direct inspection of the installed menu remains open for V01. No roadmap wave is active.
+V01, the live account check, now includes direct inspection of the installed menu.
+The user deferred a dedicated Cloud project. No roadmap wave is active.
 
 Run this local check first from the repository root.
 
@@ -16,9 +16,44 @@ Run this local check first from the repository root.
 ```
 
 Keep the current checkout. The commits alone do not contain the complete application.
-Do not repeat sign-in or installation for the menu check. Runtime control requires separate approval.
+Keep the existing OAuth client and Cloud project. Runtime control requires separate approval.
 
-## V01 · Live checks on 16 December 2026
+## Release 1.1 · Live evidence on 16 December 2026
+
+The account adapter selects the project at the first check after daemon startup.
+It checks `ULTRA_GCP_PROJECT`, `CLOUDSDK_CORE_PROJECT`, `GOOGLE_CLOUD_PROJECT` and the active gcloud configuration in that order.
+It sends `X-Goog-User-Project` only for the subscription, runtime list and eligible configurations.
+Without a valid project ID, the adapter skips those three requests. It still checks identity and consumption.
+This change required no new credentials, services or Cloud project.
+
+| Dubai time | Evidence |
+|---|---|
+| 14:35:33 | The first check reached the 18-second limit. The daemon recorded a CLI timeout. The exact request is unknown. |
+| 14:36:09 | The Colab refresh returned **Colab Pro+**, **1,400.00 CU**, **0.00 CU/h**, **0 assignments** and **0 listed runtimes**. |
+| 14:36:51 | The installed menu showed the same values, 11 eligible configurations and an age of 42 seconds. |
+| 14:39:05 | The automatic check agreed. SQLite, the daemon and shared memory showed the same balance. |
+
+Google listed eight standard configurations and three high-memory configurations. Eligibility does not confirm available capacity.
+The control tool returned `-10005: timeoutReached` when I tried to expand the installed menu.
+A separate Swift test opened the expanded view by default. It showed the live data in both display modes.
+The test images are in `target/r1-offline/r11.oCPyb4jp/expanded/hosted-colab-{light,dark}.png`.
+The separate Cloud service status check returned no result at startup. The account read succeeded independently.
+
+The adapter can retry an identity or usage timeout once within its time limit.
+The daemon retains the last complete observation from the current check if an inventory request times out.
+The ledger receives one entry per check. An empty runtime list cannot release a reservation or settle charges.
+
+**Verification.** All 54 Rust tests, 16 Swift tests and 13 Python adapter tests passed.
+Clippy, the package signature, the property list and SQLite integrity checks passed.
+The workspace format check reported earlier differences in 19 files. The new monitor passed its format check.
+The existing formatting difference in the contract file did not change.
+
+The backup is in `~/.local/share/ultra-cockpit/pre-r1.1-akuqmt5h/`.
+The installation retained 13 account checks, 13 project budgets and 21 gate records.
+Later checks added records for G9, G10 and G12. The gate results stayed at two passes and ten pending checks.
+Admission stayed blocked. The ledger contained no leases or queued commands.
+
+## V01 · Earlier Release 1 checks on 16 December 2026
 
 The official `colab --auth oauth2 usage` command, the ledger and the Swift panel agreed.
 Google reported **1,400.00 CU**, **0.00 CU/h** and **0 active assignments**. A zero rate gives no time estimate.
@@ -35,15 +70,16 @@ A local test linked the release objects for `CockpitStore`, `PopoverView` and `C
 It used live daemon updates and the Colab refresh method. It rendered the Usage tab in light and dark modes.
 The test ran in a separate process. The Mac control tool returned `Computer Use server error -10005: timeoutReached` for the installed application.
 
-The local test files are in `target/r1-offline/`. Run the command below to render the latest daemon data without a Google request.
+The original test files are in `target/r1-offline/`. Use the Release 1.1 test below to read the daemon without a Google request.
 
 ```sh
 umask 077
-./target/r1-offline/V01Live "$PWD/target/r1-offline"
+out="$PWD/target/r1-offline/r11.oCPyb4jp"
+"$out/V011Live" "$out"
 ```
 
 The files `colab-light.png` and `colab-dark.png` show the panel. The prefix `stale-` identifies the last good reading after an error.
-When direct menu access works, compare the installed Usage tab with the daemon. Check the source, balance, rate, count and age.
+The Release 1.1 check above completed the direct comparison.
 
 **Sign-in.** Keychain contained no Colab credential. Google rejected the separate Application Default Credentials (ADC) refresh.
 The first sign-in helper failed on a list of permissions. A later connection timed out. Neither attempt saved a credential.
@@ -52,9 +88,9 @@ After consent, the CLI stored a new OAuth credential in Keychain. It covers iden
 The [runtime list](https://developers.google.com/colab/api/reference/rest/v1beta/runtimes/list) and [runtime creation](https://developers.google.com/colab/api/reference/rest/v1beta/runtimes/create) use the same Colab permission.
 The check used only account reads. ADC stayed unchanged.
 
-**Inventory.** Google returned `403 SERVICE_DISABLED` for the subscription, runtime list and hardware list.
-The error identified the Cloud project for the built-in OAuth client of the CLI. The panel groups these errors under `Permission denied`.
-The tier, runtime identities and eligible hardware remain unknown. No Google service configuration changed.
+**Earlier inventory failure.** Google returned `403 SERVICE_DISABLED` for the subscription, runtime list and hardware list.
+The error identified the Cloud project for the built-in OAuth client of the CLI.
+Release 1.1 distinguishes this error from a permission failure.
 
 **Installation.** The original application, CLI, daemon and database copy are in `~/.local/share/ultra-cockpit/pre-r1-Old8Hnwf/`.
 The existing LaunchAgents started Release 1. The application and daemon use IPC version 2. The ledger now uses schema version 4.
@@ -92,8 +128,9 @@ A zero assignment count cannot confirm a release. All twelve admission checks re
 ## Working copy
 
 Local commit `c5bcdd5` contains the parser correction and its regression test.
-Local commit `f46fc93` contains the offline verification record. The live check changed only this record in Git.
-The remaining changes share the checkout with earlier work, including the untracked Swift package and the removal of the terminal interface.
+Local commits `f46fc93` and `bb427a6` contain the earlier verification records.
+Local commit `c58b6a0` contains the adapter, error codes, account panel, tests and package script for Release 1.1.
+Other Release 1 source files still share the checkout with earlier changes, including the removal of the terminal interface.
 No push occurred.
 
 | Release work | Paths relative to the repository root |
@@ -110,7 +147,7 @@ No push occurred.
 ```text
 repository: /Users/shriramsunder/Projects/ultra-cockpit
 branch: main; no upstream
-changed paths: 68
+changed paths: 79
   M .gitignore
    M Cargo.lock
    M Cargo.toml
@@ -131,16 +168,16 @@ changed paths: 68
    M crates/ultra-control/src/pwa.rs
    M crates/ultra-control/src/reaper.rs
    M crates/ultra-control/src/runtime.rs
-  ... and 48 more
+  ... and 59 more
 linked worktrees: 0
 orch runs: 0
 drift check: clean
 
+c58b6a0 Use the configured project for Colab inventory and retain verified balances on timeout
+bb427a6 Record the live Colab account check and menu test
 f46fc93 Record the offline checks for Ultra Cockpit Release 1
 c5bcdd5 Reject incomplete or invalid Colab usage readings
 1898646 Frontier backend hillclimb (Waves 1–3b): 13/13 targets met
-8a2355a Close Round 3 sign-off conditions: offline balance guard, quota allocation legend, and Checks status copy
-17f31d5 Iteration 3.2: panel spacing, honest stale balances, aligned GPU scale, 10-frame review export, and bench verification
 ```
 
 </details>
