@@ -667,7 +667,8 @@ pub struct RuntimeAdmissionDecision {
     pub allowed: bool,
     pub effective_tail_s: Seconds,
     pub proposed_reserved_mcu: MilliCu,
-    /// Proposed rate, plus the leases in the cap scope, plus unexplained consumption.
+    /// Proposed rate, plus the leases in the cap scope, plus the observed rate above the
+    /// planned rates of the active leases of this subject.
     pub combined_rate_mcu_h: MilliCu,
     pub remaining_rate_capacity_mcu_h: MilliCu,
     pub overrun_exposure_mcu: MilliCu,
@@ -804,7 +805,9 @@ fn evaluate_v2(
             let owner = non_empty(&l.verified_subject_id);
             // An unknown subject on either side counts as the same subject.
             let same_account = owner.is_none() || subject.is_none() || owner == subject;
-            if owner.is_some() && owner == subject && l.state.potentially_burning() {
+            // Only a confirmed runtime explains consumption. A reserved or starting lease
+            // must not hide the use of a runtime that Cockpit does not own.
+            if owner.is_some() && owner == subject && l.state == LeaseState::Active {
                 explained_rate = explained_rate.saturating_add(l.rate_max_mcu_h.0.max(0));
             }
             CoreLease {
@@ -1621,6 +1624,53 @@ mod runtime_tests {
                     cap_mcu_h: MilliCu(18_000),
                 })
         );
+    }
+
+    #[test]
+    fn a_lease_without_a_confirmed_runtime_hides_no_external_consumption() {
+        for state in [LeaseState::Reserved, LeaseState::Starting] {
+            let mut input = interactive(Accelerator::TpuV5e1);
+            let mut pending = lease("pending", Some(ALICE), Accelerator::L4Ada);
+            pending.state = state;
+            input.active_leases = vec![pending];
+            input.runtimes_listed_count = Some(1);
+            input.active_assignments = 1;
+            input.live_rate_mcu_h = MilliCu(12_880);
+            let decision = production(&input);
+            assert!(
+                decision
+                    .reasons
+                    .contains(&AdmissionBlockReason::CombinedRateExceeded {
+                        combined_mcu_h: MilliCu(19_022),
+                        cap_mcu_h: MilliCu(18_000),
+                    }),
+                "{state:?}: {:?}",
+                decision.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn production_refuses_a_missing_subject_in_both_scopes() {
+        for scope in [CapScope::Global, CapScope::PerVerifiedSubject] {
+            for subject in [None, Some(String::new())] {
+                let mut input = interactive(Accelerator::L4Ada);
+                input.cap_scope = scope;
+                input.verified_subject_id = subject;
+                assert_eq!(
+                    production(&input).reasons,
+                    vec![AdmissionBlockReason::SubjectUnverified]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn production_tail_shortens_only_after_g1_to_g3_pass() {
+        let mut input = interactive(Accelerator::L4Ada);
+        assert_eq!(production(&input).effective_tail_s, Seconds(5_400));
+        input.gates_g1_g3_passed = true;
+        assert_eq!(production(&input).effective_tail_s, Seconds(960));
     }
 
     #[test]
