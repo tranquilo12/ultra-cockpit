@@ -12,6 +12,32 @@ struct AgyQuotaRow: Equatable, Identifiable {
     let isFocal: Bool
 }
 
+/// The answer to one operator action, with the daemon's words.
+struct ActionResult: Equatable {
+    let ok: Bool
+    let message: String
+}
+
+/// The last launch or calibration decision of the daemon.
+struct AdmissionOutcome: Equatable {
+    let isCalibration: Bool
+    let approvalId: String?
+    let profileId: String
+    let leaseId: String?
+    let decision: RuntimeAdmissionDecision
+}
+
+/// Socket calls block their thread. A separate GCD queue adds threads when calls wait, so a slow
+/// sync cannot hold back a stop as the fixed Swift task pool could.
+private let ipcQueue = DispatchQueue(
+    label: "local.ultra-cockpit.ipc-call", qos: .userInitiated, attributes: .concurrent)
+
+private func callDaemon<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        ipcQueue.async { continuation.resume(with: Result(catching: body)) }
+    }
+}
+
 @MainActor
 @Observable
 final class CockpitStore {
@@ -45,6 +71,26 @@ final class CockpitStore {
     private(set) var macLocalGates: [GateRecordView] = []
     private(set) var colabSafetyGates: [GateRecordView] = []
     private(set) var nonZeroGcpServices: [GcpServiceSpendView] = []
+
+    // MARK: - Release 2.0 Control State
+
+    /// Stays until the condition ends or the operator dismisses it. No timer removes it.
+    private(set) var persistentStopAlert: String?
+    private(set) var activeConnectionsByLeaseId: [String: RuntimeConnectionView] = [:]
+    private(set) var lastAdmission: AdmissionOutcome?
+    /// Approvals that this app issued, with the values that a launch must repeat.
+    private(set) var issuedRuntimeApprovals: [String: RuntimeApprovalRequest] = [:]
+    /// Approvals and launches. Separate from `isBusyAction`, so a sync never blocks them.
+    private(set) var isControlBusy: Bool = false
+    private(set) var ledgerAgeKnown: Bool = false
+    /// The clock of the Control Centre. It advances only while a surface is visible.
+    private(set) var clockWallS: Int64 = Int64(Date().timeIntervalSince1970)
+    private var stopsInFlight: [String: Set<String>] = [:]
+
+    var lastAdmissionDecision: RuntimeAdmissionDecision? { lastAdmission?.decision }
+    /// Independent of `isBusyAction`: a stop never waits for a sync or a probe.
+    var isStoppingAction: Bool { !stopsInFlight.isEmpty }
+    var stoppingLeaseIds: Set<String> { stopsInFlight.values.reduce(into: []) { $0.formUnion($1) } }
 
     var statusBanner: String?
     var isBusyAction: Bool = false
@@ -109,6 +155,8 @@ final class CockpitStore {
     @ObservationIgnored private let ipcClient: UnixIpcClient
     @ObservationIgnored private var subscriber: UnixPushSubscriber?
     @ObservationIgnored private var tickTimer: Timer?
+    @ObservationIgnored private var stopAlerts = StopAlertState()
+    @ObservationIgnored private var retryKeys = RetryKeys()
 
     init(
         socketPath: String = UnixIpcPaths.defaultSocketPath,
@@ -142,7 +190,7 @@ final class CockpitStore {
         currentWallS = Int64(Date().timeIntervalSince1970)
         emitMenuBarIfChanged()
 
-        let sub = UnixPushSubscriber(
+        let sub = UnixPushSubscriber.v4(
             socketPath: socketPath,
             onSnapshot: { [weak self] snap in
                 Task { @MainActor [weak self] in
@@ -198,6 +246,10 @@ final class CockpitStore {
             if DaemonInstanceTracker.changed(previous: lastDaemonInstanceId, current: id) {
                 latestSnapshot = nil
                 snapshot = nil
+                // The proxies and the approval details belong to the old daemon.
+                activeConnectionsByLeaseId = [:]
+                issuedRuntimeApprovals = [:]
+                lastAdmission = nil
             }
             lastDaemonInstanceId = id
         }
@@ -217,11 +269,30 @@ final class CockpitStore {
         latestDisconnectReason = nil
         currentWallS = Int64(Date().timeIntervalSince1970)
 
+        // Also with no visible surface: a stop alert must be there when the person opens one.
+        stopAlerts.ingest(snap)
+        publishStopAlert()
+        let live = SafetyEngine.liveConnections(activeConnectionsByLeaseId, snapshot: snap)
+        if live != activeConnectionsByLeaseId {
+            activeConnectionsByLeaseId = live
+        }
+
         if hasVisibleSurface {
             syncHudPropertiesFromLatest()
         }
         updateTickTimer()
         emitMenuBarIfChanged()
+    }
+
+    private func publishStopAlert() {
+        if persistentStopAlert != stopAlerts.message {
+            persistentStopAlert = stopAlerts.message
+        }
+    }
+
+    func dismissStopAlert() {
+        stopAlerts.dismiss()
+        publishStopAlert()
     }
 
     private func handleDisconnected(reason: String?) {
@@ -461,16 +532,24 @@ final class CockpitStore {
         if agyScopeTag != nextAgyTag { agyScopeTag = nextAgyTag }
         if inactiveAgySummary != nextInactiveSummary { inactiveAgySummary = nextInactiveSummary }
 
-        let nextAge: UInt64
+        let knownAge = latestSnapshot.flatMap {
+            SafetyEngine.knownLedgerAgeS(
+                snapshot: $0, accountId: selectedAccountId, nowWallS: currentWallS)
+        }
+        let nextAge = knownAge ?? latestSnapshot.map {
+            SafetyEngine.effectiveLedgerAgeS(snapshot: $0, nowWallS: currentWallS)
+        } ?? 0
         let nextCooldown: UInt64?
         if let snap = latestSnapshot, latestDaemonConnected && snap.daemonConnected {
-            nextAge = SafetyEngine.effectiveLedgerAgeS(snapshot: snap, nowWallS: currentWallS)
             nextCooldown = SafetyEngine.remainingCooldownS(snapshot: snap, nowWallS: currentWallS)
         } else {
-            nextAge = latestSnapshot.map {
-                SafetyEngine.effectiveLedgerAgeS(snapshot: $0, nowWallS: currentWallS)
-            } ?? 0
             nextCooldown = nil
+        }
+        if ledgerAgeKnown != (knownAge != nil) {
+            ledgerAgeKnown = knownAge != nil
+        }
+        if clockWallS != currentWallS {
+            clockWallS = currentWallS
         }
         if effectiveLedgerAgeS != nextAge {
             effectiveLedgerAgeS = nextAge
@@ -558,129 +637,383 @@ final class CockpitStore {
         }
     }
 
-    // MARK: - Operator Actions
+    // MARK: - Operator Actions (IPC v4)
+
+    private static func describe(code: String, message: String) -> String {
+        let text = "\(code): \(message)"
+        return code == "peer_not_trusted"
+            ? text + ". Only the signed app can send this request."
+            : text
+    }
+
+    /// One routine request that answers with a snapshot.
+    private func runRoutine(
+        _ request: PublicIpcRequest,
+        timeout: Double,
+        failure: String,
+        success: @escaping @MainActor (CockpitSnapshot?, String?) -> Void
+    ) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        let client = ipcClient
+        Task {
+            do {
+                let response = try await callDaemon {
+                    try client.sendCommandV4(request, timeoutSec: timeout)
+                }
+                isBusyAction = false
+                switch response.payload {
+                case .snapshot(let snap) where response.ok:
+                    applyPushSnapshot(snap)
+                    success(snap, nil)
+                case .ack(let message) where response.ok:
+                    success(nil, message)
+                case .error(let code, let message):
+                    showBanner("\(failure): \(Self.describe(code: code, message: message))")
+                default:
+                    showBanner("\(failure): unexpected reply")
+                }
+            } catch {
+                isBusyAction = false
+                showBanner("\(failure): \(error.localizedDescription)")
+            }
+        }
+    }
 
     func syncTelemetry(colabOnly: Bool = false) {
         guard !isBusyAction else { return }
-        isBusyAction = true
         let scopedAccount = colabOnly ? selectedAccount : nil
-        let request: IpcRequest
+        let request: PublicIpcRequest
         if let acct = scopedAccount {
             showBanner("Checking \(acct.profile.alias) Colab…")
-            request = .refreshColabAccount(profileId: acct.profile.profileId)
+            request = .refreshColabAccount(
+                RefreshColabAccountRequest(profile_id: acct.profile.profileId))
         } else {
             showBanner(colabOnly ? "Checking all Colab accounts…" : "Telemetry check…")
             request = colabOnly ? .refreshColab : .syncTelemetryWait
         }
-        let client = ipcClient
-        Task {
-            do {
-                let resp = try await Task.detached(priority: .userInitiated) {
-                    try client.sendCommand(request, timeoutSec: 25.0)
-                }.value
-                isBusyAction = false
-                if resp.ok, case .snapshot(let snap) = resp.payload {
-                    applyPushSnapshot(snap)
-                    if let acct = scopedAccount,
-                       let updated = snap.accounts.first(where: { $0.profile.profileId == acct.profile.profileId }),
-                       let mon = updated.monitor ?? updated.colabApi?.monitor
-                    {
-                        showBanner("\(acct.profile.shortCode) · \(mon.connection(at: currentWallS, connected: latestDaemonConnected))")
-                    } else if snap.accounts.filter({ $0.profile.enabled }).count > 1 {
-                        let fresh = snap.accounts.filter {
-                            $0.profile.enabled
-                                && $0.duplicateOfProfileId == nil
-                                && ($0.monitor ?? $0.colabApi?.monitor)?.current(at: currentWallS, connected: latestDaemonConnected) != nil
-                        }.count
-                        showBanner("Synced \(fresh)/\(snap.accounts.filter(\.profile.enabled).count) accounts")
-                    } else {
-                        showBanner(snap.colabApi?.monitor?.connection(at: currentWallS, connected: latestDaemonConnected) ?? "Colab data unavailable")
-                    }
-                } else if case .error(_, let msg) = resp.payload {
-                    showBanner("Sync failed: \(msg)")
-                } else {
-                    showBanner("No new snapshot")
-                }
-            } catch {
-                isBusyAction = false
-                showBanner("Sync unavailable: \(error.localizedDescription)")
+        runRoutine(request, timeout: 25.0, failure: "Sync failed") { [self] snap, message in
+            guard let snap else {
+                showBanner(message ?? "No new snapshot")
+                return
             }
+            if let acct = scopedAccount,
+               let updated = snap.accounts.first(where: { $0.profile.profileId == acct.profile.profileId }),
+               let mon = updated.monitor ?? updated.colabApi?.monitor
+            {
+                showBanner("\(acct.profile.shortCode) · \(mon.connection(at: currentWallS, connected: latestDaemonConnected))")
+            } else if snap.accounts.filter({ $0.profile.enabled }).count > 1 {
+                let fresh = snap.accounts.filter {
+                    $0.profile.enabled
+                        && $0.duplicateOfProfileId == nil
+                        && ($0.monitor ?? $0.colabApi?.monitor)?.current(at: currentWallS, connected: latestDaemonConnected) != nil
+                }.count
+                showBanner("Synced \(fresh)/\(snap.accounts.filter(\.profile.enabled).count) accounts")
+            } else {
+                showBanner(snap.colabApi?.monitor?.connection(at: currentWallS, connected: latestDaemonConnected) ?? "Colab data unavailable")
+            }
+        }
+    }
+
+    /// Check one Colab account, also when the HUD has another scope.
+    func refreshAccount(_ profileId: String) {
+        guard !isBusyAction else { return }
+        showBanner("Checking \(profileId) Colab…")
+        runRoutine(
+            .refreshColabAccount(RefreshColabAccountRequest(profile_id: profileId)),
+            timeout: 25.0, failure: "Check failed"
+        ) { [self] _, message in
+            showBanner(message ?? "Checked \(profileId)")
         }
     }
 
     func setActiveAgyAccount(profileId: String) {
         guard !isBusyAction else { return }
-        isBusyAction = true
         let alias = enabledAccounts.first(where: { $0.profile.profileId == profileId })?.profile.alias ?? profileId
         showBanner("Tagging live agy to \(alias)…")
-        let client = ipcClient
-        Task {
-            do {
-                let resp = try await Task.detached(priority: .userInitiated) {
-                    try client.sendCommand(.setActiveAgyAccount(profileId: profileId), timeoutSec: 10.0)
-                }.value
-                isBusyAction = false
-                if resp.ok, case .snapshot(let snap) = resp.payload {
-                    applyPushSnapshot(snap)
-                    showBanner("Live agy polling tagged to \(alias)")
-                } else if case .error(_, let msg) = resp.payload {
-                    showBanner("Switch failed: \(msg)")
-                }
-            } catch {
-                isBusyAction = false
-                showBanner("Switch unavailable: \(error.localizedDescription)")
-            }
+        runRoutine(
+            .setActiveAgyAccount(SetActiveAgyAccountRequest(profile_id: profileId)),
+            timeout: 10.0, failure: "Switch failed"
+        ) { [self] _, _ in
+            showBanner("Live agy polling tagged to \(alias)")
         }
     }
 
     func runProbes() {
         guard !isBusyAction else { return }
-        isBusyAction = true
         showBanner("Running G9/G10/G12 & Mac doctor probes…")
-        let client = ipcClient
-        Task {
-            do {
-                let resp = try await Task.detached(priority: .userInitiated) {
-                    try client.sendCommand(.runLocalProbes, timeoutSec: 15.0)
-                }.value
-                isBusyAction = false
-                if resp.ok, case .snapshot(let snap) = resp.payload {
-                    applyPushSnapshot(snap)
-                    showBanner("Probes updated")
-                } else if case .error(_, let msg) = resp.payload {
-                    showBanner("Probes failed: \(msg)")
-                }
-            } catch {
-                isBusyAction = false
-                showBanner("Probe error: \(error.localizedDescription)")
-            }
+        runRoutine(.runLocalProbes, timeout: 15.0, failure: "Probes failed") { [self] _, _ in
+            showBanner("Probes updated")
         }
     }
 
     func runDoctor() {
         guard !isBusyAction else { return }
-        isBusyAction = true
         showBanner("Running read-only host doctor…")
+        runRoutine(.runDoctor, timeout: 10.0, failure: "Doctor failed") { [self] snap, message in
+            guard let snap else {
+                showBanner(message ?? "Host doctor finished")
+                return
+            }
+            showBanner(snap.doctor.allPassed ? "Host doctor: PASS" : "Host doctor: attention needed")
+        }
+    }
+
+    // MARK: - Tier 1: Stop and Disconnect (no prompt, never behind another action)
+
+    func stopSelected(leaseIds: [String], reason: String) {
+        let ids = leaseIds.sorted()
+        guard !ids.isEmpty else { return }
+        let request = PublicIpcRequest.stopSelected(
+            StopSelectedRequest(lease_ids: ids, reason: reason))
+        sendStop(request, leaseIds: ids, stopsAll: false)
+    }
+
+    /// `expectedLeaseIds` is the set that the person saw. The daemon refuses a different set.
+    func stopAllConfirmed(expectedLeaseIds: [String], reason: String) {
+        guard !expectedLeaseIds.isEmpty else { return }
+        let request = PublicIpcRequest.stopAllConfirmed(
+            StopAllConfirmedRequest(expected_lease_ids: expectedLeaseIds, reason: reason))
+        sendStop(request, leaseIds: expectedLeaseIds, stopsAll: true)
+    }
+
+    private func sendStop(_ request: PublicIpcRequest, leaseIds: [String], stopsAll: Bool) {
+        let idempotencyKey = retryKeys.key(for: request)
+        // The same request is already on its way.
+        guard stopsInFlight[idempotencyKey] == nil else { return }
+        stopsInFlight[idempotencyKey] = Set(leaseIds)
+        showBanner("Sending stop for \(leaseIds.count) lease(s)…")
         let client = ipcClient
         Task {
+            defer {
+                stopsInFlight[idempotencyKey] = nil
+                publishStopAlert()
+            }
             do {
-                let resp = try await Task.detached(priority: .userInitiated) {
-                    try client.sendCommand(.runDoctor, timeoutSec: 10.0)
-                }.value
-                isBusyAction = false
-                if resp.ok, case .snapshot(let snap) = resp.payload {
-                    applyPushSnapshot(snap)
-                    showBanner(snap.doctor.allPassed ? "Host doctor: PASS" : "Host doctor: attention needed")
-                } else if case .error(_, let msg) = resp.payload {
-                    showBanner("Doctor error: \(msg)")
+                let response = try await callDaemon {
+                    try client.sendCommandV4(request, idempotencyKey: idempotencyKey, timeoutSec: 5.0)
+                }
+                retryKeys.settle(request)
+                switch response.payload {
+                case .stopAccepted(let outcome, let affected, _) where response.ok:
+                    stopAlerts.recordAccepted(leaseIds: leaseIds, stopsAll: stopsAll)
+                    leaseIds.forEach { activeConnectionsByLeaseId[$0] = nil }
+                    showBanner("\(outcome.label) · \(affected.count) lease(s)")
+                case .error(let code, let message):
+                    stopAlerts.recordFailure(
+                        leaseIds: leaseIds, stopsAll: stopsAll,
+                        message: "Stop refused for \(leaseIds.joined(separator: ", ")). \(code): \(message)")
+                default:
+                    stopAlerts.recordFailure(
+                        leaseIds: leaseIds, stopsAll: stopsAll,
+                        message: "Stop result unknown for \(leaseIds.joined(separator: ", ")): unexpected reply.")
                 }
             } catch {
-                isBusyAction = false
-                showBanner("Doctor failed: \(error.localizedDescription)")
+                stopAlerts.recordFailure(
+                    leaseIds: leaseIds, stopsAll: stopsAll,
+                    message: "Stop result unknown for \(leaseIds.joined(separator: ", ")). "
+                        + "\(error.localizedDescription). Check Google Colab, then send the stop again.")
             }
         }
     }
 
+    /// Close the local loopback proxy. The Colab runtime continues to run.
+    func disconnect(leaseId: String, connectionId: String?) {
+        let request = PublicIpcRequest.disconnect(
+            DisconnectRequest(lease_id: leaseId, connection_id: connectionId))
+        let client = ipcClient
+        Task {
+            do {
+                let response = try await callDaemon {
+                    try client.sendCommandV4(request, timeoutSec: 5.0)
+                }
+                switch response.payload {
+                case .ack(let message) where response.ok:
+                    activeConnectionsByLeaseId[leaseId] = nil
+                    showBanner(message)
+                case .error(let code, let message):
+                    showBanner("Disconnect failed: \(Self.describe(code: code, message: message))")
+                default:
+                    showBanner("Disconnect failed: unexpected reply")
+                }
+            } catch {
+                showBanner("Disconnect failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Tier 2 (Touch ID) and Tier 3 (signed app)
+
+    /// Run one control request. `read` takes the successful payload, or returns `nil` if the
+    /// payload is not the expected one.
+    private func control(
+        _ request: PublicIpcRequest,
+        needsApproval: Bool,
+        timeout: Double,
+        keepKeyOnUnknownResult: Bool = false,
+        read: (PublicIpcPayload) -> ActionResult?
+    ) async -> ActionResult {
+        guard !isControlBusy else {
+            return ActionResult(ok: false, message: "Another approval or launch is in progress.")
+        }
+        isControlBusy = true
+        defer { isControlBusy = false }
+
+        var proof: HumanAuthProof?
+        if needsApproval {
+            do {
+                proof = try await HumanAuthBridge().authorize(request)
+            } catch {
+                return finish(ActionResult(
+                    ok: false, message: "No approval: \(error.localizedDescription)"))
+            }
+        }
+
+        let key = keepKeyOnUnknownResult
+            ? retryKeys.key(for: request)
+            : UUID().uuidString.lowercased()
+        let client = ipcClient
+        let humanAuth = proof
+        do {
+            let response = try await callDaemon {
+                try client.sendCommandV4(
+                    request, idempotencyKey: key, humanAuth: humanAuth, timeoutSec: timeout)
+            }
+            retryKeys.settle(request)
+            if case .error(let code, let message) = response.payload {
+                return finish(ActionResult(
+                    ok: false, message: Self.describe(code: code, message: message)))
+            }
+            return finish(read(response.payload)
+                ?? ActionResult(ok: false, message: "The daemon sent an unexpected reply."))
+        } catch {
+            return finish(ActionResult(
+                ok: false,
+                message: "Result unknown: \(error.localizedDescription). Check the list before you try again."))
+        }
+    }
+
+    private func finish(_ result: ActionResult) -> ActionResult {
+        showBanner(result.message)
+        return result
+    }
+
+    private func acknowledged(_ payload: PublicIpcPayload) -> ActionResult? {
+        guard case .ack(let message) = payload else { return nil }
+        return ActionResult(ok: true, message: message)
+    }
+
+    @discardableResult
+    func approveRuntime(_ request: RuntimeApprovalRequest) async -> ActionResult {
+        await control(.approveRuntime(request), needsApproval: true, timeout: 10.0) { payload in
+            guard case .approvalIssued(let approval) = payload else { return nil }
+            issuedRuntimeApprovals[approval.approval_id] = request
+            return ActionResult(ok: true, message: "Approved \(approval.approval_id)")
+        }
+    }
+
+    @discardableResult
+    func approveCalibration(_ request: CalibrationApprovalRequest) async -> ActionResult {
+        await control(.approveCalibration(request), needsApproval: true, timeout: 10.0) { payload in
+            guard case .approvalIssued(let approval) = payload else { return nil }
+            return ActionResult(ok: true, message: "Approved \(approval.approval_id)")
+        }
+    }
+
+    /// Record an admitted or refused launch. The refusal reasons stay visible.
+    private func admissionResult(
+        _ payload: PublicIpcPayload, isCalibration: Bool, approvalId: String?, profileId: String
+    ) -> ActionResult? {
+        switch payload {
+        case .runtimeAdmitted(let leaseId, let decision):
+            lastAdmission = AdmissionOutcome(
+                isCalibration: isCalibration, approvalId: approvalId, profileId: profileId,
+                leaseId: leaseId, decision: decision)
+            if let approvalId, !isCalibration { issuedRuntimeApprovals[approvalId] = nil }
+            return ActionResult(ok: true, message: "Admitted \(leaseId)")
+        case .runtimeRejected(let decision):
+            lastAdmission = AdmissionOutcome(
+                isCalibration: isCalibration, approvalId: approvalId, profileId: profileId,
+                leaseId: nil, decision: decision)
+            return ActionResult(
+                ok: false,
+                message: "Refused: \(SafetyEngine.refusalLines(decision).joined(separator: "; "))")
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    func startCalibration(approvalId: String, profileId: String, ttlS: UInt64) async -> ActionResult {
+        let request = PublicIpcRequest.startCalibration(
+            StartCalibrationRequest(
+                approval_id: approvalId, profile_id: profileId, ttl_s: ttlS,
+                diagnostic_sha256: CanonicalCalibrationDiagnostic.sha256))
+        return await control(
+            request, needsApproval: true, timeout: 60.0, keepKeyOnUnknownResult: true
+        ) { payload in
+            admissionResult(payload, isCalibration: true, approvalId: approvalId, profileId: profileId)
+        }
+    }
+
+    @discardableResult
+    func requestRuntime(_ request: RuntimeLeaseRequest) async -> ActionResult {
+        await control(
+            .requestRuntime(request), needsApproval: false, timeout: 60.0, keepKeyOnUnknownResult: true
+        ) { payload in
+            admissionResult(
+                payload, isCalibration: false, approvalId: request.approval_id,
+                profileId: request.profile_id)
+        }
+    }
+
+    @discardableResult
+    func connectRuntime(leaseId: String) async -> ActionResult {
+        await control(
+            .connectRuntime(ConnectRuntimeRequest(lease_id: leaseId)),
+            needsApproval: false, timeout: 30.0
+        ) { payload in
+            guard case .connectionReady(let connection) = payload else { return nil }
+            activeConnectionsByLeaseId[leaseId] = connection
+            return ActionResult(ok: true, message: "Connected \(leaseId)")
+        }
+    }
+
+    @discardableResult
+    func upsertAccount(_ request: AccountUpsertRequest) async -> ActionResult {
+        await control(.upsertAccount(request), needsApproval: true, timeout: 10.0) { payload in
+            if case .snapshot(let snap) = payload {
+                applyPushSnapshot(snap)
+                return ActionResult(ok: true, message: "Saved account \(request.profile_id)")
+            }
+            return acknowledged(payload)
+        }
+    }
+
+    @discardableResult
+    func clearReconciliation(note: String) async -> ActionResult {
+        await control(
+            .clearReconciliation(ClearReconciliationRequest(note: note)),
+            needsApproval: true, timeout: 10.0, read: acknowledged)
+    }
+
+    @discardableResult
+    func confirmAmbiguousAbsent(leaseId: String, note: String) async -> ActionResult {
+        await control(
+            .confirmAmbiguousAbsent(ConfirmAmbiguousAbsentRequest(lease_id: leaseId, note: note)),
+            needsApproval: true, timeout: 10.0, read: acknowledged)
+    }
+
+    @discardableResult
+    func clearUnresolvedHold(settlementId: String, note: String) async -> ActionResult {
+        await control(
+            .clearUnresolvedHold(ClearUnresolvedHoldRequest(settlement_id: settlementId, note: note)),
+            needsApproval: true, timeout: 10.0, read: acknowledged)
+    }
+
+    // MARK: - Legacy diagnostic note (IPC v3; not used for v4 admission)
+
+    /// IPC v4 has no manual balance. Admission reads only the balance that Google reports.
     func recordBalance(cuText: String, oldestAgeDays: UInt16 = 0) -> Bool {
         let cleaned = cuText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let cu = Double(cleaned), cu.isFinite, cu >= 0,
@@ -710,7 +1043,7 @@ final class CockpitStore {
                 isBusyAction = false
                 if resp.ok {
                     let prefix = targetLabel.map { "\($0) manual" } ?? "Manual entry"
-                    showBanner("\(prefix) saved · \(ColabMonitor.units(mcu)) CU")
+                    showBanner("\(prefix) note saved · \(ColabMonitor.units(mcu)) CU · not used for admission")
                 } else if case .error(_, let msg) = resp.payload {
                     showBanner("Record failed: \(msg)")
                 }

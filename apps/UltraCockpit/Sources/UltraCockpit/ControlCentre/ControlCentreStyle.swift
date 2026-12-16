@@ -1,0 +1,290 @@
+import SwiftUI
+import UltraCockpitCore
+
+/// The Control Centre uses three type sizes, neutral ink, hairline rules and one accent.
+/// Warning and critical ink show only risks and stop controls.
+enum CC {
+    static let heading = Font.system(size: 15, weight: .semibold)
+    static let body = Font.system(size: 12)
+    static let strong = Font.system(size: 12, weight: .semibold)
+    static let note = Font.system(size: 11)
+    static let code = Font.system(size: 11, design: .monospaced)
+
+    /// Three decimals, so that a column of CU values aligns on the point.
+    static func cu(_ mcu: Int64) -> String {
+        let sign = mcu < 0 ? "-" : ""
+        let magnitude = mcu.magnitude
+        return sign + "\(magnitude / 1_000)." + String(format: "%03llu", magnitude % 1_000)
+    }
+
+    static func rate(_ mcuH: Int64) -> String { cu(mcuH) + " CU/h" }
+
+    static func time(_ wallS: Int64?) -> String {
+        guard let wallS else { return "—" }
+        let date = Date(timeIntervalSince1970: TimeInterval(wallS))
+        return Calendar.current.isDateInToday(date)
+            ? date.formatted(date: .omitted, time: .standard)
+            : date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    static func duration(_ seconds: Int64) -> String {
+        let s = max(0, seconds)
+        if s >= 3_600 { return "\(s / 3_600)h \(String(format: "%02lld", (s % 3_600) / 60))m" }
+        return "\(s / 60)m \(String(format: "%02lld", s % 60))s"
+    }
+
+    static func countdown(to deadline: Int64?, now: Int64) -> String {
+        guard let deadline else { return "—" }
+        return deadline > now ? duration(deadline - now) : "due"
+    }
+
+    static func workload(_ profile: WorkloadProfile) -> String {
+        switch profile {
+        case .accountMonitor: "Account monitor"
+        case .interactiveCompute: "Interactive compute"
+        case .supervisedExecution: "Supervised execution"
+        case .unattendedExecution: "Unattended execution"
+        case .externalStorage: "External storage"
+        case .agentExecution: "Agent execution"
+        case .calibration: "Calibration"
+        }
+    }
+
+    static func sleep(_ policy: SleepPolicy) -> String {
+        policy == .stopOnSleep ? "Stops on sleep" : "Keeps running on sleep"
+    }
+
+    static func short(_ id: String?) -> String {
+        guard let id, !id.isEmpty else { return "not verified" }
+        return id.count > 14 ? String(id.prefix(12)) + "…" : id
+    }
+}
+
+struct CCRule: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Rectangle()
+            .fill(HudInk.divider(scheme))
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+/// A heading, an optional remark and trailing actions above one hairline.
+struct CCSection<Content: View, Actions: View>: View {
+    let title: String
+    var note: String? = nil
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(title)
+                    .font(CC.heading)
+                    .foregroundStyle(HudInk.primary(scheme))
+                    .accessibilityAddTraits(.isHeader)
+                if let note {
+                    Text(note)
+                        .font(CC.note)
+                        .foregroundStyle(HudInk.muted(scheme))
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                actions()
+            }
+            CCRule()
+            content()
+        }
+    }
+}
+
+extension CCSection where Actions == EmptyView {
+    init(title: String, note: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.init(title: title, note: note, actions: { EmptyView() }, content: content)
+    }
+}
+
+/// A column heading. Numeric columns align right.
+struct CCHead: View {
+    let text: String
+    var numeric = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Text(text)
+            .font(CC.note)
+            .foregroundStyle(HudInk.muted(scheme))
+            .lineLimit(1)
+            .gridColumnAlignment(numeric ? .trailing : .leading)
+    }
+}
+
+/// A right-aligned number that VoiceOver reads with its column name.
+struct CCNumber: View {
+    let column: String
+    let value: String
+    var tone: Color? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Text(value)
+            .font(CC.body.monospacedDigit())
+            .foregroundStyle(tone ?? HudInk.primary(scheme))
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityLabel(column)
+            .accessibilityValue(value)
+    }
+}
+
+extension View {
+    /// The column of this cell takes the free width, so that the rules reach the margin.
+    func ccFill() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Two lines in one cell: the value and its context.
+struct CCPair: View {
+    let top: String
+    let bottom: String
+    var bottomTone: Color? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(top)
+                .font(CC.body)
+                .foregroundStyle(HudInk.primary(scheme))
+            Text(bottom)
+                .font(CC.note)
+                .foregroundStyle(bottomTone ?? HudInk.muted(scheme))
+        }
+        .lineLimit(1)
+        .help("\(top)\n\(bottom)")
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// One labelled value in a form or a summary.
+struct CCFact: View {
+    let label: String
+    let value: String
+    var tone: Color? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GridRow {
+            Text(label)
+                .font(CC.note)
+                .foregroundStyle(HudInk.muted(scheme))
+                .accessibilityHidden(true)
+            Text(value)
+                .font(CC.body.monospacedDigit())
+                .foregroundStyle(tone ?? HudInk.primary(scheme))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(label)
+                .accessibilityValue(value)
+        }
+    }
+}
+
+struct CCNote: View {
+    let text: String
+    var tone: Color? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    init(_ text: String, tone: Color? = nil) {
+        self.text = text
+        self.tone = tone
+    }
+
+    var body: some View {
+        Text(text)
+            .font(CC.note)
+            .foregroundStyle(tone ?? HudInk.muted(scheme))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Text inside a 1 px rule. `focal` marks the one next step; `destructive` marks a stop.
+struct CCButtonStyle: ButtonStyle {
+    enum Role { case plain, focal, destructive }
+    var role: Role = .plain
+
+    func makeBody(configuration: Configuration) -> some View {
+        Face(role: role, configuration: configuration)
+    }
+
+    private struct Face: View {
+        let role: Role
+        let configuration: Configuration
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.isEnabled) private var isEnabled
+
+        private var ink: Color {
+            guard isEnabled else { return HudInk.muted(scheme) }
+            switch role {
+            case .plain: return HudInk.primary(scheme)
+            case .focal: return HudInk.accent(scheme)
+            case .destructive: return HudInk.critical(scheme)
+            }
+        }
+
+        var body: some View {
+            configuration.label
+                .font(CC.strong)
+                .foregroundStyle(ink)
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(isEnabled ? ink.opacity(0.55) : HudInk.divider(scheme), lineWidth: 1)
+                }
+                .contentShape(Rectangle())
+                .opacity(configuration.isPressed ? 0.6 : (isEnabled ? 1 : 0.6))
+                .fixedSize()
+        }
+    }
+}
+
+/// The persistent risk alert. It has no timer.
+struct CCAlert: View {
+    let title: String
+    let message: String
+    var dismiss: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Rectangle()
+                .fill(HudInk.critical(scheme))
+                .frame(width: 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(CC.strong)
+                    .foregroundStyle(HudInk.critical(scheme))
+                    .accessibilityAddTraits(.isHeader)
+                Text(message)
+                    .font(CC.body)
+                    .foregroundStyle(HudInk.primary(scheme))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let dismiss {
+                Button("Dismiss", action: dismiss)
+                    .buttonStyle(CCButtonStyle())
+                    .accessibilityLabel("Dismiss \(title)")
+                    .accessibilityHint("The alert returns if the condition changes.")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}

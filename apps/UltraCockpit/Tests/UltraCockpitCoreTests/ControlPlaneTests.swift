@@ -209,6 +209,20 @@ final class ControlPlaneTests: XCTestCase {
         XCTAssertNil(state.message)
     }
 
+    func testFailedStopAllStaysWhileAnyRuntimeHasNoRecordedStop() {
+        var state = StopAlertState()
+        state.recordFailure(leaseIds: ["lease-a"], stopsAll: true, message: "Stop All refused")
+
+        // The frozen lease is gone, but a runtime that the refused request missed still runs.
+        state.ingest(snapshot(leases: [lease("lease-new")]))
+        XCTAssertEqual(state.message, "Stop All refused")
+
+        state.ingest(snapshot(leases: [
+            lease("lease-new", state: .stopRequested, stopRequested: now),
+        ]))
+        XCTAssertNil(state.message)
+    }
+
     // MARK: - Frozen Stop All
 
     func testStopAllFreezesEveryOpenLeaseAlsoTheOnesThatWaitForSettlement() throws {
@@ -216,9 +230,9 @@ final class ControlPlaneTests: XCTestCase {
             lease("lease-c", state: .settling), lease("lease-a"),
             lease("lease-b", state: .releaseConfirmed), lease("lease-d", state: .released),
         ])
-        let frozen = try XCTUnwrap(SafetyEngine.freezeStopAll(before, idempotencyKey: "key-1"))
+        let frozen = try XCTUnwrap(SafetyEngine.freezeStopAll(before, id: "freeze-1"))
 
-        XCTAssertEqual(frozen.id, "key-1")
+        XCTAssertEqual(frozen.id, "freeze-1")
         XCTAssertEqual(frozen.leaseIds, ["lease-a", "lease-b", "lease-c"])
         XCTAssertEqual(frozen.lines.count, 3)
         XCTAssertTrue(SafetyEngine.stopAllDrift(frozen, before).isEmpty)

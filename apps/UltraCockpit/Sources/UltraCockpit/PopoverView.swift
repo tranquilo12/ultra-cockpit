@@ -6,6 +6,7 @@ import UltraCockpitCore
 /// Zero scrollbars, 3-size typographic hierarchy (`13 / 12 / 11 pt`), tabular numbers.
 struct PopoverView: View {
     @Bindable var store: CockpitStore
+    var onOpenControlCentre: (() -> Void)? = nil
     var onContentSizeChange: ((CGSize) -> Void)? = nil
 
     @State private var showBalanceEditor: Bool = false
@@ -14,10 +15,15 @@ struct PopoverView: View {
     @State private var showColabDrills: Bool = false
     @State private var hoveredAccountId: String? = nil
     @State private var hoveredCheckId: String? = nil
+    /// The lease set of an open Stop All confirmation.
+    @State private var frozenStopAll: FrozenStopAll? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 8) {
+            if let alert = store.persistentStopAlert {
+                stopAlertTile(alert)
+            }
             if let risk = riskMessage {
                 statusBannerPill(risk)
                     .accessibilityLabel("Risk alert")
@@ -48,6 +54,7 @@ struct PopoverView: View {
                 showBalanceEditor = false
                 selectedCheckId = nil
                 showColabDrills = false
+                frozenStopAll = nil
             }
         }
         .onChange(of: store.selectedAccountId) { _, _ in
@@ -85,12 +92,144 @@ struct PopoverView: View {
             Text(text)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(HudInk.primary(colorScheme))
-                .lineLimit(1)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(text)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .hudTileSurface(in: Capsule())
+        .hudTileSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Persistent Stop Alert & Emergency Stop
+
+    /// No timer removes this. Only a resolved condition or Dismiss does.
+    private func stopAlertTile(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Stop alert")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HudInk.critical(colorScheme))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                QuietCapsuleButton(title: "Dismiss", help: "Close this alert. It returns if the condition changes.") {
+                    store.dismissStopAlert()
+                }
+                .accessibilityLabel("Dismiss stop alert")
+            }
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(HudInk.primary(colorScheme))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Stop alert")
+                .accessibilityValue(message)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .hudTileSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func runtimeRow(_ lease: RuntimeLeaseV4View) -> some View {
+        let code = store.enabledAccounts.first { $0.profile.profileId == lease.profile_id }?.profile.shortCode
+        let prefix = (store.enabledAccounts.count > 1 && code != nil) ? "[\(code!)] " : ""
+        let stopping = store.stoppingLeaseIds.contains(lease.lease_id)
+        let hardware = SafetyEngine.hardwareLabel(lease.hardware_key)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                QuietStatusDot(
+                    color: leaseDotColor(lease.state),
+                    size: 6.5,
+                    outlined: !lease.state.potentiallyBurning
+                )
+                Text(prefix + hardware)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HudInk.primary(colorScheme))
+                Text("\(lease.owner_id) · \(lease.state.shortLabel)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(HudInk.secondary(colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(CockpitFormatters.cuRate(lease.rate_max_mcu_h))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(HudInk.primary(colorScheme))
+            }
+            .accessibilityElement(children: .combine)
+            HStack(spacing: 6) {
+                Text("\(lease.job_label) · Reserved \(CockpitFormatters.cuShort(lease.reserved_mcu)) CU")
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(HudInk.muted(colorScheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                QuietCapsuleButton(
+                    title: stopping ? "Stopping…" : "Stop",
+                    tint: HudInk.critical(colorScheme),
+                    isDisabled: stopping,
+                    help: "Stop this runtime now. No Touch ID."
+                ) {
+                    store.stopSelected(leaseIds: [lease.lease_id], reason: "Operator stop from the menu bar")
+                }
+                .accessibilityLabel("Stop \(hardware) runtime of \(lease.owner_id)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stopAllBlock(_ snap: CockpitSnapshot) -> some View {
+        if let frozen = frozenStopAll {
+            let drift = SafetyEngine.stopAllDrift(frozen, snap)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Stop these \(frozen.leaseIds.count) runtime(s) in all accounts?")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HudInk.primary(colorScheme))
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(frozen.lines, id: \.self) { line in
+                    Text(line)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(HudInk.secondary(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !drift.isEmpty {
+                    Text("The open runtimes changed. Review them again.")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HudInk.warning(colorScheme))
+                }
+                HStack(spacing: 6) {
+                    Spacer()
+                    QuietCapsuleButton(title: "Cancel", help: "Send no stop") {
+                        frozenStopAll = nil
+                    }
+                    if drift.isEmpty {
+                        QuietCapsuleButton(
+                            title: "Stop \(frozen.leaseIds.count)",
+                            tint: HudInk.critical(colorScheme),
+                            help: "Stop exactly the runtimes in this list"
+                        ) {
+                            store.stopAllConfirmed(
+                                expectedLeaseIds: frozen.leaseIds,
+                                reason: "Operator stop all from the menu bar")
+                            frozenStopAll = nil
+                        }
+                    } else {
+                        QuietCapsuleButton(title: "Review again", help: "Freeze the current list") {
+                            frozenStopAll = SafetyEngine.freezeStopAll(snap)
+                        }
+                    }
+                }
+            }
+        } else {
+            HStack {
+                Spacer()
+                QuietCapsuleButton(
+                    title: "Stop All…",
+                    tint: HudInk.critical(colorScheme),
+                    help: "Show each open runtime, then stop them"
+                ) {
+                    frozenStopAll = SafetyEngine.freezeStopAll(snap)
+                }
+            }
+        }
     }
 
     // MARK: - Tile 1: Two-Tier Status & Active Compute Lanes
@@ -212,18 +351,52 @@ struct PopoverView: View {
                     .padding(.top, 2)
                 }
 
-                // Active / Non-Released Leases
-                if snap != nil, connected, !scopedLeases.isEmpty {
+                // Active / Non-Released Leases. Stop stays available with the last known list:
+                // a lost subscription does not mean that the daemon cannot take a stop.
+                if let snap, !SafetyEngine.openLeaseIds(snap).isEmpty {
+                    let runtimes = snap.runtimeLeases.filter { !$0.state.isTerminal }
+                    let scoped = runtimes.filter {
+                        store.selectedAccount == nil
+                            || $0.profile_id == store.selectedAccount?.profile.profileId
+                    }
+                    if !connected {
+                        Text("Last known runtimes")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HudInk.warning(colorScheme))
+                    }
+                    ForEach(scoped, id: \.lease_id) { lease in
+                        HairlineDivider().padding(.vertical, 2)
+                        runtimeRow(lease)
+                    }
+                    if scoped.count < runtimes.count {
+                        Text("\(runtimes.count - scoped.count) more in other accounts")
+                            .font(.system(size: 11))
+                            .foregroundStyle(HudInk.muted(colorScheme))
+                    }
+                    stopAllBlock(snap)
+                } else if snap != nil, connected, !scopedLeases.isEmpty {
                     ForEach(scopedLeases) { lease in
                         HairlineDivider().padding(.vertical, 2)
                         leaseRow(lease)
                     }
-
                 }
                 if let snap, connected, snap.settlement.awaitingBalanceRefresh || snap.reconciliationPending {
                     Text(snap.settlement.label)
                         .font(.system(size: 11))
                         .foregroundStyle(HudInk.warning(colorScheme))
+                }
+
+                HStack {
+                    Spacer()
+                    QuietCapsuleButton(
+                        title: "Control Centre",
+                        systemName: "macwindow",
+                        help: "Open the Control Centre (⌘O)"
+                    ) {
+                        onOpenControlCentre?()
+                    }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .accessibilityHint("Runtimes, launch, budgets and accounts.")
                 }
             }
             .padding(.horizontal, 14)
@@ -536,7 +709,7 @@ struct PopoverView: View {
                     if !isFleetMulti {
                         QuietCapsuleButton(
                             title: showBalanceEditor ? "Close" : "Manual",
-                            help: "Save a local note. This cannot settle a charge."
+                            help: "Legacy diagnostic note. Not used for v4 admission."
                         ) {
                             balanceCuInput = singleMonitor?.manual.map { ColabMonitor.units($0.balanceMcu) } ?? ""
                             withAnimation(HudMotion.expand) {
@@ -586,16 +759,22 @@ struct PopoverView: View {
 
             if !isFleetMulti {
                 AccordionReveal(isExpanded: showBalanceEditor) {
-                    HStack(spacing: 6) {
-                        TextField("Manual balance in CU", text: $balanceCuInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
-                        QuietCapsuleButton(title: "Save", help: "Save the manual balance") {
-                            if store.recordBalance(cuText: balanceCuInput) {
-                                withAnimation(HudMotion.expand) {
-                                    showBalanceEditor = false
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Legacy diagnostic note · not used for launch admission")
+                            .font(.system(size: 11))
+                            .foregroundStyle(HudInk.muted(colorScheme))
+                        HStack(spacing: 6) {
+                            TextField("Note balance in CU", text: $balanceCuInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                .accessibilityLabel("Legacy balance note in compute units")
+                            QuietCapsuleButton(title: "Save note", help: "Save a legacy diagnostic note") {
+                                if store.recordBalance(cuText: balanceCuInput) {
+                                    withAnimation(HudMotion.expand) {
+                                        showBalanceEditor = false
+                                    }
+                                    balanceCuInput = ""
                                 }
-                                balanceCuInput = ""
                             }
                         }
                     }

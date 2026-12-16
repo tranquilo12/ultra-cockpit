@@ -1,0 +1,294 @@
+import AppKit
+import SwiftUI
+import UltraCockpitCore
+
+/// Open runtimes with their stop and connect controls, then the progress of each stop.
+struct RuntimesStopView: View {
+    let store: CockpitStore
+    let snapshot: CockpitSnapshot
+    @State private var frozen: FrozenStopAll?
+    @State private var reason = "Operator stop all from the Control Centre"
+    @State private var noteRequest: AuditNoteRequest?
+    @Environment(\.colorScheme) private var scheme
+
+    private var open: [RuntimeLeaseV4View] { snapshot.runtimeLeases.filter { !$0.state.isTerminal } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            leases
+            timelines
+        }
+        .sheet(
+            isPresented: Binding(get: { frozen != nil }, set: { if !$0 { frozen = nil } })
+        ) {
+            stopAllSheet
+        }
+        .sheet(item: $noteRequest) { AuditNoteSheet(request: $0) }
+    }
+
+    // MARK: - Open runtimes
+
+    private var leases: some View {
+        CCSection(title: "Open runtimes", note: "A stop needs no Touch ID.") {
+            Button("Stop All…") {
+                frozen = SafetyEngine.freezeStopAll(snapshot)
+            }
+            .buttonStyle(CCButtonStyle(role: .destructive))
+            .disabled(open.isEmpty)
+            .accessibilityHint("Shows the exact runtimes before the stop is sent.")
+        } content: {
+            if open.isEmpty {
+                CCNote("The ledger has no open runtime.")
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        CCHead(text: "Runtime")
+                        CCHead(text: "Hardware")
+                        CCHead(text: "State")
+                        CCHead(text: "CU/h", numeric: true)
+                        CCHead(text: "Reserved CU", numeric: true)
+                        CCHead(text: "Deadline", numeric: true)
+                        CCHead(text: "")
+                    }
+                    ForEach(open, id: \.lease_id) { lease in
+                        CCRule().gridCellUnsizedAxes(.horizontal)
+                        row(lease)
+                        connectionRow(lease)
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ lease: RuntimeLeaseV4View) -> some View {
+        let stopping = store.stoppingLeaseIds.contains(lease.lease_id)
+        let connected = store.activeConnectionsByLeaseId[lease.lease_id] != nil
+        let attachable = lease.state == .active && lease.stop_requested_wall_s == nil && !lease.quarantined
+        return GridRow(alignment: .center) {
+            CCPair(
+                top: "\(lease.profile_id) · \(lease.owner_id)",
+                bottom: "\(lease.lease_id) · \(lease.job_label)")
+                .ccFill()
+            CCPair(
+                top: SafetyEngine.hardwareLabel(lease.hardware_key),
+                bottom: CC.workload(lease.workload))
+            CCPair(
+                top: lease.state.shortLabel + (lease.quarantined ? " · Quarantined" : ""),
+                bottom: CC.sleep(lease.sleep_policy),
+                bottomTone: lease.sleep_policy == .keepRunning ? HudInk.warning(scheme) : nil)
+            CCNumber(column: "Rate, CU per hour", value: CC.cu(lease.rate_max_mcu_h))
+            CCNumber(column: "Reserved CU", value: CC.cu(lease.reserved_mcu))
+            CCNumber(
+                column: "Time to deadline",
+                value: CC.countdown(to: lease.deadline_wall_s, now: store.clockWallS))
+            HStack(spacing: 6) {
+                Button(stopping ? "Stopping…" : "Stop") {
+                    store.stopSelected(
+                        leaseIds: [lease.lease_id], reason: "Operator stop from the Control Centre")
+                }
+                .buttonStyle(CCButtonStyle(role: .destructive))
+                .disabled(stopping)
+                .accessibilityLabel("Stop runtime \(lease.lease_id)")
+                .accessibilityHint("Sends the stop immediately, without a prompt.")
+                if connected {
+                    Button("Disconnect") {
+                        store.disconnect(
+                            leaseId: lease.lease_id,
+                            connectionId: store.activeConnectionsByLeaseId[lease.lease_id]?.local_session_id)
+                    }
+                    .buttonStyle(CCButtonStyle())
+                    .accessibilityLabel("Disconnect runtime \(lease.lease_id)")
+                    .accessibilityHint("Closes the local proxy. The Colab runtime continues to run.")
+                } else if attachable {
+                    Button("Connect") {
+                        Task { await store.connectRuntime(leaseId: lease.lease_id) }
+                    }
+                    .buttonStyle(CCButtonStyle(role: .focal))
+                    .disabled(store.isControlBusy)
+                    .accessibilityLabel("Connect to runtime \(lease.lease_id)")
+                }
+                if lease.state == .unknown {
+                    Button("Confirm absent…") {
+                        noteRequest = absentRequest(lease.lease_id)
+                    }
+                    .buttonStyle(CCButtonStyle())
+                    .accessibilityLabel("Confirm that runtime \(lease.lease_id) does not exist")
+                }
+            }
+            .gridColumnAlignment(.trailing)
+        }
+    }
+
+    @ViewBuilder
+    private func connectionRow(_ lease: RuntimeLeaseV4View) -> some View {
+        if let connection = store.activeConnectionsByLeaseId[lease.lease_id] {
+            GridRow {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(connection.loopback_url)
+                            .font(CC.code)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .accessibilityLabel("Local Jupyter address")
+                            .accessibilityValue(connection.loopback_url)
+                        Button("Copy address") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(connection.loopback_url, forType: .string)
+                        }
+                        .buttonStyle(CCButtonStyle())
+                    }
+                    CCNote("This address has no provider token. Disconnect closes only this local proxy; the Colab runtime continues to run and uses compute units until you stop it.")
+                }
+                .gridCellColumns(7)
+            }
+        }
+    }
+
+    private func absentRequest(_ leaseId: String) -> AuditNoteRequest {
+        AuditNoteRequest(
+            id: "absent-" + leaseId,
+            title: "Confirm that the runtime does not exist",
+            explanation: "First check Google Colab for lease \(leaseId). The daemon accepts this only after an unclear create, a quiet time and two absence checks. The lease then waits for settlement, so a charge still appears.",
+            confirm: "Confirm with Touch ID"
+        ) { note in
+            await store.confirmAmbiguousAbsent(leaseId: leaseId, note: note)
+        }
+    }
+
+    // MARK: - Stop All
+
+    @ViewBuilder
+    private var stopAllSheet: some View {
+        if let frozen {
+            // Read the live snapshot here: a sheet can keep the values that it opened with.
+            let live = store.snapshot ?? snapshot
+            let drift = SafetyEngine.stopAllDrift(frozen, live)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Stop \(frozen.leaseIds.count) runtime(s)")
+                    .font(CC.heading)
+                    .accessibilityAddTraits(.isHeader)
+                CCNote("The daemon stops exactly these leases. It refuses the request if the open set differs.")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(frozen.lines, id: \.self) { line in
+                            Text(line)
+                                .font(CC.code)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 160)
+                CCRule()
+                TextField("Reason", text: $reason)
+                    .textFieldStyle(.roundedBorder)
+                    .font(CC.body)
+                    .accessibilityLabel("Stop reason")
+                if !drift.isEmpty {
+                    CCAlert(
+                        title: "The open runtimes changed",
+                        message: [
+                            drift.added.isEmpty ? nil : "New: \(drift.added.joined(separator: ", "))",
+                            drift.removed.isEmpty ? nil : "Gone: \(drift.removed.joined(separator: ", "))",
+                        ].compactMap { $0 }.joined(separator: "\n"))
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { self.frozen = nil }
+                        .buttonStyle(CCButtonStyle())
+                        .keyboardShortcut(.cancelAction)
+                    if !drift.isEmpty {
+                        Button("Review again") { self.frozen = SafetyEngine.freezeStopAll(live) }
+                            .buttonStyle(CCButtonStyle(role: .focal))
+                    }
+                    Button("Stop \(frozen.leaseIds.count) runtime(s)") {
+                        store.stopAllConfirmed(
+                            expectedLeaseIds: frozen.leaseIds,
+                            reason: reason.isEmpty ? "Operator stop all" : reason)
+                        self.frozen = nil
+                    }
+                    .buttonStyle(CCButtonStyle(role: .destructive))
+                    .disabled(!drift.isEmpty)
+                }
+            }
+            .padding(20)
+            .frame(width: 520)
+        }
+    }
+
+    // MARK: - Stop timelines
+
+    private var timelines: some View {
+        CCSection(
+            title: "Stop progress",
+            note: "Each stage shows only its own recorded evidence."
+        ) {
+            if snapshot.stopTimelines.isEmpty {
+                CCNote("No stop is recorded.")
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(snapshot.stopTimelines, id: \.lease_id) { timeline($0) }
+                }
+            }
+        }
+    }
+
+    private static let stages: [(StopStage, String)] = [
+        (.stopRequested, "Stop requested"),
+        (.stopRecorded, "Stop recorded"),
+        (.providerAccepted, "Provider accepted"),
+        (.removalConfirmed, "Removal confirmed"),
+        (.postCooldownObserved, "After-cooldown read"),
+        (.settlementResolved, "Settlement resolved"),
+    ]
+
+    private func timeline(_ timeline: StopTimelineView) -> some View {
+        let elapsed = max(0, store.clockWallS - snapshot.capturedWallS)
+        var facts = ["\(timeline.attempts) stop attempt(s)"]
+        if let remaining = timeline.cooldown_remaining_s {
+            let left = max(0, Int64(remaining) - elapsed)
+            facts.append(left > 0 ? "cooldown \(CC.duration(left)) left" : "cooldown complete")
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text(timeline.lease_id).font(CC.strong)
+                Text(facts.joined(separator: " · "))
+                    .font(CC.note.monospacedDigit())
+                    .foregroundStyle(HudInk.muted(scheme))
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(Self.stages, id: \.0) { stage, name in
+                    let at = timeline.events.first { $0.stage == stage }?.wall_s
+                    let unaccepted = stage == .providerAccepted && at == nil
+                        && timeline.provider_acceptance_not_observed
+                    VStack(alignment: .leading, spacing: 2) {
+                        Rectangle()
+                            .fill(at == nil ? HudInk.divider(scheme) : HudInk.primary(scheme))
+                            .frame(height: at == nil ? 1 : 2)
+                        Text(name)
+                            .font(CC.note)
+                            .foregroundStyle(HudInk.muted(scheme))
+                        Text(unaccepted ? "Not observed (HTTP 404)" : CC.time(at))
+                            .font(CC.body.monospacedDigit())
+                            .foregroundStyle(unaccepted ? HudInk.warning(scheme) : HudInk.primary(scheme))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(name)
+                    .accessibilityValue(
+                        unaccepted ? "Provider acceptance not observed"
+                            : (at == nil ? "Not reached" : CC.time(at)))
+                }
+            }
+            if timeline.manual_action_required {
+                CCNote(
+                    "Manual action is necessary: open the Google Colab console and check this runtime. The daemon cannot confirm it.",
+                    tone: HudInk.critical(scheme))
+            }
+        }
+    }
+}

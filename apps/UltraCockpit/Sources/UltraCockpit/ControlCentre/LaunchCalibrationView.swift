@@ -1,0 +1,398 @@
+import SwiftUI
+import UltraCockpitCore
+
+/// The workload profiles that the daemon admits. Monitoring and calibration are not launches.
+private let launchWorkloads: [WorkloadProfile] = [
+    .interactiveCompute, .supervisedExecution, .unattendedExecution, .externalStorage,
+    .agentExecution,
+]
+
+/// An approval lasts this long. The daemon refuses it after that.
+private let approvalLifetimeS: Int64 = 900
+
+/// The runtime launch composer and the one bounded calibration.
+struct LaunchCalibrationView: View {
+    let store: CockpitStore
+    let snapshot: CockpitSnapshot
+    @State private var accountId = ""
+    @State private var ownerId = "ultra-cockpit"
+    @State private var hardwareKey = CanonicalCalibrationDiagnostic.defaultHardwareKey
+    @State private var workload: WorkloadProfile = .interactiveCompute
+    @State private var sleepPolicy: SleepPolicy = .stopOnSleep
+    @State private var ttlMinutes = 30.0
+    @State private var jobLabel = "interactive"
+    @State private var calibrationAccountId = ""
+    @State private var calibrationOwnerId = "ultra-cockpit"
+    @State private var message: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private var accounts: [AccountSnapshotView] {
+        snapshot.accounts.filter(\.profile.enabled)
+            .sorted { $0.profile.displayOrder < $1.profile.displayOrder }
+    }
+
+    private func account(_ id: String) -> AccountSnapshotView? {
+        accounts.first { $0.profile.profileId == id } ?? accounts.first
+    }
+
+    private var ttlS: UInt64 { UInt64(ttlMinutes.rounded()) * 60 }
+
+    private var hardware: HardwareCatalogItemView? {
+        snapshot.hardwareCatalog.first { $0.hardware_key == hardwareKey }
+    }
+
+    /// The daemon reserves at the measured rate of an allocatable entry, else it refuses.
+    private var admissionRate: Int64? {
+        guard let hardware, hardware.allocatable else { return nil }
+        return hardware.calibrated_rate_mcu_h
+    }
+
+    private var estimate: RuntimeLaunchEstimate? {
+        guard let rate = admissionRate, let account = account(accountId) else { return nil }
+        return SafetyEngine.estimateLaunch(
+            snapshot: snapshot, profileId: account.profile.profileId, ownerId: ownerId,
+            rateMcuH: rate, ttlS: ttlS, nowWallS: store.clockWallS)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            composer
+            pendingRuntimeApprovals
+            calibration
+        }
+        .onAppear(perform: chooseDefaults)
+    }
+
+    private func chooseDefaults() {
+        if accountId.isEmpty { accountId = accounts.first?.profile.profileId ?? "" }
+        if calibrationAccountId.isEmpty { calibrationAccountId = accountId }
+        if hardware == nil, let first = snapshot.hardwareCatalog.first {
+            hardwareKey = first.hardware_key
+        }
+    }
+
+    // MARK: - Pickers
+
+    private func accountPicker(_ title: String, selection: Binding<String>) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(accounts) { item in
+                let state = item.duplicateOfProfileId.map { "duplicate of \($0)" }
+                    ?? CC.short(item.profile.verifiedSubjectId)
+                Text("\(item.profile.alias) (\(item.profile.shortCode)) · \(state)")
+                    .tag(item.profile.profileId)
+            }
+        }
+        .font(CC.body)
+    }
+
+    private func ownerPicker(_ title: String, selection: Binding<String>) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(snapshot.owners) { owner in
+                Text(owner.ownerId).tag(owner.ownerId)
+            }
+        }
+        .font(CC.body)
+    }
+
+    // MARK: - Composer
+
+    private var composer: some View {
+        CCSection(title: "New runtime", note: "Approve with Touch ID, then launch.") {
+            HStack(alignment: .top, spacing: 28) {
+                form.frame(maxWidth: 420, alignment: .leading)
+                forecast.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            accountPicker("Account", selection: $accountId)
+            if let account = account(accountId) {
+                CCNote("Google subject: \(account.profile.verifiedSubjectId ?? "not verified yet")")
+                    .textSelection(.enabled)
+                if let first = account.duplicateOfProfileId {
+                    CCNote("Same Google account as \(first).", tone: HudInk.warning(scheme))
+                }
+            }
+            ownerPicker("Owner", selection: $ownerId)
+            if snapshot.hardwareCatalog.isEmpty {
+                CCNote("The hardware catalogue is empty. Refresh an account under Accounts & Gates.")
+            }
+            Picker("Hardware", selection: $hardwareKey) {
+                ForEach(snapshot.hardwareCatalog, id: \.hardware_key) { item in
+                    let rate = item.calibrated_rate_mcu_h.map { "\(CC.cu($0)) CU/h measured" }
+                        ?? "not measured"
+                    Text("\(SafetyEngine.hardwareLabel(item.hardware_key)) · \(rate)")
+                        .tag(item.hardware_key)
+                }
+            }
+            .font(CC.body)
+            hardwareDetail
+            Picker("Workload", selection: $workload) {
+                ForEach(launchWorkloads, id: \.self) { Text(CC.workload($0)).tag($0) }
+            }
+            .font(CC.body)
+            Picker("On Mac sleep", selection: $sleepPolicy) {
+                Text("Stop on sleep").tag(SleepPolicy.stopOnSleep)
+                Text("Keep running").tag(SleepPolicy.keepRunning)
+            }
+            .pickerStyle(.segmented)
+            .font(CC.body)
+            if sleepPolicy == .keepRunning {
+                CCNote(
+                    "Sleep risk: the runtime continues and uses compute units while this Mac sleeps. A sleeping Mac cannot send a stop.",
+                    tone: HudInk.warning(scheme))
+            }
+            HStack(spacing: 8) {
+                Text("Time limit").font(CC.body).accessibilityHidden(true)
+                Slider(value: $ttlMinutes, in: 5...240, step: 5) {
+                    Text("Time limit")
+                }
+                .labelsHidden()
+                .accessibilityValue("\(Int(ttlMinutes)) minutes")
+                TextField("Minutes", value: $ttlMinutes, format: .number.precision(.fractionLength(0)))
+                    .textFieldStyle(.roundedBorder)
+                    .font(CC.body.monospacedDigit())
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 56)
+                    .accessibilityLabel("Time limit in minutes")
+                Text("min").font(CC.note).foregroundStyle(HudInk.muted(scheme))
+            }
+            HStack(spacing: 8) {
+                Text("Job label").font(CC.body).accessibilityHidden(true)
+                TextField("Job label", text: $jobLabel)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(CC.body)
+                    .accessibilityLabel("Job label")
+            }
+        }
+    }
+
+    private var hardwareDetail: some View {
+        let account = account(accountId)
+        func state(_ passed: Bool) -> String { passed ? "pass" : "not passed" }
+        let gates = "G1 \(state(account?.g1Passed == true)) · "
+            + "G4 \(state(SafetyEngine.gatePassed("G4", in: snapshot))) · "
+            + "G11 \(state(account?.g11Passed == true))"
+        var lines: [String] = []
+        if let hardware {
+            lines.append(
+                "\(hardware.eligible ? "Eligible" : "Not eligible") · \(hardware.allocatable ? "allocatable" : "not allocatable")"
+                    + (hardware.rate_observed_wall_s.map { " · measured \(CC.time($0))" } ?? ""))
+        }
+        if let planning = SafetyEngine.planningRateMcuH(hardwareKey) {
+            lines.append("Planning reference \(CC.rate(planning)). Admission does not use it.")
+        }
+        lines.append(gates)
+        return CCNote(lines.joined(separator: "\n"))
+    }
+
+    private var forecast: some View {
+        let draft = estimate
+        let subject = account(accountId)?.profile.verifiedSubjectId
+        return VStack(alignment: .leading, spacing: 8) {
+            if let draft {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    CCFact(label: "Rate", value: CC.rate(draft.rateMcuH))
+                    CCFact(label: "Time limit + tail", value: "\(ttlS) s + \(draft.tailS) s")
+                    CCFact(label: "Reservation", value: "\(CC.cu(draft.reservedMcu)) CU")
+                    CCFact(
+                        label: "Combined rate after",
+                        value: "\(CC.cu(draft.combinedRateMcuH)) / \(CC.rate(draft.maxCombinedRateMcuH))")
+                    CCFact(label: "Current balance", value: draft.balanceMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
+                    CCFact(label: "Open reservations", value: "\(CC.cu(draft.openReservedMcu)) CU")
+                    CCFact(
+                        label: "Balance after",
+                        value: draft.postAdmissionMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
+                    CCFact(label: "Reserve floor", value: "\(CC.cu(draft.floorMcu)) CU")
+                    CCFact(
+                        label: "Owner budget after",
+                        value: draft.ownerRemainingAfterMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
+                }
+                ForEach(draft.warnings, id: \.self) { CCNote($0, tone: HudInk.warning(scheme)) }
+                CCNote("Local forecast. The daemon decides, and it also counts delayed charges and overrun.")
+            } else {
+                CCNote(
+                    "This hardware has no measured rate that admission accepts. The daemon refuses the launch.",
+                    tone: HudInk.warning(scheme))
+            }
+            if subject == nil {
+                CCNote("Verify the Google identity of this account before you approve.", tone: HudInk.warning(scheme))
+            }
+            Button("Approve with Touch ID") {
+                guard let draft, let account = account(accountId) else { return }
+                let request = RuntimeApprovalRequest(
+                    profile_id: account.profile.profileId, owner_id: ownerId,
+                    hardware_key: hardwareKey, workload: workload, sleep_policy: sleepPolicy,
+                    max_ttl_s: ttlS, max_reservation_mcu: draft.reservedMcu,
+                    expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS)
+                Task {
+                    let result = await store.approveRuntime(request)
+                    message = result.message
+                }
+            }
+            .buttonStyle(CCButtonStyle(role: .focal))
+            .disabled(draft == nil || subject == nil || ttlS == 0 || store.isControlBusy)
+            .accessibilityHint("Approves one runtime with these exact values.")
+            if let message {
+                CCNote(message, tone: HudInk.primary(scheme)).textSelection(.enabled)
+            }
+        }
+    }
+
+    // MARK: - Approvals and launch
+
+    private var pendingRuntimeApprovals: some View {
+        let pending = snapshot.pendingApprovals.filter { $0.kind == .runtime }
+        return CCSection(title: "Approved, not launched") {
+            if pending.isEmpty {
+                CCNote("No runtime approval is open.")
+            } else {
+                approvalGrid(pending) { approval in
+                    Button("Launch Runtime") { launch(approval) }
+                        .buttonStyle(CCButtonStyle(role: .focal))
+                        .disabled(store.isControlBusy)
+                        .accessibilityLabel("Launch runtime for approval \(approval.approval_id)")
+                }
+                if pending.contains(where: { store.issuedRuntimeApprovals[$0.approval_id] == nil }) {
+                    CCNote("For an approval from another session, Launch takes workload, sleep policy and job label from the form above. The daemon refuses a mismatch and names the field.")
+                }
+            }
+            refusal(calibration: false)
+        }
+    }
+
+    private func launch(_ approval: ApprovalSummaryView) {
+        let issued = store.issuedRuntimeApprovals[approval.approval_id]
+        let request = RuntimeLeaseRequest(
+            profile_id: approval.profile_id, owner_id: approval.owner_id,
+            hardware_key: approval.hardware_key,
+            workload: issued?.workload ?? workload,
+            sleep_policy: issued?.sleep_policy ?? sleepPolicy,
+            ttl_s: approval.max_ttl_s, tail_s: nil,
+            job_label: jobLabel.isEmpty ? "interactive" : jobLabel,
+            approval_id: approval.approval_id, replacing_lease_id: nil)
+        Task { await store.requestRuntime(request) }
+    }
+
+    private func approvalGrid<Action: View>(
+        _ approvals: [ApprovalSummaryView],
+        @ViewBuilder action: @escaping (ApprovalSummaryView) -> Action
+    ) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+            GridRow {
+                CCHead(text: "Approval")
+                CCHead(text: "Hardware")
+                CCHead(text: "Max seconds", numeric: true)
+                CCHead(text: "Max CU", numeric: true)
+                CCHead(text: "Expires in", numeric: true)
+                CCHead(text: "")
+            }
+            ForEach(approvals, id: \.approval_id) { approval in
+                CCRule().gridCellUnsizedAxes(.horizontal)
+                GridRow(alignment: .center) {
+                    CCPair(
+                        top: "\(approval.profile_id) · \(approval.owner_id)",
+                        bottom: approval.approval_id)
+                        .ccFill()
+                    Text(SafetyEngine.hardwareLabel(approval.hardware_key)).font(CC.body)
+                    CCNumber(column: "Maximum seconds", value: "\(approval.max_ttl_s)")
+                    CCNumber(column: "Maximum CU", value: CC.cu(approval.max_reservation_mcu))
+                    CCNumber(
+                        column: "Expires in",
+                        value: CC.countdown(to: approval.expires_wall_s, now: store.clockWallS))
+                    action(approval).gridColumnAlignment(.trailing)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func refusal(calibration: Bool) -> some View {
+        if let outcome = store.lastAdmission, outcome.isCalibration == calibration {
+            if let leaseId = outcome.leaseId {
+                CCNote("Admitted as \(leaseId). Follow it under Runtimes & Stop.", tone: HudInk.primary(scheme))
+            } else {
+                CCAlert(
+                    title: "The daemon refused the launch",
+                    message: SafetyEngine.refusalLines(outcome.decision).joined(separator: "\n"))
+                CCNote(
+                    "Proposed reservation \(CC.cu(outcome.decision.proposed_reserved_mcu)) CU · "
+                        + "tail \(outcome.decision.effective_tail_s) s · combined "
+                        + "\(CC.rate(outcome.decision.combined_rate_mcu_h)) · floor "
+                        + "\(CC.cu(outcome.decision.required_floor_mcu)) CU · balance after "
+                        + "\(CC.cu(outcome.decision.projected_post_admission_mcu)) CU")
+            }
+        }
+    }
+
+    // MARK: - Calibration C1
+
+    private var calibration: some View {
+        let pending = snapshot.pendingApprovals.filter { $0.kind == .calibration }
+        let account = account(calibrationAccountId)
+        let verified = account?.profile.verifiedSubjectId != nil
+        return CCSection(title: "Calibration C1", note: "One bounded measurement run.") {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                CCFact(label: "Hardware", value: "GPU L4 STANDARD")
+                CCFact(
+                    label: "Limits",
+                    value: "≤ \(CC.cu(CanonicalCalibrationDiagnostic.maxReservationMcu)) CU reserved · ≤ 1,200 s active")
+                CCFact(label: "Program", value: "Read-only private diagnostic")
+                CCFact(label: "SHA-256", value: CanonicalCalibrationDiagnostic.sha256)
+                CCFact(label: "Local proxy", value: "Off during calibration")
+            }
+            HStack(spacing: 16) {
+                accountPicker("Account", selection: $calibrationAccountId).frame(maxWidth: 340)
+                ownerPicker("Owner", selection: $calibrationOwnerId).frame(maxWidth: 260)
+                Spacer(minLength: 0)
+                Button("Approve C1") {
+                    guard let account else { return }
+                    let request = CalibrationApprovalRequest(
+                        profile_id: account.profile.profileId, owner_id: calibrationOwnerId,
+                        hardware_key: CanonicalCalibrationDiagnostic.defaultHardwareKey,
+                        diagnostic_sha256: CanonicalCalibrationDiagnostic.sha256,
+                        max_ttl_s: CanonicalCalibrationDiagnostic.maxTtlS,
+                        max_reservation_mcu: CanonicalCalibrationDiagnostic.maxReservationMcu,
+                        expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS)
+                    Task { await store.approveCalibration(request) }
+                }
+                .buttonStyle(CCButtonStyle())
+                .disabled(!verified || store.isControlBusy)
+                .accessibilityHint("Asks for Touch ID or your password.")
+            }
+            if !verified {
+                CCNote("The daemon refuses an approval until the Google identity of this account is verified.")
+            }
+            if pending.isEmpty {
+                CCNote("No calibration approval is open.")
+            } else {
+                approvalGrid(pending) { approval in
+                    let busy = snapshot.runtimeLeases.contains {
+                        $0.workload == .calibration && $0.profile_id == approval.profile_id
+                            && !$0.state.isTerminal
+                    }
+                    Button(busy ? "In use" : "Start C1") {
+                        Task {
+                            await store.startCalibration(
+                                approvalId: approval.approval_id, profileId: approval.profile_id,
+                                ttlS: min(approval.max_ttl_s, CanonicalCalibrationDiagnostic.maxTtlS))
+                        }
+                    }
+                    .buttonStyle(CCButtonStyle(role: .focal))
+                    .disabled(busy || store.isControlBusy)
+                    .accessibilityLabel("Start calibration with approval \(approval.approval_id)")
+                }
+                if let outcome = store.lastAdmission, outcome.isCalibration, outcome.leaseId == nil,
+                   pending.contains(where: { $0.approval_id == outcome.approvalId }) {
+                    CCNote(
+                        "Approval \(outcome.approvalId ?? "") is preserved after the refusal. Start it again when the reason is gone.",
+                        tone: HudInk.primary(scheme))
+                }
+            }
+            refusal(calibration: true)
+        }
+    }
+}

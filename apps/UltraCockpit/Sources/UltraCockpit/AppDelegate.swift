@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let statusBarRenderer = StatusBarRenderer()
     private var hudPanel: GlassHUDPanel?
     private var hudHostingView: PassthroughHostingView<PopoverView>?
+    private var controlCentreWindow: NSWindow?
     private let store = CockpitStore()
 
     private var globalClickMonitor: Any?
@@ -64,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -104,7 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let panel = GlassHUDPanel()
         panel.delegate = self
 
-        let rootView = PopoverView(store: store) { [weak self] newSize in
+        let rootView = PopoverView(
+            store: store,
+            onOpenControlCentre: { [weak self] in self?.openControlCentre() }
+        ) { [weak self] newSize in
             self?.handleMeasuredContentSize(newSize)
         }
         let host = PassthroughHostingView(rootView: rootView)
@@ -311,7 +316,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
+            // Escape in a Control Centre sheet belongs to that sheet.
+            if event.keyCode == 53, event.window === self?.hudPanel { // Escape
                 Task { @MainActor in
                     guard let self, let panel = self.hudPanel, panel.isVisible else { return }
                     if self.store.isPinned {
@@ -337,12 +343,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard !store.isPinned, let panel = hudPanel, panel.isVisible else { return }
+        guard !store.isPinned, let panel = hudPanel, panel.isVisible,
+              notification.object as? NSWindow === panel else { return }
         let loc = NSEvent.mouseLocation
         if let btnFrame = statusItem?.button?.window?.frame, btnFrame.contains(loc) {
             return
         }
         closeHUD()
+    }
+
+    // MARK: - Companion Control Centre
+
+    private func ensureControlCentre() -> NSWindow {
+        if let window = controlCentreWindow { return window }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Ultra Cockpit — Control Centre"
+        window.contentMinSize = NSSize(width: 880, height: 620)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        let host = NSHostingView(rootView: ControlCentreView(store: store))
+        // The window keeps its own limits. SwiftUI content must not resize it.
+        host.sizingOptions = []
+        window.contentView = host
+        window.center()
+        window.setFrameAutosaveName("UltraCockpitControlCentre")
+        controlCentreWindow = window
+        return window
+    }
+
+    private func openControlCentre() {
+        if hudPanel?.isVisible == true && !store.isPinned {
+            closeHUD()
+        }
+        // A regular app has a Dock icon and a menu bar while this window is open.
+        NSApp.setActivationPolicy(.regular)
+        let window = ensureControlCentre()
+        store.isControlCentreOpen = true
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === controlCentreWindow else { return }
+        store.isControlCentreOpen = false
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard notification.object as? NSWindow === controlCentreWindow else { return }
+        store.isControlCentreOpen = false
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard notification.object as? NSWindow === controlCentreWindow else { return }
+        store.isControlCentreOpen = true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    /// A click on the Dock icon brings back the Control Centre.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if controlCentreWindow != nil {
+            openControlCentre()
+        }
+        return false
+    }
+
+    // MARK: - Main Menu
+
+    private func installMainMenu() {
+        let main = NSMenu()
+
+        func submenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem()
+            let menu = NSMenu(title: title)
+            item.submenu = menu
+            main.addItem(item)
+            return menu
+        }
+
+        let app = submenu("Ultra Cockpit")
+        app.addItem(withTitle: "Quit Ultra Cockpit", action: #selector(menuQuit), keyEquivalent: "q")
+            .target = self
+
+        // These actions have no target: AppKit sends them to the focused text field.
+        let edit = submenu("Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let window = submenu("Window")
+        window.addItem(withTitle: "Open Control Centre", action: #selector(menuOpenControlCentre), keyEquivalent: "o")
+            .target = self
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "Close", action: #selector(menuCloseKeyWindow), keyEquivalent: "w")
+            .target = self
+
+        NSApp.mainMenu = main
+        NSApp.windowsMenu = window
+    }
+
+    @objc private func menuOpenControlCentre() { openControlCentre() }
+
+    /// The borderless HUD has no close button, so `performClose` cannot close it.
+    @objc private func menuCloseKeyWindow() {
+        if let key = NSApp.keyWindow, key === hudPanel {
+            closeHUD()
+        } else {
+            NSApp.keyWindow?.performClose(nil)
+        }
     }
 
     // MARK: - Right-Click Context Menu
@@ -353,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: (hudPanel?.isVisible == true) ? "Hide Ultra Cockpit" : "Open Ultra Cockpit", action: #selector(menuToggleHUD), keyEquivalent: "")
         menu.addItem(withTitle: store.isPinned ? "Unpin HUD" : "Pin HUD on Desktop", action: #selector(menuTogglePin), keyEquivalent: "")
+        menu.addItem(withTitle: "Open Control Centre", action: #selector(menuOpenControlCentre), keyEquivalent: "o")
         menu.addItem(.separator())
 
         let syncItem = NSMenuItem(title: "Sync Telemetry", action: #selector(menuSyncTelemetry), keyEquivalent: "")

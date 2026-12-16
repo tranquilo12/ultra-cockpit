@@ -892,6 +892,7 @@ public struct StopAlertState: Equatable, Sendable {
     private struct FailedStop: Equatable, Sendable {
         let id: String
         let leaseIds: [String]
+        let stopsAll: Bool
         let message: String
     }
 
@@ -911,29 +912,39 @@ public struct StopAlertState: Equatable, Sendable {
     }
 
     /// A stop request was refused, or its result is unknown.
-    public mutating func recordFailure(leaseIds: [String], message: String) {
+    public mutating func recordFailure(leaseIds: [String], stopsAll: Bool = false, message: String) {
         let ids = leaseIds.sorted()
-        let id = "failed:" + ids.joined(separator: ",")
+        let id = (stopsAll ? "failed-all:" : "failed:") + ids.joined(separator: ",")
         failures.removeAll { $0.id == id }
-        failures.append(FailedStop(id: id, leaseIds: ids, message: message))
+        failures.append(FailedStop(id: id, leaseIds: ids, stopsAll: stopsAll, message: message))
     }
 
-    /// The daemon recorded a stop for these leases.
-    public mutating func recordAccepted(leaseIds: [String]) {
+    /// The daemon recorded a stop for these leases. An accepted Stop All covers each open lease,
+    /// but a stop of selected leases never ends a failed Stop All.
+    public mutating func recordAccepted(leaseIds: [String], stopsAll: Bool = false) {
+        if stopsAll {
+            failures = []
+            return
+        }
         let accepted = Set(leaseIds)
-        failures.removeAll { $0.leaseIds.allSatisfy(accepted.contains) }
+        failures.removeAll { !$0.stopsAll && $0.leaseIds.allSatisfy(accepted.contains) }
     }
 
     /// Take the conditions of a current snapshot. A failed stop ends when each of its leases is
-    /// gone or has a recorded stop.
+    /// gone or has a recorded stop. A failed Stop All ends only when that holds for every lease,
+    /// also for one that started later.
     public mutating func ingest(_ snapshot: CockpitSnapshot) {
         conditions = SafetyEngine.stopAlertConditions(snapshot)
+        func covered(_ lease: RuntimeLeaseV4View) -> Bool {
+            lease.state.isTerminal || lease.stop_requested_wall_s != nil
+                || lease.release_confirmed_wall_s != nil
+        }
         failures.removeAll { failed in
-            !failed.leaseIds.isEmpty && failed.leaseIds.allSatisfy { id in
-                guard let lease = snapshot.runtimeLeases.first(where: { $0.lease_id == id }) else {
-                    return true
-                }
-                return lease.stop_requested_wall_s != nil
+            if failed.stopsAll {
+                return snapshot.runtimeLeases.allSatisfy(covered)
+            }
+            return failed.leaseIds.allSatisfy { id in
+                snapshot.runtimeLeases.first { $0.lease_id == id }.map(covered) ?? true
             }
         }
         // A condition that ends and then returns must show again.
@@ -949,7 +960,7 @@ public struct StopAlertState: Equatable, Sendable {
 
 /// The lease set of one Stop All confirmation. The request sends exactly this set.
 public struct FrozenStopAll: Equatable, Identifiable, Sendable {
-    /// The idempotency key of this confirmation, so that a second try replays the first.
+    /// The identity of this confirmation.
     public let id: String
     public let leaseIds: [String]
     public let lines: [String]
@@ -1071,14 +1082,14 @@ public extension SafetyEngine {
 
     static func freezeStopAll(
         _ snapshot: CockpitSnapshot,
-        idempotencyKey: String = UUID().uuidString.lowercased()
+        id: String = UUID().uuidString.lowercased()
     ) -> FrozenStopAll? {
         let open = snapshot.runtimeLeases
             .filter { !$0.state.isTerminal }
             .sorted { $0.lease_id < $1.lease_id }
         guard !open.isEmpty else { return nil }
         return FrozenStopAll(
-            id: idempotencyKey,
+            id: id,
             leaseIds: open.map(\.lease_id),
             lines: open.map {
                 "\($0.lease_id) · \($0.profile_id) · \($0.owner_id) · "
