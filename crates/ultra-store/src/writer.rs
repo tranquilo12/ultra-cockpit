@@ -61,6 +61,20 @@ fn simulation_subject_id(profile_id: &str) -> String {
     ))
 }
 
+const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
+
+/// Refuse SQLite versions older than 3.51.3 (which carries the WAL-reset corruption fix).
+fn ensure_safe_sqlite_version() -> Result<(), StoreError> {
+    let found = rusqlite::version_number();
+    if found < MIN_SQLITE_VERSION_NUMBER {
+        return Err(StoreError::Domain(format!(
+            "SQLite version {} ({found}) is older than required minimum 3.51.3 ({MIN_SQLITE_VERSION_NUMBER})",
+            rusqlite::version()
+        )));
+    }
+    Ok(())
+}
+
 /// Exclusive single-writer handle for `cockpit.db` (owned strictly by `ultra-daemon` or offline init/tests).
 pub struct LedgerWriter {
     pub(crate) conn: Connection,
@@ -87,6 +101,7 @@ impl LedgerWriter {
         kind: LedgerKind,
         now_wall_s: i64,
     ) -> Result<Self, StoreError> {
+        ensure_safe_sqlite_version()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -104,6 +119,7 @@ impl LedgerWriter {
 
     /// Open a new in-memory simulation ledger.
     pub fn open_in_memory(now_wall_s: i64) -> Result<Self, StoreError> {
+        ensure_safe_sqlite_version()?;
         let conn = Connection::open_in_memory()?;
         Self::configure_and_verify_pragmas(&conn, false)?;
         Self::migrate_and_wrap(conn, None, LedgerKind::Simulation, now_wall_s)

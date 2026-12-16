@@ -499,8 +499,10 @@ mod tests {
         let writer = LedgerWriter::open_in_memory(now).unwrap();
         writer.raw_connection().execute_batch("INSERT INTO leases
             (lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h,
-            ttl_s, tail_s, reserved_mcu, created_wall_s, release_confirmed_wall_s, job_label)
-            VALUES ('legacy','key','TPSExperiments','GPU','G4','SETTLING',1000,60,960,4000,1,2,'test')").unwrap();
+            ttl_s, tail_s, reserved_mcu, created_wall_s, release_confirmed_wall_s, job_label,
+            hardware_key, quarantined)
+            VALUES ('legacy','key','TPSExperiments','GPU','G4','SETTLING',1000,60,960,4000,1,2,'test',
+            'VARIANT_GPU/G4/SHAPE_STANDARD',1)").unwrap();
         let daemon =
             DaemonHandle::spawn(CockpitEngine::new(writer, AdmissionPolicy::default())).unwrap();
         let send = |request| {

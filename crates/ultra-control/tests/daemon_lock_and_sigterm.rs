@@ -119,9 +119,11 @@ fn seed_active_lease(db: &Path) -> TestResult {
     let insert = format!(
         "PRAGMA foreign_keys = ON;
          INSERT INTO leases (lease_id, idempotency_key, owner_id, lane, accelerator, state,
-             rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label)
+             rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label,
+             hardware_key, quarantined)
          VALUES ('test-lease', 'test-lease', 'TPSExperiments', 'GPU', 'G4', 'ACTIVE',
-             12880, 2100, 960, (12880 * (2100 + 960) + 3599) / 3600, {now}, 'test job');"
+             12880, 2100, 960, (12880 * (2100 + 960) + 3599) / 3600, {now}, 'test job',
+             'VARIANT_GPU/G4/SHAPE_STANDARD', 1);"
     );
     let output = Command::new("/usr/bin/sqlite3")
         .args(["-batch", "-bail", "-init", "/dev/null"])

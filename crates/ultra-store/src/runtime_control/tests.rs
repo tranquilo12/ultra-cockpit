@@ -1264,3 +1264,54 @@ fn gate_evidence_counts_only_in_its_own_partition() {
         "invalid gate evidence source",
     );
 }
+
+#[test]
+fn bundled_sqlite_meets_wal_reset_fix_floor() {
+    let w = simulation();
+    assert!(rusqlite::version_number() >= 3_051_003);
+    let ver = w.sqlite_version().unwrap();
+    assert!(
+        ver.starts_with("3.55."),
+        "expected bundled SQLite 3.55.x, got {ver}"
+    );
+}
+
+#[test]
+fn dynamic_catalog_hardware_can_hold_leases_and_rejects_malformed_key() {
+    let w = simulation();
+    let conn = w.raw_connection();
+    let who = subject('h');
+    conn.execute(
+        "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+            rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+            verified_subject_id, hardware_key)
+         VALUES ('h100-1', 'h100-1', ?1, 'GPU', 'H100', 'RESERVED', 15000, 600, 960,
+            6500, ?2, 'dynamic', 'per', ?3, 'VARIANT_GPU/H100/SHAPE_STANDARD')",
+        params![OWNER, T0, who],
+    )
+    .unwrap();
+
+    refused(
+        conn.execute(
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+                verified_subject_id, hardware_key)
+             VALUES ('bad-key', 'bad-key', ?1, 'GPU', 'H100', 'RESERVED', 1000, 600, 960,
+                500, ?2, 'bad', 'per', ?3, 'H100')",
+            params![OWNER, T0, who],
+        ),
+        "CHECK constraint failed",
+    );
+
+    refused(
+        conn.execute(
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+                verified_subject_id, hardware_key)
+             VALUES ('empty-acc', 'empty-acc', ?1, 'GPU', '', 'RESERVED', 1000, 600, 960,
+                500, ?2, 'bad', 'per', ?3, 'VARIANT_GPU/H100/SHAPE_STANDARD')",
+            params![OWNER, T0, who],
+        ),
+        "CHECK constraint failed",
+    );
+}

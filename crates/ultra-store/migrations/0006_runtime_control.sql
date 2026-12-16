@@ -56,7 +56,7 @@ CREATE TABLE approvals (
     profile_id TEXT NOT NULL REFERENCES accounts(profile_id),
     verified_subject_id TEXT NOT NULL CHECK(length(verified_subject_id) = 64),
     owner_id TEXT NOT NULL REFERENCES owner_budgets(owner_id),
-    hardware_key TEXT NOT NULL,
+    hardware_key TEXT NOT NULL CHECK(length(hardware_key) >= 5 AND hardware_key LIKE '%/%/%'),
     workload_profile TEXT NOT NULL,
     sleep_policy TEXT NOT NULL CHECK(sleep_policy IN ('STOP_ON_SLEEP', 'KEEP_RUNNING')),
     diagnostic_sha256 TEXT,
@@ -114,10 +114,7 @@ CREATE TABLE leases_v6 (
     idempotency_key TEXT NOT NULL UNIQUE,
     owner_id TEXT NOT NULL REFERENCES owner_budgets(owner_id),
     lane TEXT NOT NULL CHECK(lane IN ('GPU', 'TPU')),
-    accelerator TEXT NOT NULL CHECK(
-        (lane = 'GPU' AND accelerator IN ('G4', 'A100-80G', 'L4')) OR
-        (lane = 'TPU' AND accelerator IN ('TPU v6e-1', 'TPU v5e-1'))
-    ),
+    accelerator TEXT NOT NULL CHECK(length(accelerator) >= 1 AND length(accelerator) <= 64),
     state TEXT NOT NULL CHECK(state IN (
         'RESERVED',
         'STARTING',
@@ -141,7 +138,7 @@ CREATE TABLE leases_v6 (
     job_label TEXT NOT NULL,
     profile_id TEXT NOT NULL DEFAULT 'per',
     verified_subject_id TEXT CHECK(verified_subject_id IS NULL OR length(verified_subject_id) = 64),
-    hardware_key TEXT NOT NULL,
+    hardware_key TEXT NOT NULL CHECK(length(hardware_key) >= 5 AND hardware_key LIKE '%/%/%'),
     workload_profile TEXT NOT NULL DEFAULT 'INTERACTIVE_COMPUTE' CHECK(workload_profile IN (
         'INTERACTIVE_COMPUTE',
         'SUPERVISED_EXECUTION',
@@ -320,7 +317,7 @@ CREATE TABLE runtimes (
     profile_id TEXT NOT NULL REFERENCES accounts(profile_id),
     verified_subject_id TEXT NOT NULL CHECK(length(verified_subject_id) = 64),
     provider_name TEXT NOT NULL UNIQUE,
-    hardware_key TEXT NOT NULL,
+    hardware_key TEXT NOT NULL CHECK(length(hardware_key) >= 5 AND hardware_key LIKE '%/%/%'),
     image_version TEXT,
     observed_vram_mb INTEGER,
     state TEXT NOT NULL CHECK(state IN (
