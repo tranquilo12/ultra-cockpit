@@ -2209,8 +2209,8 @@ impl LedgerWriter {
 
     /// Record the nonce of an accepted approval proof. False if the ledger already holds it.
     ///
-    /// A row stays for one more lifetime after it expires, so that a wall clock that is set back
-    /// does not open a proof again.
+    /// A row stays for ever. A rule that removed old rows by the wall clock would open a used
+    /// proof again after the clock jumps ahead and is then corrected.
     pub fn consume_human_nonce(
         &mut self,
         nonce: &str,
@@ -2224,10 +2224,6 @@ impl LedgerWriter {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM human_auth_nonces WHERE expires_wall_s < ?1",
-            params![wall_s.saturating_sub(ttl)],
-        )?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO human_auth_nonces(nonce, expires_wall_s, consumed_wall_s)
              VALUES (?1, ?2, ?3)",

@@ -577,7 +577,7 @@ END;
 
 -- ---------------------------------------------------------------------------
 -- Nonces of accepted human-approval proofs, so that a restart of the daemon does not permit a
--- replay. The daemon removes a row long after its proof can pass the age check.
+-- replay. The daemon never removes a row: the wall clock can jump ahead and back.
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE human_auth_nonces (

@@ -426,6 +426,27 @@ async fn a_used_proof_stays_used_after_a_daemon_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_used_proof_stays_used_after_the_wall_clock_jumps_forward_and_back() {
+    let mock = MockVerifier::new(Signature::Menubar);
+    let server = Server::start(Some(mock.clone())).await;
+    let request = clear_reconciliation("checked");
+    let proof = server.proof(&request, "nonce-jump", 0);
+    let code = server.outcome(request.clone(), Some(proof.clone())).await;
+    assert_eq!(code, "ok");
+
+    // The clock jumps a day ahead, another approval arrives, and then the clock is corrected.
+    server.clock.advance(86_400);
+    let later = server.proof(&request, "nonce-later", 0);
+    assert_eq!(server.outcome(request.clone(), Some(later)).await, "ok");
+    server.clock.set_back(86_400);
+
+    // The proof passes the age check again, and the new daemon has an empty cache.
+    let server = server.restart(mock).await;
+    let code = server.outcome(request, Some(proof)).await;
+    assert_eq!(code, "human_auth_replay");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn local_probes_need_a_signed_client() {
     let mock = MockVerifier::new(Signature::Unsigned);
     let server = Server::start(Some(mock)).await;

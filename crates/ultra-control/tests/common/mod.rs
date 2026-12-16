@@ -92,6 +92,12 @@ impl ManualClock {
         self.change(seconds, 0, seconds);
     }
 
+    /// The wall clock is corrected backwards, and no time passes.
+    pub fn set_back(&self, seconds: u64) {
+        let mut sample = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sample.wall_s -= seconds as i64;
+    }
+
     /// The wall clock is set back while the Mac runs.
     pub fn advance_without_wall(&self, seconds: u64) {
         self.change(0, seconds, seconds);

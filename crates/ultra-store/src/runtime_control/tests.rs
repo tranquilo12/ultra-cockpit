@@ -2015,16 +2015,16 @@ fn a_create_retry_past_the_deadline_changes_nothing() {
 }
 
 #[test]
-fn an_approval_nonce_is_used_one_time_and_leaves_long_after_it_expired() {
+fn an_approval_nonce_is_used_one_time_and_stays_used() {
     let mut w = simulation();
     assert!(w.consume_human_nonce("n-1", T0, 300).unwrap());
-    // Also after its expiry, until one more lifetime passed.
-    for at in [T0, T0 + 299, T0 + 300, T0 + 600] {
+    // Long after its expiry, after a jump ahead and after the correction.
+    for at in [T0, T0 + 300, T0 + 601, T0 + 86_400, T0] {
         assert!(!w.consume_human_nonce("n-1", at, 300).unwrap(), "{at}");
     }
-    assert!(w.consume_human_nonce("n-2", T0 + 601, 300).unwrap());
+    assert!(w.consume_human_nonce("n-2", T0 + 86_400, 300).unwrap());
     let rows: i64 = scalar(w.raw_connection(), "SELECT COUNT(*) FROM human_auth_nonces");
-    assert_eq!(rows, 1, "n-1 is pruned");
+    assert_eq!(rows, 2);
 }
 
 #[test]
