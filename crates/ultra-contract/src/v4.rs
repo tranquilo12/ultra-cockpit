@@ -185,6 +185,7 @@ impl PublicIpcRequest {
     /// members with the value `null`. `/` and non-ASCII text are not escaped. Requests contain no
     /// floating-point numbers. In Swift, `JSONEncoder` with `.sortedKeys` and
     /// `.withoutEscapingSlashes` gives these bytes, because it omits a `nil` property.
+    /// Do not use `JSONSerialization` for this: its `.sortedKeys` order is not byte order.
     pub fn canonical_request_hash(&self) -> Result<String, String> {
         Ok(hex::encode(Sha256::digest(self.canonical_json()?)))
     }
@@ -335,13 +336,12 @@ pub struct ApprovalSummaryView {
     pub consumed_by_lease_id: Option<String>,
 }
 
-/// Local connection data only.
+/// Local connection data only: a loopback URL and a short-lived local session ID.
 ///
 /// Never add an upstream Google proxy token or proxy URL: the loopback proxy of the daemon holds
 /// them. `local_session_id` is the `connection_id` of [`PublicIpcRequest::Disconnect`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeConnectionView {
-    pub lease_id: String,
     pub loopback_url: String,
     pub local_session_id: String,
 }

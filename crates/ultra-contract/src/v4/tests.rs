@@ -314,7 +314,6 @@ fn every_response_payload_survives_json_and_postcard() {
             outbox_ids: vec![1],
         },
         PublicIpcPayload::ConnectionReady(RuntimeConnectionView {
-            lease_id: s("a"),
             loopback_url: s("http://127.0.0.1:49152/"),
             local_session_id: s("session"),
         }),
@@ -496,13 +495,12 @@ fn stop_timeline_fixture_has_no_event_for_an_unobserved_stage() {
 #[test]
 fn connection_view_carries_only_local_data() {
     let view = RuntimeConnectionView {
-        lease_id: s("a"),
         loopback_url: s("http://127.0.0.1:49152/"),
         local_session_id: s("session"),
     };
     let value = serde_json::to_value(&view).unwrap();
     let keys: Vec<&String> = value.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["lease_id", "local_session_id", "loopback_url"]);
+    assert_eq!(keys, ["local_session_id", "loopback_url"]);
 }
 
 #[test]
