@@ -4,7 +4,8 @@ import UltraCockpitCore
 
 // MARK: - Ink and Surface Tokens
 // Type scale of the HUD: 13 pt titles, 12 pt rows and controls, 11 pt notes.
-// Red ink marks only a stop. Cobalt marks only a live runtime. Other risks are amber.
+// Red ink marks only a stop. In the HUD, cobalt marks only the dot of a live runtime.
+// Other risks are amber.
 
 enum HudInk {
     static func primary(_ scheme: ColorScheme) -> Color {

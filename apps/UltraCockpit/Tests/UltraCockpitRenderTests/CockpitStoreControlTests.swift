@@ -393,7 +393,9 @@ final class CockpitStoreControlTests: XCTestCase {
             snapshotSeq: snapshot.snapshotSeq, capturedWallS: fixtures.now, instanceId: instanceId)
         try daemon.start()
         let store = CockpitStore(socketPath: daemon.socketPath, shmPath: daemon.shmPath)
+        // Both come from UserDefaults, so an earlier test could leave another value.
         store.selectedAccountId = nil
+        store.activeTab = .overview
         store.isControlCentreOpen = true
         store.start()
         try await wait("the first snapshot") { store.snapshot != nil }

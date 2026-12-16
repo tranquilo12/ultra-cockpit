@@ -1441,9 +1441,8 @@ struct PopoverView: View {
 
     private func toneColor(_ tone: SemanticTone) -> Color {
         switch tone {
-        case .neutral: return HudInk.primary(colorScheme)
+        case .neutral, .active: return HudInk.primary(colorScheme)
         case .muted: return HudInk.muted(colorScheme)
-        case .active: return HudInk.accent(colorScheme)
         case .warning, .critical: return HudInk.warning(colorScheme)
         }
     }

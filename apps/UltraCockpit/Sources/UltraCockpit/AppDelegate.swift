@@ -54,6 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hudPanel: GlassHUDPanel?
     private var hudHostingView: PassthroughHostingView<PopoverView>?
     private var controlCentreWindow: NSWindow?
+    /// Open and not minimised. A hidden application keeps it, so that unhide can restore.
+    private var controlCentreIsShowing = false
     private let store = CockpitStore()
 
     private var globalClickMonitor: Any?
@@ -417,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // A regular app has a Dock icon and a menu bar while this window is open.
         NSApp.setActivationPolicy(.regular)
         let window = ensureControlCentre()
+        controlCentreIsShowing = true
         store.isControlCentreOpen = true
         if window.isMiniaturized {
             window.deminiaturize(nil)
@@ -429,17 +432,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === controlCentreWindow else { return }
+        controlCentreIsShowing = false
         store.isControlCentreOpen = false
         NSApp.setActivationPolicy(.accessory)
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
         guard notification.object as? NSWindow === controlCentreWindow else { return }
+        controlCentreIsShowing = false
         store.isControlCentreOpen = false
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
         guard notification.object as? NSWindow === controlCentreWindow else { return }
+        controlCentreIsShowing = true
         store.isControlCentreOpen = true
     }
 
@@ -449,8 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidUnhide(_ notification: Notification) {
-        guard let window = controlCentreWindow, window.isVisible, !window.isMiniaturized else { return }
-        store.isControlCentreOpen = true
+        store.isControlCentreOpen = controlCentreIsShowing
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
