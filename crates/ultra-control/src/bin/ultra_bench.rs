@@ -20,14 +20,14 @@ use serde::Serialize;
 use tokio::sync::watch;
 use ultra_contract::{
     CockpitSnapshot, DoctorReport, GateStatus, HumanAuthProof, IPC_MAGIC, IpcEnvelope, IpcRequest,
-    IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
-    PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
+    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeApprovalRequest,
+    RuntimeLeaseRequest,
     decode_postcard_payload, encode_postcard_frame,
     shm::{StatusShmReader, StatusShmWriter},
 };
 use ultra_control::colab::{
-    AsyncColabProvider, ProviderDispatchResult, run_outbox_worker_with_provider,
-    run_settlement_watcher_with_provider,
+    AsyncColabProvider, ProviderDispatchResult, run_settlement_watcher_with_provider,
 };
 use ultra_control::collectors::{
     ColabUsageReading, CollectorConfig, collect_agy_quota, collect_colab_api_status,
@@ -79,23 +79,24 @@ struct CloudStageReport {
     local_up_count: usize,
 }
 
-/// One IPC v4 `StopSelected` against the loopback provider simulator. Each time is the median of
-/// `iters` runs and starts when the request enters the daemon.
+/// One IPC v4 `StopSelected` over the Unix-domain socket, against the loopback provider
+/// simulator. Each time starts when the client writes the request.
 #[derive(Debug, Clone, Serialize)]
-struct HttpDispatchBenchReport {
-    iters: usize,
-    /// The reply arrives: the stop is committed to the ledger file.
-    durable_commit_ms: f64,
+struct StopDispatchReport {
+    /// The client reads the reply: the stop is committed to the ledger file.
+    durable_commit_ms: DistStats,
     /// The simulator has received the runtime delete request.
-    first_outbound_bytes_ms: f64,
+    first_outbound_bytes_ms: DistStats,
     /// The ledger records the removal that the replies of the simulator prove.
-    provider_response_ms: f64,
+    provider_response_ms: DistStats,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct BenchReport {
     wave: String,
     timestamp_unix_s: i64,
+    /// Protocol of the socket measurements, M3 and M8.
+    ipc_protocol_version: u32,
     m1_clock_sample_ns: DistStats,
     m2_snapshot_read_inproc_ns: DistStats,
     m2b_actor_get_snapshot_us: DistStats,
@@ -108,9 +109,7 @@ struct BenchReport {
     m6b_host_doctor_warm_ms: DistStats,
     m7_local_service_probes_ms: DistStats,
     m7b_local_service_offline_ms: DistStats,
-    m8_stop_outbox_dispatch_ms: Option<f64>,
-    m8_stop_simulation_ms: Option<f64>,
-    m8_http_dispatch: Option<HttpDispatchBenchReport>,
+    m8_ipc_v4_stop: StopDispatchReport,
     m9_settlement_unlock_lag_ms: Option<f64>,
     m9_implemented: bool,
     m10_cloud_cold: Option<CloudStageReport>,
@@ -211,7 +210,9 @@ fn bench_m1_clock() -> DistStats {
     summarize(samples)
 }
 
-fn read_binary_response(stream: &mut UnixStream) -> Result<IpcResponse, String> {
+fn read_binary_response<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+) -> Result<T, String> {
     let mut hdr = [0u8; 6];
     stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
     if hdr[0..2] != IPC_MAGIC {
@@ -223,7 +224,18 @@ fn read_binary_response(stream: &mut UnixStream) -> Result<IpcResponse, String> 
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
-    decode_postcard_payload::<IpcResponse>(&payload)
+    decode_postcard_payload::<T>(&payload)
+}
+
+/// One IPC v4 request without a proof, as one binary frame.
+fn v4_frame(key: String, request: PublicIpcRequest) -> Result<Vec<u8>, String> {
+    encode_postcard_frame(&PublicIpcEnvelope {
+        protocol_version: PROTOCOL_VERSION_V4,
+        idempotency_key: key,
+        caller: "bench".into(),
+        human_auth: None,
+        request,
+    })
 }
 
 struct M2M3BenchResults {
@@ -284,7 +296,7 @@ async fn bench_m2_and_m3(
         m2b_samples.push(dt);
     }
 
-    // M3: Real UDS IPC binary postcard GetSnapshot round-trip (cold connect + persistent)
+    // M3: IPC v4 binary GetSnapshot round trip over the socket (cold connect and persistent)
     let sock_path = rt_dir.join("bench.sock");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ipc_sock = sock_path.clone();
@@ -305,16 +317,10 @@ async fn bench_m2_and_m3(
         let send_cold = |idx: usize| -> Result<f64, String> {
             let t0 = Instant::now();
             let mut stream = UnixStream::connect(&sock_cold).map_err(|e| e.to_string())?;
-            let env = IpcEnvelope {
-                protocol_version: PROTOCOL_VERSION,
-                idempotency_key: format!("m3-{idx}"),
-                caller: "bench".into(),
-                request: IpcRequest::GetSnapshot,
-            };
-            let frame = encode_postcard_frame(&env)?;
+            let frame = v4_frame(format!("m3-{idx}"), PublicIpcRequest::GetSnapshot)?;
             stream.write_all(&frame).map_err(|e| e.to_string())?;
             stream.flush().map_err(|e| e.to_string())?;
-            let resp = read_binary_response(&mut stream)?;
+            let resp: PublicIpcResponse = read_binary_response(&mut stream)?;
             if !resp.ok {
                 return Err("snapshot ipc failed".into());
             }
@@ -330,19 +336,13 @@ async fn bench_m2_and_m3(
 
         // Persistent binary UDS GetSnapshot over a single kept-open socket.
         let mut persist_stream = UnixStream::connect(&sock_cold).map_err(|e| e.to_string())?;
-        let env = IpcEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            idempotency_key: "m3b-persist".into(),
-            caller: "bench".into(),
-            request: IpcRequest::GetSnapshot,
-        };
-        let req_frame = encode_postcard_frame(&env)?;
+        let req_frame = v4_frame("m3b-persist".into(), PublicIpcRequest::GetSnapshot)?;
         for _ in 0..10 {
             persist_stream
                 .write_all(&req_frame)
                 .map_err(|e| e.to_string())?;
             persist_stream.flush().map_err(|e| e.to_string())?;
-            let resp = read_binary_response(&mut persist_stream)?;
+            let resp: PublicIpcResponse = read_binary_response(&mut persist_stream)?;
             if !resp.ok {
                 return Err("persistent snapshot ipc failed".into());
             }
@@ -354,7 +354,7 @@ async fn bench_m2_and_m3(
                 .write_all(&req_frame)
                 .map_err(|e| e.to_string())?;
             persist_stream.flush().map_err(|e| e.to_string())?;
-            let resp = read_binary_response(&mut persist_stream)?;
+            let resp: PublicIpcResponse = read_binary_response(&mut persist_stream)?;
             if !resp.ok {
                 return Err("persistent snapshot ipc failed".into());
             }
@@ -374,17 +374,14 @@ async fn bench_m2_and_m3(
     let sub_task = tokio::task::spawn_blocking(move || -> Result<Vec<f64>, String> {
         let mut stream = UnixStream::connect(&sock_push).map_err(|e| e.to_string())?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let sub_env = IpcEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            idempotency_key: "m3c-sub".into(),
-            caller: "bench".into(),
-            request: IpcRequest::Subscribe { since_seq: 0 },
-        };
-        let sub_frame = encode_postcard_frame(&sub_env)?;
+        let sub_frame = v4_frame(
+            "m3c-sub".into(),
+            PublicIpcRequest::Subscribe { since_seq: 0 },
+        )?;
         stream.write_all(&sub_frame).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
         // Drain initial snapshot frame pushed immediately upon Subscribe.
-        let init_resp = read_binary_response(&mut stream)?;
+        let init_resp: PublicIpcResponse = read_binary_response(&mut stream)?;
         if !init_resp.ok {
             let _ = ready_tx.send(Err("initial subscribe frame failed".into()));
             return Err("initial subscribe frame failed".into());
@@ -393,7 +390,7 @@ async fn bench_m2_and_m3(
 
         let mut push_samples = Vec::with_capacity(40);
         for round in 0..45usize {
-            let resp = read_binary_response(&mut stream)?;
+            let resp: PublicIpcResponse = read_binary_response(&mut stream)?;
             let t1 = Instant::now();
             if !resp.ok {
                 return Err("pushed frame not ok".into());
@@ -707,95 +704,6 @@ impl AsyncColabProvider for BenchMockColabProvider {
     }
 }
 
-async fn bench_m8_stop_outbox() -> Result<f64, Box<dyn std::error::Error>> {
-    let t0_wall = now_wall_s() - 100;
-    let mut writer = LedgerWriter::open_in_memory(t0_wall)?;
-    for n in 1..=12 {
-        writer.record_gate(
-            &format!("G{n}"),
-            GateStatus::Pass,
-            if n <= 3 { Some(960) } else { None },
-            "ok",
-            "bench",
-            t0_wall,
-        )?;
-    }
-    writer.record_balance_refresh(MilliCu(750_000), t0_wall, 30)?;
-    let (lease_id, _) = writer.admit_lease(
-        &AdmissionPolicy::default(),
-        "k-bench-kill",
-        "lease-bench-kill",
-        "TPSExperiments",
-        ultra_domain::Accelerator::G4Blackwell,
-        ultra_domain::Seconds(3_600),
-        None,
-        "bench kill",
-        None,
-        t0_wall + 1,
-    )?;
-    let lease_id = lease_id.ok_or("expected bench lease admitted")?;
-    writer.transition_lease(&lease_id, ultra_domain::LeaseState::Starting, t0_wall + 2, "start")?;
-    writer.transition_lease(&lease_id, ultra_domain::LeaseState::Active, t0_wall + 3, "active")?;
-
-    let engine = CockpitEngine::new(writer, AdmissionPolicy::default());
-    let daemon = DaemonHandle::spawn_simulation(engine)?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut snap_rx = daemon.subscribe_snapshots();
-
-    let worker = tokio::spawn(run_outbox_worker_with_provider(
-        daemon.clone(),
-        Arc::new(BenchMockColabProvider),
-        shutdown_rx,
-    ));
-    // Let worker process initial START_RUNTIME item so queue is idle before stop arrives.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let t0 = Instant::now();
-    let resp = daemon
-        .dispatch(IpcEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            idempotency_key: "m8-bench-stop".into(),
-            caller: "bench".into(),
-            request: IpcRequest::RequestStop {
-                lease_id: Some("lease-bench-kill".into()),
-                reason: "m8 benchmark".into(),
-            },
-        })
-        .await;
-    assert!(resp.ok);
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let dispatched = {
-            let snap = snap_rx.borrow();
-            snap.active_leases
-                .iter()
-                .find(|l| l.lease_id == "lease-bench-kill")
-                .is_some_and(|l| {
-                    matches!(
-                        l.state,
-                        ultra_domain::LeaseState::ReleaseConfirmed
-                            | ultra_domain::LeaseState::Settling
-                            | ultra_domain::LeaseState::Released
-                    )
-                })
-        };
-        if dispatched {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let _ = tokio::time::timeout(rem, snap_rx.changed()).await;
-    }
-    let dt_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-
-    let _ = shutdown_tx.send(true);
-    let _ = worker.await;
-    Ok(dt_ms)
-}
-
 /// Times of one stop, in milliseconds.
 struct StopDispatch {
     durable_commit: f64,
@@ -887,6 +795,19 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
         })?;
     }
     let daemon = spawn(writer)?;
+    // The production server and verifier: an emergency stop needs no signature.
+    let socket = dir.join("d.sock");
+    let (ipc_shutdown_tx, ipc_shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn({
+        let (path, handle) = (socket.clone(), daemon.clone());
+        async move { serve_unix_ipc(&path, handle, ipc_shutdown_rx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while UnixStream::connect(&socket).is_err() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
 
     let send = |request: PublicIpcRequest| -> Result<_, Box<dyn std::error::Error>> {
         let proof = HumanAuthProof {
@@ -955,14 +876,22 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
     // The worker is idle before the stop arrives, as in the running daemon.
     tokio::time::sleep(Duration::from_millis(20)).await;
     let mut published = daemon.subscribe_seq();
-    let request = send(PublicIpcRequest::StopSelected {
-        lease_ids: vec![lease_id.clone()],
-        reason: "m8 http benchmark".into(),
-    })?;
-
-    let start = Instant::now();
-    let response = request.await;
-    let durable_commit = start.elapsed();
+    let frame = v4_frame(
+        "m8-stop".into(),
+        PublicIpcRequest::StopSelected {
+            lease_ids: vec![lease_id.clone()],
+            reason: "m8 benchmark".into(),
+        },
+    )?;
+    let client = socket.clone();
+    let (start, durable_commit, response) = tokio::task::spawn_blocking(move || {
+        let mut stream = UnixStream::connect(&client).map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        stream.write_all(&frame).map_err(|e| e.to_string())?;
+        let response: PublicIpcResponse = read_binary_response(&mut stream)?;
+        Ok::<_, String>((start, start.elapsed(), response))
+    })
+    .await??;
     if !response.ok {
         return Err(format!("the stop was refused: {:?}", response.payload).into());
     }
@@ -984,6 +913,8 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
 
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
+    let _ = ipc_shutdown_tx.send(true);
+    let _ = server.await;
     daemon.shutdown().await;
     let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
     Ok(StopDispatch {
@@ -993,20 +924,19 @@ async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std:
     })
 }
 
-async fn bench_m8_http_dispatch(
+async fn bench_m8_ipc_v4_stop(
     rt_dir: &Path,
-) -> Result<HttpDispatchBenchReport, Box<dyn std::error::Error>> {
-    const ITERS: usize = 15;
+) -> Result<StopDispatchReport, Box<dyn std::error::Error>> {
+    const ITERS: usize = 50;
     let mut runs = Vec::with_capacity(ITERS);
     for run in 0..ITERS {
         runs.push(stop_through_simulator(&rt_dir.join(format!("m8-{run}"))).await?);
     }
-    let median = |value: fn(&StopDispatch) -> f64| summarize(runs.iter().map(value).collect()).p50;
-    Ok(HttpDispatchBenchReport {
-        iters: ITERS,
-        durable_commit_ms: median(|r| r.durable_commit),
-        first_outbound_bytes_ms: median(|r| r.first_outbound),
-        provider_response_ms: median(|r| r.provider_response),
+    let stats = |value: fn(&StopDispatch) -> f64| summarize(runs.iter().map(value).collect());
+    Ok(StopDispatchReport {
+        durable_commit_ms: stats(|r| r.durable_commit),
+        first_outbound_bytes_ms: stats(|r| r.first_outbound),
+        provider_response_ms: stats(|r| r.provider_response),
     })
 }
 
@@ -1239,12 +1169,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m7_warm.p50, m7_off.p50
     );
 
-    let m8 = bench_m8_stop_outbox().await?;
-    eprintln!("  M8 stop_simulation_ms       {:.2} ms", m8);
-    let m8_http = bench_m8_http_dispatch(rt_dir.path()).await?;
+    let m8 = bench_m8_ipc_v4_stop(rt_dir.path()).await?;
     eprintln!(
-        "  M8 http_dispatch            commit p50={:.2} ms | first bytes p50={:.2} ms | removal recorded p50={:.2} ms",
-        m8_http.durable_commit_ms, m8_http.first_outbound_bytes_ms, m8_http.provider_response_ms
+        "  M8 ipc_v4_stop              commit p50={:.2} ms | first bytes p50={:.2} ms | removal recorded p50={:.2} ms",
+        m8.durable_commit_ms.p50,
+        m8.first_outbound_bytes_ms.p50,
+        m8.provider_response_ms.p50
     );
 
     let m9_lag = bench_m9_settlement_unlock().await?;
@@ -1279,6 +1209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = BenchReport {
         wave,
         timestamp_unix_s: now_wall_s(),
+        ipc_protocol_version: PROTOCOL_VERSION_V4,
         m1_clock_sample_ns: m1,
         m2_snapshot_read_inproc_ns: m2m3.m2,
         m2b_actor_get_snapshot_us: m2m3.m2b,
@@ -1291,9 +1222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m6b_host_doctor_warm_ms: m6_warm,
         m7_local_service_probes_ms: m7_warm,
         m7b_local_service_offline_ms: m7_off,
-        m8_stop_outbox_dispatch_ms: Some(m8),
-        m8_stop_simulation_ms: Some(m8),
-        m8_http_dispatch: Some(m8_http),
+        m8_ipc_v4_stop: m8,
         m9_settlement_unlock_lag_ms: m9_lag_ms,
         m9_implemented,
         m10_cloud_cold: m10_cold,
