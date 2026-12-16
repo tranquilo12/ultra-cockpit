@@ -1146,17 +1146,13 @@ impl Orchestrator {
             }
             Err(error) => return self.probe_failed(lease, &error.to_string()).await,
         };
-        let image = report
-            .runtime_version
-            .clone()
-            .or_else(|| lease.image_version.clone())
-            .filter(|v| !v.is_empty());
-        let gate = evaluate_attach_g4(report.g4_passed, image.as_deref());
-        if image.is_none() {
+        // An image from an earlier read proves nothing about the runtime that runs now.
+        let Some(image) = report.runtime_version.clone().filter(|v| !v.is_empty()) else {
             return self
                 .probe_failed(lease, "the image version is unknown")
                 .await;
-        }
+        };
+        let gate = evaluate_attach_g4(report.g4_passed, Some(&image));
         let source = gate_source(lease);
         let recorded = record_gate(
             &self.daemon,
@@ -1169,7 +1165,7 @@ impl Orchestrator {
                     GateStatus::Fail
                 },
                 source,
-                image_version: image.clone(),
+                image_version: Some(image.clone()),
                 valid_s: G4_VALID_S,
                 summary: format!(
                     "{} listening socket(s), loopback only: {}",
@@ -1190,7 +1186,7 @@ impl Orchestrator {
                 .insert(lease.lease_id.clone(), report.vram_mb);
         }
         self.probe_failures.remove(&lease.lease_id);
-        self.activate(lease, image).await
+        self.activate(lease, Some(image)).await
     }
 
     /// `ACTIVE`, with the image that G4 verified, in one transaction.
@@ -1373,11 +1369,8 @@ impl Orchestrator {
     /// a G4 pass of this lease for the image that it has now; else G4 runs first.
     async fn resume(&mut self, lease: &RuntimeLeaseRecord, runtime: RuntimeResource) -> bool {
         let wrong_device = runtime.spec.canonical_key() != lease.hardware_key;
-        let image = runtime
-            .version
-            .clone()
-            .filter(|v| !v.is_empty())
-            .or_else(|| lease.image_version.clone());
+        // Only the image that runs now counts. Without it, G4 runs again.
+        let image = runtime.version.clone().filter(|v| !v.is_empty());
         // This stops a runtime with other hardware.
         if !record_sighting(&self.daemon, lease, runtime).await || wrong_device {
             return false;

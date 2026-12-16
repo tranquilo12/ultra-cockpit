@@ -61,7 +61,7 @@ pub(crate) enum AttachError {
     Disabled,
     #[error("{0}")]
     Rejected(&'static str),
-    #[error("The runtime has another image than the one that passed G4.")]
+    #[error("The runtime image is not the one that passed G4.")]
     ImageChanged,
     #[error(transparent)]
     Ledger(#[from] StoreError),
@@ -184,7 +184,7 @@ impl AttachProxyRegistry {
             session_id.clone(),
             Entry {
                 lease_id: lease.lease_id.clone(),
-                revoked: revoke,
+                revoked: revoke.clone(),
             },
         );
         let row = (
@@ -219,6 +219,7 @@ impl AttachProxyRegistry {
                 daemon: daemon.detached_from_proxies(),
                 provider,
                 upstream: tokio::sync::Mutex::new(upstream),
+                revoke,
                 revoked,
             }),
         );
@@ -276,15 +277,18 @@ async fn fetch_upstream(
     })
 }
 
-/// The reply must be about the image that G4 verified, and its token must still be alive.
+/// The reply must name the image that G4 verified, and its token must still be alive. A reply
+/// without a version proves nothing about the image.
 fn check_connection(
     connection: &ConnectionInfo,
     lease: &RuntimeLeaseRecord,
     now_wall_s: i64,
 ) -> Result<(), AttachError> {
-    if let Some(image) = &connection.runtime_version
-        && lease.image_version.as_ref() != Some(image)
-    {
+    let verified = connection
+        .runtime_version
+        .as_deref()
+        .is_some_and(|image| !image.is_empty() && lease.image_version.as_deref() == Some(image));
+    if !verified {
         return Err(AttachError::ImageChanged);
     }
     if connection.expire_wall_s <= now_wall_s {
@@ -303,6 +307,8 @@ struct Session {
     daemon: DaemonHandle,
     provider: Arc<ProviderRuntime>,
     upstream: tokio::sync::Mutex<Upstream>,
+    /// Shared with the registry, so that the session can also close itself.
+    revoke: watch::Sender<bool>,
     revoked: watch::Receiver<bool>,
 }
 
@@ -353,9 +359,11 @@ impl Session {
                 let lease = self.live_lease().await?;
                 match fetch_upstream(&self.daemon, &self.provider, &lease).await {
                     Ok(fresh) => *upstream = fresh,
-                    // G4 did not check the runtime that is there now.
+                    // G4 did not check the runtime that is there now. Close the session for good:
+                    // a later read that fails must not fall back to the old client.
                     Err(error @ AttachError::ImageChanged) => {
                         warn!(lease_id = %self.lease_id, %error, "connection refused");
+                        let _ = self.revoke.send(true);
                         return Err(StatusCode::FORBIDDEN);
                     }
                     // The old token still works until its end, which the check below sees.

@@ -539,9 +539,9 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
         panic!("no connection: {response:?}");
     };
     let kernels = || harness.sim.requests_for(Route::CreateKernel).len();
-    let post = || async {
+    let post = |url: String| async move {
         reqwest::Client::new()
-            .post(format!("{}/api/kernels", view.loopback_url))
+            .post(format!("{url}/api/kernels"))
             .send()
             .await
             .unwrap()
@@ -549,16 +549,27 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
             .as_u16()
     };
     let before = kernels();
-    assert_eq!(post().await, 201);
+    assert_eq!(post(view.loopback_url.clone()).await, 201);
 
     harness.sim.set_image_version("sim-image-2");
-    assert_eq!(post().await, 403, "the runtime has another image");
+    assert_eq!(
+        post(view.loopback_url.clone()).await,
+        403,
+        "the runtime has another image"
+    );
 
-    // The old token ends, and the new connection data is already expired.
+    // That session is closed. In a new one the old token ends, and the new connection data is
+    // already expired.
     harness.sim.set_image_version("sim-image-1");
+    let response = harness
+        .send(PublicIpcRequest::ConnectRuntime { lease_id: lease })
+        .await;
+    let PublicIpcPayload::ConnectionReady(view) = response.payload else {
+        panic!("no connection: {response:?}");
+    };
     harness.sim.set_proxy_expire_wall_s(harness.now());
     harness.clock.advance(61);
-    assert_eq!(post().await, 502);
+    assert_eq!(post(view.loopback_url.clone()).await, 502);
     assert_eq!(kernels(), before + 1);
 }
 
@@ -1241,4 +1252,23 @@ async fn a_late_first_sighting_does_not_turn_the_creation_time_into_a_high_rate(
     harness.sim.set_usage(741.614, 2.0, 1);
     orchestrator.step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+}
+
+#[tokio::test]
+async fn a_wake_without_a_current_image_version_runs_g4_and_never_activates() {
+    let harness = Harness::calibrated().await;
+    let lease = keep_running_lease(&harness).await;
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+
+    harness.sim.set_image_version("");
+    sleep_and_wake(&harness).await;
+    orchestrator.step().await;
+    assert_eq!(harness.sim.executed_code().len(), 2, "G4 ran again");
+    assert_eq!(harness.state(&lease), Some(LeaseState::Unknown));
+    // The third probe without a version stops the runtime.
+    orchestrator.step().await;
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
 }

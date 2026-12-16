@@ -733,3 +733,46 @@ async fn a_request_that_waits_for_a_refresh_sees_a_stop_that_lands_meanwhile() {
     assert_eq!(proxied(&harness), before);
     assert_eq!(requests_to(&harness, "/old-proxy/"), 0);
 }
+
+#[tokio::test]
+async fn connection_data_without_an_image_version_opens_no_session() {
+    let (harness, lease) = active("unused").await;
+    harness.sim.set_image_version("");
+    let response = harness
+        .send(PublicIpcRequest::ConnectRuntime { lease_id: lease })
+        .await;
+    match response.payload {
+        PublicIpcPayload::Error { code, .. } => assert_eq!(code, "rejected"),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn another_image_closes_the_session_although_the_next_read_fails() {
+    // The provider can change the version, or it can stop to report one.
+    for version in ["sim-image-2", ""] {
+        let (harness, lease) = active("unused").await;
+        // It ends at T0 + 60, so each request reads the connection data again.
+        harness.sim.set_proxy_expire_wall_s(harness.now() + 60);
+        let view = connect(&harness, &lease).await;
+        let kernel = create_kernel(&view).await;
+        let mut socket = open(&view, &kernel).await;
+        // The reply shows that the upstream socket is open, so the revocation must close it.
+        execute(&mut socket, "print(1)").await;
+
+        harness.sim.set_image_version(version);
+        assert_eq!(post(&kernels(&view)).await.unwrap(), 403, "{version:?}");
+        assert_closed(&mut socket).await;
+
+        // A read that fails would let the old client through, if the session still lived.
+        harness.sim.set_image_version("sim-image-1");
+        harness
+            .sim
+            .inject_once(Route::GetRuntime, Fault::Unavailable);
+        let before = proxied(&harness);
+        assert_shut(&kernels(&view)).await;
+        assert_listener_gone(&kernels(&view)).await;
+        assert!(open_error(&socket_url(&view, &kernel)).await.is_some());
+        assert_eq!(proxied(&harness), before, "{version:?}");
+    }
+}
