@@ -1,29 +1,260 @@
 //! Private Unix-domain socket IPC server (`0700` dir, `0600` socket, peer UID verification).
 //!
-//! Supports dual-mode bounded framing (1 MiB max):
-//! - Binary zero-overhead length-prefixed `postcard` frames (`"UC" + u32_le + payload`)
-//!   Bounded newline-delimited JSON lines (backward-compatible)
+//! Two framings, each bounded to 1 MiB:
+//! - length-prefixed `postcard` frames (`"UC" + u32_le + payload`)
+//! - newline-delimited JSON lines
 //!
-//! Plus persistent push `Subscribe { since_seq }` streams driven directly by `ArcSwap` sequence changes.
+//! Two protocol versions share the socket:
+//! - v4 (`PublicIpcEnvelope`): the trust tier of each request selects the checks. Emergency stops
+//!   and reads need only the same user. Other requests need a signed client, and human-gated
+//!   requests need the menu bar app and a fresh proof of approval.
+//! - v3 (`IpcEnvelope`): for clients that did not change over. It has no trust tiers. The daemon
+//!   actor refuses v3 runtime mutations on a production ledger, but the other v3 writes stay open
+//!   to each process of the same user until v3 writes are removed.
+//!
+//! Plus persistent push `Subscribe { since_seq }` streams driven directly by `ArcSwap` sequence
+//! changes.
 
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use ultra_contract::{
-    IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES,
-    PROTOCOL_VERSION, decode_postcard_payload, encode_postcard_frame,
+    IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, IpcTier, MAX_IPC_FRAME_BYTES,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest,
+    PublicIpcResponse, decode_postcard_payload, encode_postcard_frame,
 };
+use ultra_engine::ClockSample;
+use ultra_store::LedgerKind;
 
+use crate::peer_auth::{AuditToken, MacOsPeerVerifier, PeerVerifier, SignedPeer};
 use crate::runtime::{DaemonHandle, SnapshotBundle};
 
+/// A proof of approval is valid this long before and after the time that it names.
+pub const HUMAN_PROOF_MAX_AGE_S: u64 = 120;
+/// How long the daemon remembers the nonce of an accepted proof.
+pub const HUMAN_NONCE_TTL: Duration = Duration::from_secs(300);
+/// The most nonces that the daemon remembers at one time.
+pub const HUMAN_NONCE_CAPACITY: usize = 4_096;
+const MAX_NONCE_BYTES: usize = 128;
+
+// A nonce must stay known for longer than its proof can pass the age check.
+const _: () = assert!(HUMAN_NONCE_TTL.as_secs() > 2 * HUMAN_PROOF_MAX_AGE_S);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceRefusal {
+    Replayed,
+    /// The cache holds its maximum of live nonces.
+    Full,
+}
+
+/// Nonces of accepted proofs. The cache is in memory, so a restart of the daemon empties it.
+#[derive(Debug)]
+pub struct HumanNonceCache {
+    /// Nonce to the monotonic time at which the daemon can forget it.
+    expires_ns: HashMap<String, u64>,
+    ttl_ns: u64,
+    capacity: usize,
+}
+
+impl HumanNonceCache {
+    pub fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            expires_ns: HashMap::new(),
+            ttl_ns: u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
+            capacity,
+        }
+    }
+
+    /// Record a nonce. A full cache refuses each new nonce: the removal of a live entry would
+    /// permit a replay of its proof.
+    pub fn consume(&mut self, nonce: &str, now_ns: u64) -> Result<(), NonceRefusal> {
+        if self
+            .expires_ns
+            .get(nonce)
+            .is_some_and(|until| now_ns < *until)
+        {
+            return Err(NonceRefusal::Replayed);
+        }
+        if self.expires_ns.len() >= self.capacity {
+            self.expires_ns.retain(|_, until| now_ns < *until);
+            if self.expires_ns.len() >= self.capacity {
+                return Err(NonceRefusal::Full);
+            }
+        }
+        self.expires_ns
+            .insert(nonce.to_owned(), now_ns.saturating_add(self.ttl_ns));
+        Ok(())
+    }
+}
+
+impl Default for HumanNonceCache {
+    fn default() -> Self {
+        Self::new(HUMAN_NONCE_TTL, HUMAN_NONCE_CAPACITY)
+    }
+}
+
+/// Why the socket server does not pass a v4 request to the daemon.
+#[derive(Debug, Clone, Copy)]
+struct Refusal {
+    code: &'static str,
+    message: &'static str,
+}
+
+const PEER_NOT_TRUSTED: Refusal = Refusal {
+    code: "peer_not_trusted",
+    message: "This request needs the signed Ultra Cockpit menu bar app or ultra CLI.",
+};
+const MENUBAR_REQUIRED: Refusal = Refusal {
+    code: "menubar_required",
+    message: "This request needs your approval in the Ultra Cockpit menu bar app.",
+};
+const HUMAN_AUTH_REQUIRED: Refusal = Refusal {
+    code: "human_auth_required",
+    message: "This request needs a Touch ID or login password approval.",
+};
+const HUMAN_AUTH_INVALID_NONCE: Refusal = Refusal {
+    code: "human_auth_invalid_nonce",
+    message: "The approval proof has no usable nonce.",
+};
+const HUMAN_AUTH_HASH_MISMATCH: Refusal = Refusal {
+    code: "human_auth_hash_mismatch",
+    message: "The approval proof is for other values than this request.",
+};
+const HUMAN_AUTH_STALE: Refusal = Refusal {
+    code: "human_auth_stale",
+    message: "The approval proof is too old or too far in the future. Approve again.",
+};
+const HUMAN_AUTH_REPLAY: Refusal = Refusal {
+    code: "human_auth_replay",
+    message: "This approval proof was already used. Approve again.",
+};
+const HUMAN_AUTH_BUSY: Refusal = Refusal {
+    code: "human_auth_busy",
+    message: "Too many recent approvals. Wait and then approve again.",
+};
+
+/// The checks that all connections of one server share.
+struct PeerGate {
+    verifier: Arc<dyn PeerVerifier>,
+    nonces: Mutex<HumanNonceCache>,
+}
+
+/// The peer of one connection. `fd` stays open for as long as the connection is handled.
+#[derive(Debug, Clone, Copy)]
+struct Peer {
+    fd: RawFd,
+    /// Read before the first byte of the peer. `None` refuses each request that needs a signature.
+    accepted: Option<AuditToken>,
+}
+
+impl PeerGate {
+    /// Apply the checks of the tier. Emergency stops and reads never reach the verifier.
+    async fn admit(
+        &self,
+        envelope: &PublicIpcEnvelope,
+        peer: Peer,
+        daemon: &DaemonHandle,
+    ) -> Result<(), Refusal> {
+        match envelope.request.tier() {
+            IpcTier::EmergencyStop | IpcTier::ReadOnly => Ok(()),
+            IpcTier::SignedClient => self.identify(peer).await.map(|_| ()),
+            IpcTier::HumanGated => match self.identify(peer).await? {
+                SignedPeer::Menubar => self.accept_proof(envelope, &daemon.now()),
+                SignedPeer::Cli => Err(MENUBAR_REQUIRED),
+            },
+        }
+    }
+
+    /// The signed identity of the peer. The token must still be the one of the accept: a change
+    /// means that the peer did `exec`, or that its PID now names another process.
+    async fn identify(&self, peer: Peer) -> Result<SignedPeer, Refusal> {
+        let token = match (peer.accepted, AuditToken::of_peer(&peer.fd)) {
+            (Some(accepted), Ok(current)) if accepted == current => current,
+            _ => {
+                warn!("IPC peer token is not available or did change");
+                return Err(PEER_NOT_TRUSTED);
+            }
+        };
+        let verifier = self.verifier.clone();
+        // A signature check can block, and a stop on another connection must not wait for it.
+        match tokio::task::spawn_blocking(move || verifier.identify(&token)).await {
+            Ok(Ok(signed)) => Ok(signed),
+            Ok(Err(error)) => {
+                warn!(%error, "IPC peer signature refused");
+                Err(PEER_NOT_TRUSTED)
+            }
+            Err(error) => {
+                warn!(%error, "IPC peer signature check did not finish");
+                Err(PEER_NOT_TRUSTED)
+            }
+        }
+    }
+
+    /// The proof must name exactly this request, be recent and be new. Only a proof that passes
+    /// all other checks uses up its nonce.
+    fn accept_proof(&self, envelope: &PublicIpcEnvelope, now: &ClockSample) -> Result<(), Refusal> {
+        let proof = envelope.human_auth.as_ref().ok_or(HUMAN_AUTH_REQUIRED)?;
+        if proof.policy_nonce.is_empty() || proof.policy_nonce.len() > MAX_NONCE_BYTES {
+            return Err(HUMAN_AUTH_INVALID_NONCE);
+        }
+        let hash = envelope.request.canonical_request_hash().ok();
+        if hash.as_deref() != Some(proof.canonical_request_sha256.as_str()) {
+            return Err(HUMAN_AUTH_HASH_MISMATCH);
+        }
+        if now.wall_s.abs_diff(proof.authenticated_wall_s) > HUMAN_PROOF_MAX_AGE_S {
+            return Err(HUMAN_AUTH_STALE);
+        }
+        self.nonces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consume(&proof.policy_nonce, now.monotonic_ns)
+            .map_err(|refusal| match refusal {
+                NonceRefusal::Replayed => HUMAN_AUTH_REPLAY,
+                NonceRefusal::Full => HUMAN_AUTH_BUSY,
+            })
+    }
+}
+
+/// Serve the socket. Signed tiers use the macOS code-signature check.
 pub async fn serve_unix_ipc(
     socket_path: &Path,
     daemon: DaemonHandle,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve(socket_path, daemon, shutdown, Arc::new(MacOsPeerVerifier)).await
+}
+
+/// [`serve_unix_ipc`] with a verifier that a test supplies. A production ledger refuses it.
+pub async fn serve_unix_ipc_with_verifier(
+    socket_path: &Path,
+    daemon: DaemonHandle,
+    shutdown: watch::Receiver<bool>,
+    verifier: Arc<dyn PeerVerifier>,
+) -> std::io::Result<()> {
+    if daemon.ledger_kind() != LedgerKind::Simulation {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a custom peer verifier is permitted only with a simulation ledger",
+        ));
+    }
+    serve(socket_path, daemon, shutdown, verifier).await
+}
+
+async fn serve(
+    socket_path: &Path,
+    daemon: DaemonHandle,
     mut shutdown: watch::Receiver<bool>,
+    verifier: Arc<dyn PeerVerifier>,
 ) -> std::io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -38,6 +269,10 @@ pub async fn serve_unix_ipc(
     // SAFETY: `getuid()` has no preconditions and returns the current process effective/real UID.
     let expected_uid = unsafe { libc::getuid() };
     info!(path = %socket_path.display(), uid = expected_uid, "UDS IPC listening");
+    let gate = Arc::new(PeerGate {
+        verifier,
+        nonces: Mutex::new(HumanNonceCache::default()),
+    });
 
     loop {
         tokio::select! {
@@ -51,8 +286,9 @@ pub async fn serve_unix_ipc(
                 match accepted {
                     Ok((stream, _)) => {
                         let d = daemon.clone();
+                        let g = gate.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, expected_uid, d).await {
+                            if let Err(e) = handle_client(stream, expected_uid, d, g).await {
                                 warn!("IPC client error: {e}");
                             }
                         });
@@ -64,52 +300,184 @@ pub async fn serve_unix_ipc(
     }
 }
 
-async fn write_json_error<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    idem: &str,
-    code: &str,
-    msg: &str,
-) -> std::io::Result<()> {
-    let resp = IpcResponse {
+fn v3_error(idempotency_key: String, code: &str, message: String) -> IpcResponse {
+    IpcResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: false,
-        idempotency_key: idem.to_string(),
+        idempotency_key,
         payload: IpcPayload::Error {
             code: code.to_string(),
-            message: msg.to_string(),
+            message,
         },
-    };
-    let mut encoded = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-    encoded.push('\n');
-    writer.write_all(encoded.as_bytes()).await?;
+    }
+}
+
+fn v4_error(idempotency_key: String, code: &str, message: String) -> PublicIpcResponse {
+    PublicIpcResponse {
+        protocol_version: PROTOCOL_VERSION_V4,
+        ok: false,
+        idempotency_key,
+        payload: PublicIpcPayload::Error {
+            code: code.to_string(),
+            message,
+        },
+    }
+}
+
+/// One message in the framing of the request.
+fn encode<T: Serialize>(message: &T, is_postcard: bool) -> Result<Vec<u8>, String> {
+    if is_postcard {
+        return encode_postcard_frame(message);
+    }
+    let mut line = serde_json::to_vec(message).map_err(|e| format!("JSON encode error: {e}"))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+async fn send<W: AsyncWriteExt + Unpin>(writer: &mut W, frame: &[u8]) -> std::io::Result<()> {
+    writer.write_all(frame).await?;
     writer.flush().await
 }
 
-async fn write_snapshot_bundle<W: AsyncWriteExt + Unpin>(
+/// Send a response. If it does not fit a frame, send an `encode_error` in its place.
+async fn reply_v3<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    bundle: &SnapshotBundle,
+    response: IpcResponse,
     is_postcard: bool,
 ) -> std::io::Result<()> {
-    if is_postcard {
-        writer.write_all(&bundle.ipc_snapshot_postcard).await?;
-    } else {
-        let resp = IpcResponse {
-            protocol_version: PROTOCOL_VERSION,
-            ok: true,
-            idempotency_key: String::new(),
-            payload: IpcPayload::Snapshot(bundle.snapshot.clone()),
+    let frame = encode(&response, is_postcard).or_else(|error| {
+        let fallback = v3_error(response.idempotency_key, "encode_error", error);
+        encode(&fallback, is_postcard)
+    });
+    send(writer, &frame.map_err(std::io::Error::other)?).await
+}
+
+async fn reply_v4<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    response: PublicIpcResponse,
+    is_postcard: bool,
+) -> std::io::Result<()> {
+    let frame = encode(&response, is_postcard).or_else(|error| {
+        let fallback = v4_error(response.idempotency_key, "encode_error", error);
+        encode(&fallback, is_postcard)
+    });
+    send(writer, &frame.map_err(std::io::Error::other)?).await
+}
+
+/// A request of one of the two protocol versions.
+enum Incoming {
+    V3(Box<IpcEnvelope>),
+    V4(Box<PublicIpcEnvelope>),
+}
+
+impl Incoming {
+    /// `protocol_version` is the first field of both envelopes, so in postcard it is the first
+    /// byte. Each other version decodes as v3, and the daemon answers `protocol_mismatch`.
+    fn from_postcard(payload: &[u8]) -> (bool, Result<Self, String>) {
+        let is_v4 = payload.first().copied() == u8::try_from(PROTOCOL_VERSION_V4).ok();
+        let decoded = if is_v4 {
+            decode_postcard_payload(payload).map(|e| Self::V4(Box::new(e)))
+        } else {
+            decode_postcard_payload(payload).map(|e| Self::V3(Box::new(e)))
         };
-        let mut encoded = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-        encoded.push('\n');
-        writer.write_all(encoded.as_bytes()).await?;
+        (is_v4, decoded)
     }
-    writer.flush().await
+
+    fn from_json(line: &str) -> (bool, Result<Self, String>) {
+        #[derive(Deserialize)]
+        struct VersionProbe {
+            protocol_version: u32,
+        }
+        let is_v4 = serde_json::from_str::<VersionProbe>(line)
+            .is_ok_and(|probe| probe.protocol_version == PROTOCOL_VERSION_V4);
+        let decoded = if is_v4 {
+            serde_json::from_str(line).map(|e| Self::V4(Box::new(e)))
+        } else {
+            serde_json::from_str(line).map(|e| Self::V3(Box::new(e)))
+        };
+        (is_v4, decoded.map_err(|e| e.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Wire {
+    V3,
+    V4,
+}
+
+fn snapshot_frame(bundle: &SnapshotBundle, wire: Wire, is_postcard: bool) -> Result<Bytes, String> {
+    match wire {
+        // The daemon encodes this frame one time for all readers.
+        Wire::V3 if is_postcard => Ok(bundle.ipc_snapshot_postcard.clone()),
+        Wire::V3 => encode(
+            &IpcResponse {
+                protocol_version: PROTOCOL_VERSION,
+                ok: true,
+                idempotency_key: String::new(),
+                payload: IpcPayload::Snapshot(bundle.snapshot.clone()),
+            },
+            is_postcard,
+        )
+        .map(Bytes::from),
+        Wire::V4 => encode(
+            &PublicIpcResponse {
+                protocol_version: PROTOCOL_VERSION_V4,
+                ok: true,
+                idempotency_key: String::new(),
+                payload: PublicIpcPayload::Snapshot(bundle.snapshot.clone()),
+            },
+            is_postcard,
+        )
+        .map(Bytes::from),
+    }
+}
+
+/// Push each new snapshot until the peer closes the connection.
+async fn stream_snapshots<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    daemon: &DaemonHandle,
+    since_seq: u64,
+    wire: Wire,
+    is_postcard: bool,
+) -> std::io::Result<()>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut seq_rx = daemon.subscribe_seq();
+    let initial = daemon.latest_snapshot_bundle();
+    if initial.snapshot.snapshot_seq > since_seq {
+        let frame = snapshot_frame(&initial, wire, is_postcard).map_err(std::io::Error::other)?;
+        send(writer, &frame).await?;
+    }
+    let mut eof_buf = [0u8; 1];
+    loop {
+        tokio::select! {
+            changed = seq_rx.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                let bundle = daemon.latest_snapshot_bundle();
+                let frame = snapshot_frame(&bundle, wire, is_postcard)
+                    .map_err(std::io::Error::other)?;
+                send(writer, &frame).await?;
+            }
+            read_res = reader.read(&mut eof_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => return Ok(()),
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
 }
 
 async fn handle_client(
     stream: UnixStream,
     expected_uid: u32,
     daemon: DaemonHandle,
+    gate: Arc<PeerGate>,
 ) -> std::io::Result<()> {
     let cred = stream.peer_cred()?;
     if cred.uid() != expected_uid {
@@ -119,6 +487,11 @@ async fn handle_client(
         );
         return Ok(());
     }
+    // A failure here must not close the connection: stops and reads do not need the token.
+    let peer = Peer {
+        fd: stream.as_raw_fd(),
+        accepted: AuditToken::of_peer(&stream).ok(),
+    };
 
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
@@ -129,45 +502,32 @@ async fn handle_client(
             break;
         }
 
-        let (envelope, is_postcard) = if buf[0] == IPC_MAGIC[0] {
+        let is_postcard = buf[0] == IPC_MAGIC[0];
+        let (is_v4, decoded) = if is_postcard {
             let mut hdr = [0u8; 6];
             reader.read_exact(&mut hdr).await?;
             if hdr[0..2] != IPC_MAGIC {
-                write_json_error(&mut writer, "", "bad_frame", "invalid binary IPC magic").await?;
+                let error = v3_error(
+                    String::new(),
+                    "bad_frame",
+                    "invalid binary IPC magic".into(),
+                );
+                reply_v3(&mut writer, error, false).await?;
                 break;
             }
             let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
             if len == 0 || len > MAX_IPC_FRAME_BYTES {
-                write_json_error(
-                    &mut writer,
-                    "",
+                let error = v3_error(
+                    String::new(),
                     "frame_too_large",
-                    "binary IPC frame out of bounds",
-                )
-                .await?;
+                    "binary IPC frame out of bounds".into(),
+                );
+                reply_v3(&mut writer, error, false).await?;
                 break;
             }
             let mut payload = vec![0u8; len];
             reader.read_exact(&mut payload).await?;
-            match decode_postcard_payload::<IpcEnvelope>(&payload) {
-                Ok(env) => (env, true),
-                Err(e) => {
-                    let resp = IpcResponse {
-                        protocol_version: PROTOCOL_VERSION,
-                        ok: false,
-                        idempotency_key: String::new(),
-                        payload: IpcPayload::Error {
-                            code: "bad_postcard".into(),
-                            message: e,
-                        },
-                    };
-                    if let Ok(frame) = encode_postcard_frame(&resp) {
-                        writer.write_all(&frame).await?;
-                        writer.flush().await?;
-                    }
-                    continue;
-                }
-            }
+            Incoming::from_postcard(&payload)
         } else {
             let mut line = String::new();
             let n = (&mut reader)
@@ -178,96 +538,122 @@ async fn handle_client(
                 break;
             }
             if line.len() >= MAX_IPC_FRAME_BYTES && !line.ends_with('\n') {
-                write_json_error(
-                    &mut writer,
-                    "",
+                let error = v3_error(
+                    String::new(),
                     "frame_too_large",
-                    "JSON line exceeds 1 MiB limit",
-                )
-                .await?;
+                    "JSON line exceeds 1 MiB limit".into(),
+                );
+                reply_v3(&mut writer, error, false).await?;
                 break;
             }
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<IpcEnvelope>(&line) {
-                Ok(env) => (env, false),
-                Err(e) => {
-                    write_json_error(&mut writer, "", "bad_json", &e.to_string()).await?;
-                    continue;
+            Incoming::from_json(&line)
+        };
+
+        let incoming = match decoded {
+            Ok(incoming) => incoming,
+            Err(message) => {
+                let code = if is_postcard {
+                    "bad_postcard"
+                } else {
+                    "bad_json"
+                };
+                if is_v4 {
+                    let error = v4_error(String::new(), code, message);
+                    reply_v4(&mut writer, error, is_postcard).await?;
+                } else {
+                    let error = v3_error(String::new(), code, message);
+                    reply_v3(&mut writer, error, is_postcard).await?;
                 }
+                continue;
             }
         };
 
-        if envelope.protocol_version == PROTOCOL_VERSION
-            && let IpcRequest::Subscribe { since_seq } = envelope.request
-        {
-            let mut seq_rx = daemon.subscribe_seq();
-            let initial = daemon.latest_snapshot_bundle();
-            if initial.snapshot.snapshot_seq > since_seq {
-                write_snapshot_bundle(&mut writer, &initial, is_postcard).await?;
-            }
-            let mut eof_buf = [0u8; 1];
-            loop {
-                tokio::select! {
-                    changed = seq_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
+        match incoming {
+            Incoming::V3(envelope) => {
+                if envelope.protocol_version == PROTOCOL_VERSION {
+                    if let IpcRequest::Subscribe { since_seq } = envelope.request {
+                        return stream_snapshots(
+                            &mut reader,
+                            &mut writer,
+                            &daemon,
+                            since_seq,
+                            Wire::V3,
+                            is_postcard,
+                        )
+                        .await;
+                    }
+                    // Fast zero-copy path for binary GetSnapshot.
+                    if is_postcard && matches!(envelope.request, IpcRequest::GetSnapshot) {
                         let bundle = daemon.latest_snapshot_bundle();
-                        write_snapshot_bundle(&mut writer, &bundle, is_postcard).await?;
-                    }
-                    read_res = reader.read(&mut eof_buf) => {
-                        match read_res {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
+                        send(&mut writer, &bundle.ipc_snapshot_postcard).await?;
+                        continue;
                     }
                 }
+                let response = daemon.dispatch(*envelope).await;
+                reply_v3(&mut writer, response, is_postcard).await?;
             }
-            return Ok(());
-        }
-
-        // Fast zero-copy path for binary GetSnapshot.
-        if is_postcard
-            && envelope.protocol_version == PROTOCOL_VERSION
-            && matches!(envelope.request, IpcRequest::GetSnapshot)
-        {
-            let bundle = daemon.latest_snapshot_bundle();
-            writer.write_all(&bundle.ipc_snapshot_postcard).await?;
-            writer.flush().await?;
-            continue;
-        }
-
-        let resp = daemon.dispatch(envelope).await;
-        if is_postcard {
-            match encode_postcard_frame(&resp) {
-                Ok(frame) => {
-                    writer.write_all(&frame).await?;
-                    writer.flush().await?;
+            Incoming::V4(envelope) => {
+                if let PublicIpcRequest::Subscribe { since_seq } = envelope.request {
+                    return stream_snapshots(
+                        &mut reader,
+                        &mut writer,
+                        &daemon,
+                        since_seq,
+                        Wire::V4,
+                        is_postcard,
+                    )
+                    .await;
                 }
-                Err(e) => {
-                    let fallback = IpcResponse {
-                        protocol_version: PROTOCOL_VERSION,
-                        ok: false,
-                        idempotency_key: resp.idempotency_key,
-                        payload: IpcPayload::Error {
-                            code: "encode_error".into(),
-                            message: e,
-                        },
-                    };
-                    if let Ok(frame) = encode_postcard_frame(&fallback) {
-                        writer.write_all(&frame).await?;
-                        writer.flush().await?;
-                    }
-                }
+                let response = match gate.admit(&envelope, peer, &daemon).await {
+                    Ok(()) => daemon.dispatch_v4(*envelope).await,
+                    Err(refusal) => v4_error(
+                        envelope.idempotency_key,
+                        refusal.code,
+                        refusal.message.into(),
+                    ),
+                };
+                reply_v4(&mut writer, response, is_postcard).await?;
             }
-        } else {
-            let mut encoded = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-            encoded.push('\n');
-            writer.write_all(encoded.as_bytes()).await?;
-            writer.flush().await?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, HumanNonceCache, NonceRefusal};
+
+    const SECOND: u64 = 1_000_000_000;
+
+    #[test]
+    fn a_nonce_is_refused_until_its_time_to_live_ends() {
+        let mut cache = HumanNonceCache::new(Duration::from_secs(300), 4);
+        assert_eq!(cache.consume("a", 0), Ok(()));
+        assert_eq!(
+            cache.consume("a", 299 * SECOND),
+            Err(NonceRefusal::Replayed)
+        );
+        assert_eq!(cache.consume("a", 300 * SECOND), Ok(()));
+    }
+
+    #[test]
+    fn a_full_cache_refuses_new_nonces_and_keeps_the_live_ones() {
+        let mut cache = HumanNonceCache::new(Duration::from_secs(300), 2);
+        assert_eq!(cache.consume("a", 0), Ok(()));
+        assert_eq!(cache.consume("b", 100 * SECOND), Ok(()));
+        assert_eq!(cache.consume("c", 200 * SECOND), Err(NonceRefusal::Full));
+        assert_eq!(
+            cache.consume("a", 200 * SECOND),
+            Err(NonceRefusal::Replayed)
+        );
+        // `a` expired, so it gives its place to `c`. `b` stays.
+        assert_eq!(cache.consume("c", 300 * SECOND), Ok(()));
+        assert_eq!(
+            cache.consume("b", 300 * SECOND),
+            Err(NonceRefusal::Replayed)
+        );
+    }
 }

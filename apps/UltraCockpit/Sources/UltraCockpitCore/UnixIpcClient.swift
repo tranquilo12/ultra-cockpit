@@ -46,8 +46,172 @@ public enum UnixIpcPaths {
     }
 }
 
+// MARK: - IPC v4 responses
+
+private struct VariantKey: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+}
+
+/// One reason that the daemon gives to refuse a runtime.
+public struct AdmissionReasonView: Decodable, Equatable, Sendable {
+    /// The name of the reason, such as `CombinedRateExceeded`.
+    public let code: String
+    /// The values of the reason as text. Empty for a reason without values.
+    public let details: [String: String]
+
+    public init(from decoder: Decoder) throws {
+        if let code = try? decoder.singleValueContainer().decode(String.self) {
+            self.code = code
+            details = [:]
+            return
+        }
+        let container = try decoder.container(keyedBy: VariantKey.self)
+        guard container.allKeys.count == 1, let key = container.allKeys.first else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Invalid admission reason"))
+        }
+        code = key.stringValue
+        guard let fields = try? container.nestedContainer(keyedBy: VariantKey.self, forKey: key)
+        else {
+            details = ["message": Self.text(in: container, forKey: key)]
+            return
+        }
+        var values: [String: String] = [:]
+        for field in fields.allKeys {
+            values[field.stringValue] = Self.text(in: fields, forKey: field)
+        }
+        details = values
+    }
+
+    /// `?` for a value of another kind: one detail must not hide the whole refusal.
+    private static func text(
+        in container: KeyedDecodingContainer<VariantKey>, forKey key: VariantKey
+    ) -> String {
+        if let value = try? container.decode(String.self, forKey: key) { return value }
+        if let value = try? container.decode(Int64.self, forKey: key) { return String(value) }
+        if let value = try? container.decode(UInt64.self, forKey: key) { return String(value) }
+        if let value = try? container.decode(Bool.self, forKey: key) { return String(value) }
+        return "?"
+    }
+}
+
+public struct RuntimeAdmissionDecision: Decodable, Equatable, Sendable {
+    public let allowed: Bool
+    public let effective_tail_s: UInt64
+    public let proposed_reserved_mcu: Int64
+    public let combined_rate_mcu_h: Int64
+    public let remaining_rate_capacity_mcu_h: Int64
+    public let overrun_exposure_mcu: Int64
+    public let required_floor_mcu: Int64
+    public let projected_post_admission_mcu: Int64
+    public let projected_worst_case_after_overrun_mcu: Int64
+    public let reasons: [AdmissionReasonView]
+}
+
+public enum PublicIpcPayload: Decodable, Equatable, Sendable {
+    case pong(daemonPid: UInt32, daemonInstanceId: UInt64, ledgerVersion: Int64, protocolVersion: UInt32)
+    case snapshot(CockpitSnapshot)
+    case publicSnapshot(PublicSnapshot)
+    case approvalIssued(ApprovalSummaryView)
+    case runtimeAdmitted(leaseId: String, decision: RuntimeAdmissionDecision)
+    case runtimeRejected(decision: RuntimeAdmissionDecision)
+    case stopAccepted(outcome: KillOutcome, affectedLeaseIds: [String], outboxIds: [Int64])
+    case connectionReady(RuntimeConnectionView)
+    case searchResults([SearchHitView])
+    case ack(message: String)
+    case error(code: String, message: String)
+
+    private struct PongBody: Decodable {
+        let daemon_pid: UInt32
+        let daemon_instance_id: UInt64
+        let ledger_version: Int64
+        let protocol_version: UInt32
+    }
+
+    private struct AdmittedBody: Decodable {
+        let lease_id: String
+        let decision: RuntimeAdmissionDecision
+    }
+
+    private struct RejectedBody: Decodable {
+        let decision: RuntimeAdmissionDecision
+    }
+
+    private struct StopBody: Decodable {
+        let outcome: KillOutcome
+        let affected_lease_ids: [String]
+        let outbox_ids: [Int64]
+    }
+
+    private struct AckBody: Decodable {
+        let message: String
+    }
+
+    private struct ErrorBody: Decodable {
+        let code: String
+        let message: String
+    }
+
+    public init(from decoder: Decoder) throws {
+        func invalid(_ reason: String) -> DecodingError {
+            .dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: reason))
+        }
+        let container = try decoder.container(keyedBy: VariantKey.self)
+        guard container.allKeys.count == 1, let key = container.allKeys.first else {
+            throw invalid("Invalid response payload")
+        }
+        func body<T: Decodable>(_ type: T.Type) throws -> T {
+            try container.decode(type, forKey: key)
+        }
+        switch key.stringValue {
+        case "Pong":
+            let pong = try body(PongBody.self)
+            self = .pong(
+                daemonPid: pong.daemon_pid,
+                daemonInstanceId: pong.daemon_instance_id,
+                ledgerVersion: pong.ledger_version,
+                protocolVersion: pong.protocol_version
+            )
+        case "Snapshot": self = .snapshot(try body(CockpitSnapshot.self))
+        case "PublicSnapshot": self = .publicSnapshot(try body(PublicSnapshot.self))
+        case "ApprovalIssued": self = .approvalIssued(try body(ApprovalSummaryView.self))
+        case "RuntimeAdmitted":
+            let admitted = try body(AdmittedBody.self)
+            self = .runtimeAdmitted(leaseId: admitted.lease_id, decision: admitted.decision)
+        case "RuntimeRejected":
+            self = .runtimeRejected(decision: try body(RejectedBody.self).decision)
+        case "StopAccepted":
+            let stop = try body(StopBody.self)
+            self = .stopAccepted(
+                outcome: stop.outcome,
+                affectedLeaseIds: stop.affected_lease_ids,
+                outboxIds: stop.outbox_ids
+            )
+        case "ConnectionReady": self = .connectionReady(try body(RuntimeConnectionView.self))
+        case "SearchResults": self = .searchResults(try body([SearchHitView].self))
+        case "Ack": self = .ack(message: try body(AckBody.self).message)
+        case "Error":
+            let error = try body(ErrorBody.self)
+            self = .error(code: error.code, message: error.message)
+        default: throw invalid("Unknown response payload \(key.stringValue)")
+        }
+    }
+}
+
+public struct PublicIpcResponse: Decodable, Equatable, Sendable {
+    public let protocol_version: UInt32
+    public let ok: Bool
+    public let idempotency_key: String
+    public let payload: PublicIpcPayload
+}
+
 public final class UnixIpcClient: Sendable {
     public static let maxFrameBytes = 1_048_576
+    public static let protocolVersionV4: UInt32 = 4
+    public static let menubarCaller = "local.ultra-cockpit.menubar"
     public let socketPath: String
 
     public init(socketPath: String = UnixIpcPaths.defaultSocketPath) {
@@ -65,6 +229,45 @@ public final class UnixIpcClient: Sendable {
         try Self.writeAll(fd: fd, data: lineData)
         let responseLine = try Self.readJsonLine(fd: fd, maxBytes: Self.maxFrameBytes)
         return try JSONDecoder().decode(IpcResponse.self, from: responseLine)
+    }
+
+    /// Send one IPC v4 request. A human-gated request needs `humanAuth` for exactly this request.
+    public func sendCommandV4(
+        _ request: PublicIpcRequest,
+        idempotencyKey: String = UUID().uuidString.lowercased(),
+        caller: String = UnixIpcClient.menubarCaller,
+        humanAuth: HumanAuthProof? = nil,
+        timeoutSec: Double = 5.0
+    ) throws -> PublicIpcResponse {
+        let fd = try Self.connectSocket(path: socketPath, timeoutSec: timeoutSec)
+        defer { Darwin.close(fd) }
+
+        let line = try Self.lineV4(
+            request, idempotencyKey: idempotencyKey, caller: caller, humanAuth: humanAuth)
+        try Self.writeAll(fd: fd, data: line)
+        let responseLine = try Self.readJsonLine(fd: fd, maxBytes: Self.maxFrameBytes)
+        return try JSONDecoder().decode(PublicIpcResponse.self, from: responseLine)
+    }
+
+    /// One v4 envelope as a JSON line, with the newline.
+    fileprivate static func lineV4(
+        _ request: PublicIpcRequest,
+        idempotencyKey: String,
+        caller: String,
+        humanAuth: HumanAuthProof?
+    ) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var line = try encoder.encode(
+            PublicIpcEnvelope(
+                protocol_version: protocolVersionV4,
+                idempotency_key: idempotencyKey,
+                caller: caller,
+                human_auth: humanAuth,
+                request: request
+            ))
+        line.append(0x0A) // '\n'
+        return line
     }
 
     public static func connectSocket(path: String, timeoutSec: Double?) throws -> Int32 {
@@ -194,16 +397,83 @@ public final class UnixPushSubscriber: @unchecked Sendable {
 
     private let onSnapshot: @Sendable (CockpitSnapshot) -> Void
     private let onDisconnected: @Sendable (String?) -> Void
+    private let speaksV4: Bool
 
-    public init(
+    public convenience init(
         socketPath: String = UnixIpcPaths.defaultSocketPath,
         onSnapshot: @escaping @Sendable (CockpitSnapshot) -> Void,
         onDisconnected: @escaping @Sendable (String?) -> Void
     ) {
+        self.init(
+            socketPath: socketPath, speaksV4: false,
+            onSnapshot: onSnapshot, onDisconnected: onDisconnected)
+    }
+
+    /// The same push stream over IPC v4.
+    public static func v4(
+        socketPath: String = UnixIpcPaths.defaultSocketPath,
+        onSnapshot: @escaping @Sendable (CockpitSnapshot) -> Void,
+        onDisconnected: @escaping @Sendable (String?) -> Void
+    ) -> UnixPushSubscriber {
+        UnixPushSubscriber(
+            socketPath: socketPath, speaksV4: true,
+            onSnapshot: onSnapshot, onDisconnected: onDisconnected)
+    }
+
+    private init(
+        socketPath: String,
+        speaksV4: Bool,
+        onSnapshot: @escaping @Sendable (CockpitSnapshot) -> Void,
+        onDisconnected: @escaping @Sendable (String?) -> Void
+    ) {
         self.socketPath = socketPath
+        self.speaksV4 = speaksV4
         self.onSnapshot = onSnapshot
         self.onDisconnected = onDisconnected
         self.queue.setSpecific(key: queueKey, value: 1)
+    }
+
+    private func subscribeLine() throws -> Data {
+        let key = "sub-\(UUID().uuidString.lowercased())"
+        if speaksV4 {
+            return try UnixIpcClient.lineV4(
+                .subscribe(SubscribeRequest(since_seq: 0)),
+                idempotencyKey: key,
+                caller: UnixIpcClient.menubarCaller,
+                humanAuth: nil
+            )
+        }
+        var line = try encoder.encode(
+            IpcEnvelope(idempotencyKey: key, request: .subscribe(sinceSeq: 0)))
+        line.append(0x0A)
+        return line
+    }
+
+    private enum LineEvent {
+        case snapshot(CockpitSnapshot)
+        case refusal(String)
+        case other
+    }
+
+    private func event(from line: Data) throws -> LineEvent {
+        if speaksV4 {
+            let response = try decoder.decode(PublicIpcResponse.self, from: line)
+            if response.ok, case .snapshot(let snapshot) = response.payload {
+                return .snapshot(snapshot)
+            }
+            if !response.ok, case .error(_, let message) = response.payload {
+                return .refusal(message)
+            }
+        } else {
+            let response = try decoder.decode(IpcResponse.self, from: line)
+            if response.ok, case .snapshot(let snapshot) = response.payload {
+                return .snapshot(snapshot)
+            }
+            if !response.ok, case .error(_, let message) = response.payload {
+                return .refusal(message)
+            }
+        }
+        return .other
     }
 
     deinit {
@@ -265,13 +535,7 @@ public final class UnixPushSubscriber: @unchecked Sendable {
 
         // Send Subscribe while socket is still blocking so initial handshake writes completely.
         do {
-            let env = IpcEnvelope(
-                idempotencyKey: "sub-\(UUID().uuidString.lowercased())",
-                request: .subscribe(sinceSeq: 0)
-            )
-            var reqData = try encoder.encode(env)
-            reqData.append(0x0A)
-            try UnixIpcClient.writeAll(fd: fd, data: reqData)
+            try UnixIpcClient.writeAll(fd: fd, data: subscribeLine())
         } catch {
             Darwin.close(fd)
             onDisconnected(error.localizedDescription)
@@ -341,16 +605,18 @@ public final class UnixPushSubscriber: @unchecked Sendable {
             if nlIndex > readOffset {
                 let lineSlice = pending[readOffset..<nlIndex]
                 do {
-                    let resp = try decoder.decode(IpcResponse.self, from: lineSlice)
-                    if resp.ok, case .snapshot(let snap) = resp.payload {
+                    switch try event(from: lineSlice) {
+                    case .snapshot(let snap):
                         lastSeq = snap.snapshotSeq
                         backoffMs = 250
                         onSnapshot(snap)
                         if stopped { return false }
-                    } else if !resp.ok, case .error(_, let msg) = resp.payload {
+                    case .refusal(let msg):
                         readOffset = nlIndex + 1
                         failAndReconnect(msg)
                         return false
+                    case .other:
+                        break
                     }
                 } catch {
                     readOffset = nlIndex + 1

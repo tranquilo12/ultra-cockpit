@@ -16,6 +16,7 @@ pub mod lock;
 pub mod mcp;
 mod monitor;
 pub mod orchestrator;
+pub mod peer_auth;
 pub mod power;
 pub mod pwa;
 pub mod reaper;

@@ -2,7 +2,9 @@
 //!
 //! Architecture:
 //! - Fast `<2 ms` startup: links ZERO HTTP server (`axum`/`hyper`) dependencies.
-//! - Mutations flow strictly to `ultra-daemon` over private Unix-domain socket IPC (`0700` dir).
+//! - Mutations flow strictly to `ultra-daemon` over private Unix-domain socket IPC (`0700` dir)
+//!   with IPC v4. Only `record-balance` stays on v3, because v4 has no manual balance note.
+//! - The CLI sends no human-gated request: that needs the menu bar app and Touch ID.
 //! - Explicit `--offline-ro` diagnostic mode reads `cockpit.db` strictly in `SQLITE_OPEN_READ_ONLY`.
 //! - `ultra demo` runs the verified offline acceptance proof (rejected unsafe leases + recovered
 //!   interrupted shutdown across a simulated macOS sleep gap).
@@ -14,16 +16,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use ultra_contract::{
-    AccountProfileView, CockpitSnapshot, ColabAuth, GateStatus, IPC_MAGIC, IpcEnvelope, IpcPayload,
-    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, decode_postcard_payload,
-    encode_postcard_frame,
+    AccountProfileView, CockpitSnapshot, GateStatus, IPC_MAGIC, IpcEnvelope, IpcRequest,
+    IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeLeaseRequest,
+    decode_postcard_payload, encode_postcard_frame,
     shm::{StatusShmCopy, StatusShmReader},
 };
 use ultra_domain::{
     Accelerator, AdmissionPolicy, BenchReceipt, LeaseState, MicroUsd, MilliCu, Seconds,
-    verified_rev21_plan,
+    SleepPolicy, WorkloadProfile, verified_rev21_plan,
 };
 use ultra_engine::{ClockSample, CockpitEngine, SleepDetection};
 use ultra_gates::{run_host_doctor, synthetic_doctor_report};
@@ -34,6 +37,32 @@ use uuid::Uuid;
 // depend on `ultra-control`, which would add its HTTP stack to this binary.
 #[path = "../../ultra-control/src/lock.rs"]
 mod lock;
+
+/// `codesign` takes the signing identifier of a program from this section. The daemon permits
+/// only `local.ultra-cockpit.cli`, and without the section the identifier is the file name.
+#[cfg(target_os = "macos")]
+mod info_plist {
+    const TEXT: &str = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<plist version="1.0"><dict>"#,
+        "<key>CFBundleIdentifier</key><string>local.ultra-cockpit.cli</string>",
+        "<key>CFBundleName</key><string>ultra</string>",
+        "</dict></plist>"
+    );
+
+    #[used]
+    // SAFETY: the linker only copies these bytes into a section that no code reads or runs.
+    #[unsafe(link_section = "__TEXT,__info_plist")]
+    static SECTION: [u8; TEXT.len()] = {
+        let mut bytes = [0u8; TEXT.len()];
+        bytes.copy_from_slice(TEXT.as_bytes());
+        bytes
+    };
+}
+
+const APPROVAL_IN_APP: &str = "This command needs your approval in the Ultra Cockpit menu bar app \
+(local.ultra-cockpit.menubar) with Touch ID or your login password. The ultra CLI cannot approve \
+it. Nothing was sent to the daemon.";
 
 #[derive(Parser)]
 #[command(
@@ -79,13 +108,47 @@ enum Commands {
         #[arg(long)]
         offline_ro: bool,
     },
-    /// Runtime control is disabled in Release 1.
-    Kill {
+    /// Stop the runtimes that you name. A stop needs no approval.
+    Stop(StopArgs),
+    /// The same as `stop`.
+    Kill(StopArgs),
+    /// Close local connections to a runtime. The runtime keeps running.
+    Disconnect {
         #[arg(long)]
-        lease_id: Option<String>,
-        #[arg(long, default_value = "CLI operator kill")]
-        reason: String,
+        lease_id: String,
+        /// Close only this connection.
+        #[arg(long)]
+        connection_id: Option<String>,
     },
+    /// Request a runtime from `ultra-daemon`.
+    Runtime {
+        #[command(subcommand)]
+        action: RuntimeAction,
+    },
+    /// Run one clock reconcile step in `ultra-daemon`.
+    Reconcile,
+    /// Read the Colab accounts again.
+    RefreshColab {
+        /// Target account alias, short code, or profile ID (default: all accounts).
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// The same as `account set-agy`.
+    SetActiveAgy {
+        /// Account alias, short code, or profile ID.
+        account: String,
+    },
+    /// Needs the menu bar app and Touch ID.
+    #[command(aliases = ["approve-runtime", "approve-calibration"])]
+    Approve(Ignored),
+    /// Needs the menu bar app and Touch ID.
+    StartCalibration(Ignored),
+    /// Needs the menu bar app and Touch ID.
+    ClearReconciliation(Ignored),
+    /// Needs the menu bar app and Touch ID.
+    ConfirmAmbiguousAbsent(Ignored),
+    /// Needs the menu bar app and Touch ID.
+    ClearUnresolvedHold(Ignored),
     /// Trigger an immediate live telemetry sync inside `ultra-daemon` and print updated status.
     Sync {
         #[arg(long)]
@@ -139,43 +202,126 @@ enum Commands {
     Demo,
 }
 
+/// Arguments of a command that the CLI cannot run. They are accepted, so that the person gets
+/// the reason and not a parse error.
 #[derive(clap::Args)]
-struct AccountAddArgs {
-    /// Human-readable nickname (e.g. Personal, LSC).
-    alias: String,
-    /// Stable lowercase profile ID (default: derived from alias).
+struct Ignored {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    _rest: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct StopArgs {
+    /// Lease to stop. Repeat the flag to stop more leases.
+    #[arg(
+        long = "lease-id",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    lease_ids: Vec<String>,
+    /// Stop all runtimes. Name each lease that you confirm with --confirm-ids.
+    #[arg(long, requires = "confirm_ids")]
+    all: bool,
+    /// Lease IDs from `ultra status`, separated by commas.
+    #[arg(long, value_delimiter = ',', requires = "all")]
+    confirm_ids: Vec<String>,
+    #[arg(long, default_value = "CLI operator stop")]
+    reason: String,
+}
+
+impl StopArgs {
+    /// The request holds only IDs that the person typed.
+    fn into_request(self) -> Result<PublicIpcRequest, String> {
+        let Self {
+            lease_ids,
+            all,
+            confirm_ids,
+            reason,
+        } = self;
+        let ids = if all { &confirm_ids } else { &lease_ids };
+        if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
+            return Err("A lease ID is empty. Copy the IDs from `ultra status`.".into());
+        }
+        Ok(if all {
+            PublicIpcRequest::StopAllConfirmed {
+                expected_lease_ids: confirm_ids,
+                reason,
+            }
+        } else {
+            PublicIpcRequest::StopSelected { lease_ids, reason }
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum RuntimeAction {
+    /// Request one runtime. A production runtime needs an approval ID from the menu bar app.
+    Request(Box<RuntimeRequestArgs>),
+}
+
+#[derive(clap::Args)]
+struct RuntimeRequestArgs {
+    /// Account profile ID.
     #[arg(long)]
-    id: Option<String>,
-    /// Short 1-6 character uppercase code (e.g. PER, LSC).
+    profile: String,
     #[arg(long)]
-    short: Option<String>,
-    /// Colab credential mode: oauth or adc.
-    #[arg(long, default_value = "oauth")]
-    auth: String,
-    /// Dedicated macOS Keychain service name (default: ultra-cockpit.colab).
+    owner: String,
+    /// Exact provider text, such as VARIANT_GPU/L4/SHAPE_STANDARD.
     #[arg(long)]
-    keychain_service: Option<String>,
-    /// Dedicated macOS Keychain account name (default: <profile_id>).
+    hardware_key: String,
     #[arg(long)]
-    keychain_account: Option<String>,
-    /// Dedicated GCP project ID for Colab v1beta inventory and BigQuery billing.
+    workload: WorkloadArg,
+    #[arg(long, default_value = "stop-on-sleep")]
+    sleep_policy: SleepPolicyArg,
+    /// Time to live, in seconds.
     #[arg(long)]
-    gcp_project: Option<String>,
-    /// Dedicated BigQuery billing export table FQN.
+    ttl: u64,
+    /// Teardown time after the deadline, in seconds.
     #[arg(long)]
-    bq_table: Option<String>,
-    /// Dedicated named gcloud configuration (e.g. lsc).
+    tail: Option<u64>,
     #[arg(long)]
-    gcloud_config: Option<String>,
-    /// Dedicated ADC JSON file path for this account.
+    job_label: String,
     #[arg(long)]
-    adc_path: Option<String>,
-    /// Disable this account instead of polling it.
-    #[arg(long)]
-    disabled: bool,
-    /// Immediately run the interactive OAuth sign-in flow for this account's Keychain slot.
-    #[arg(long)]
-    auth_now: bool,
+    approval_id: Option<String>,
+}
+
+/// Each workload that `RequestRuntime` accepts. A calibration starts in the menu bar app.
+#[derive(Clone, Copy, ValueEnum)]
+enum WorkloadArg {
+    AccountMonitor,
+    InteractiveCompute,
+    SupervisedExecution,
+    UnattendedExecution,
+    ExternalStorage,
+    AgentExecution,
+}
+
+impl From<WorkloadArg> for WorkloadProfile {
+    fn from(value: WorkloadArg) -> Self {
+        match value {
+            WorkloadArg::AccountMonitor => Self::AccountMonitor,
+            WorkloadArg::InteractiveCompute => Self::InteractiveCompute,
+            WorkloadArg::SupervisedExecution => Self::SupervisedExecution,
+            WorkloadArg::UnattendedExecution => Self::UnattendedExecution,
+            WorkloadArg::ExternalStorage => Self::ExternalStorage,
+            WorkloadArg::AgentExecution => Self::AgentExecution,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SleepPolicyArg {
+    StopOnSleep,
+    KeepRunning,
+}
+
+impl From<SleepPolicyArg> for SleepPolicy {
+    fn from(value: SleepPolicyArg) -> Self {
+        match value {
+            SleepPolicyArg::StopOnSleep => Self::StopOnSleep,
+            SleepPolicyArg::KeepRunning => Self::KeepRunning,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -187,8 +333,8 @@ enum AccountAction {
         #[arg(long)]
         json: bool,
     },
-    /// Add or update a subscription account profile (isolated Keychain slot & GCP config).
-    Add(Box<AccountAddArgs>),
+    /// Add or update an account profile. Needs the menu bar app and Touch ID.
+    Add(Ignored),
     /// Sign into a specific account's isolated macOS Keychain slot without touching other accounts.
     Auth {
         /// Account alias, short code, or profile ID (e.g. LSC, Personal, lsc, per).
@@ -231,7 +377,13 @@ fn now_wall_s() -> i64 {
         .unwrap_or(0)
 }
 
-fn read_ipc_frame(stream: &mut UnixStream) -> Result<IpcResponse, String> {
+/// One response of the daemon. It answers a frame that it cannot read with a JSON line.
+enum Reply {
+    Postcard(Vec<u8>),
+    Json(Vec<u8>),
+}
+
+fn read_ipc_frame(stream: &mut UnixStream) -> Result<Reply, String> {
     let mut first2 = [0u8; 2];
     stream
         .read_exact(&mut first2)
@@ -245,7 +397,7 @@ fn read_ipc_frame(stream: &mut UnixStream) -> Result<IpcResponse, String> {
         }
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
-        decode_postcard_payload::<IpcResponse>(&payload)
+        Ok(Reply::Postcard(payload))
     } else {
         let mut line = Vec::with_capacity(512);
         line.extend_from_slice(&first2);
@@ -267,41 +419,148 @@ fn read_ipc_frame(stream: &mut UnixStream) -> Result<IpcResponse, String> {
                 }
             }
         }
-        serde_json::from_slice(&line).map_err(|e| format!("invalid daemon response: {e}"))
+        Ok(Reply::Json(line))
     }
 }
 
-fn send_ipc_with_timeout(
-    sock: &Path,
-    request: IpcRequest,
-    timeout: Duration,
-) -> Result<IpcResponse, String> {
+/// Send one frame and read one response.
+fn exchange(sock: &Path, frame: &[u8], timeout: Duration) -> Result<Reply, String> {
     let mut stream = UnixStream::connect(sock)
         .map_err(|e| format!("cannot connect to ultra-daemon at {}: {e}", sock.display()))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let env = IpcEnvelope {
+    stream.write_all(frame).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    read_ipc_frame(&mut stream)
+}
+
+const SHORT: Duration = Duration::from_secs(5);
+/// For requests that wait for Google.
+const PROVIDER: Duration = Duration::from_secs(30);
+
+/// Send one IPC v4 request. The CLI never attaches a proof of approval.
+fn send_v4(
+    sock: &Path,
+    request: PublicIpcRequest,
+    timeout: Duration,
+) -> Result<PublicIpcResponse, String> {
+    let envelope = PublicIpcEnvelope {
+        protocol_version: PROTOCOL_VERSION_V4,
+        idempotency_key: format!("cli-{}", Uuid::new_v4()),
+        caller: "ultra-cli".to_string(),
+        human_auth: None,
+        request,
+    };
+    let payload = match exchange(sock, &encode_postcard_frame(&envelope)?, timeout)? {
+        Reply::Postcard(payload) => payload,
+        Reply::Json(line) => {
+            return Err(format!(
+                "ultra-daemon refused the frame: {}",
+                String::from_utf8_lossy(&line).trim()
+            ));
+        }
+    };
+    // The protocol version is the first field of a response.
+    if payload.first().copied() != u8::try_from(PROTOCOL_VERSION_V4).ok() {
+        return Err("ultra-daemon does not speak IPC v4. Install the matching release.".into());
+    }
+    decode_postcard_payload(&payload)
+}
+
+/// IPC v3, only for the manual balance note, which v4 does not have.
+fn send_v3(sock: &Path, request: IpcRequest) -> Result<IpcResponse, String> {
+    let envelope = IpcEnvelope {
         protocol_version: PROTOCOL_VERSION,
         idempotency_key: format!("cli-{}", Uuid::new_v4()),
         caller: "ultra-cli".to_string(),
         request,
     };
-    let frame = encode_postcard_frame(&env)?;
-    stream.write_all(&frame).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-    read_ipc_frame(&mut stream)
+    match exchange(sock, &encode_postcard_frame(&envelope)?, SHORT)? {
+        Reply::Postcard(payload) => decode_postcard_payload(&payload),
+        Reply::Json(line) => {
+            serde_json::from_slice(&line).map_err(|e| format!("invalid daemon response: {e}"))
+        }
+    }
 }
 
-fn send_ipc(sock: &Path, request: IpcRequest) -> Result<IpcResponse, String> {
-    send_ipc_with_timeout(sock, request, Duration::from_secs(5))
+/// What the person can do about a refusal of the socket server.
+fn refusal_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "peer_not_trusted" => Some(
+            "This `ultra` program is not a signed release. The daemon accepts signed requests \
+             only from local.ultra-cockpit.cli of team G79P94VFF2.",
+        ),
+        "menubar_required" | "human_auth_required" => Some(APPROVAL_IN_APP),
+        _ => None,
+    }
+}
+
+/// Explain a refused request and end with status 1.
+fn exit_refused(response: &PublicIpcResponse) -> ! {
+    match &response.payload {
+        PublicIpcPayload::Error { code, message } => {
+            eprintln!("ultra: {code}: {message}");
+            if let Some(hint) = refusal_hint(code) {
+                eprintln!("{hint}");
+            }
+        }
+        other => eprintln!("ultra: the daemon refused the request: {other:?}"),
+    }
+    std::process::exit(1);
+}
+
+/// Send a request and print its response. End with status 1 if the daemon refused it.
+fn send_and_print(
+    sock: &Path,
+    request: PublicIpcRequest,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = send_v4(sock, request, timeout)?;
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    if !response.ok {
+        exit_refused(&response);
+    }
+    Ok(())
+}
+
+/// Send a request that answers with a snapshot. End with status 1 on each other answer.
+fn send_for_snapshot(
+    sock: &Path,
+    request: PublicIpcRequest,
+    timeout: Duration,
+) -> Result<CockpitSnapshot, String> {
+    match send_v4(sock, request, timeout)? {
+        PublicIpcResponse {
+            ok: true,
+            payload: PublicIpcPayload::Snapshot(snapshot),
+            ..
+        } => Ok(Arc::unwrap_or_clone(snapshot)),
+        other => exit_refused(&other),
+    }
+}
+
+fn set_active_agy(sock: &Path, db: &Path, account: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = resolve_account_profile(sock, db, account)?;
+    send_for_snapshot(
+        sock,
+        PublicIpcRequest::SetActiveAgyAccount {
+            profile_id: profile.profile_id,
+        },
+        SHORT,
+    )?;
+    println!(
+        "Active agy CLI account set to '{}' ({}). Inactive account's cached snapshot preserved.",
+        profile.alias, profile.short_code
+    );
+    Ok(())
 }
 
 fn fetch_snapshot(sock: &Path, db: &Path, offline_ro: bool) -> Result<CockpitSnapshot, String> {
     if !offline_ro {
-        match send_ipc(sock, IpcRequest::GetSnapshot) {
-            Ok(IpcResponse {
+        match send_v4(sock, PublicIpcRequest::GetSnapshot, SHORT) {
+            Ok(PublicIpcResponse {
                 ok: true,
-                payload: IpcPayload::Snapshot(s),
+                payload: PublicIpcPayload::Snapshot(s),
                 ..
             }) => return Ok(Arc::unwrap_or_clone(s)),
             Ok(resp) => return Err(format!("daemon rejected snapshot request: {resp:?}")),
@@ -466,30 +725,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        Commands::Kill { lease_id, reason } => {
-            let resp = send_ipc(&sock, IpcRequest::RequestStop { lease_id, reason })?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if !resp.ok {
-                std::process::exit(1);
-            }
+        Commands::Stop(args) | Commands::Kill(args) => {
+            send_and_print(&sock, args.into_request()?, SHORT)?;
+        }
+        Commands::Disconnect {
+            lease_id,
+            connection_id,
+        } => {
+            send_and_print(
+                &sock,
+                PublicIpcRequest::Disconnect {
+                    lease_id,
+                    connection_id,
+                },
+                SHORT,
+            )?;
+        }
+        Commands::Runtime {
+            action: RuntimeAction::Request(args),
+        } => {
+            let request = PublicIpcRequest::RequestRuntime(RuntimeLeaseRequest {
+                profile_id: args.profile,
+                owner_id: args.owner,
+                hardware_key: args.hardware_key,
+                workload: args.workload.into(),
+                sleep_policy: args.sleep_policy.into(),
+                ttl_s: Seconds(args.ttl),
+                tail_s: args.tail.map(Seconds),
+                job_label: args.job_label,
+                approval_id: args.approval_id,
+                replacing_lease_id: None,
+            });
+            send_and_print(&sock, request, PROVIDER)?;
+        }
+        Commands::Reconcile => {
+            send_and_print(&sock, PublicIpcRequest::TriggerReconcile, SHORT)?;
+        }
+        Commands::RefreshColab { account } => {
+            let request = match account {
+                Some(ref raw) => PublicIpcRequest::RefreshColabAccount {
+                    profile_id: resolve_account_id(&sock, &db, raw)?,
+                },
+                None => PublicIpcRequest::RefreshColab,
+            };
+            let snap = send_for_snapshot(&sock, request, PROVIDER)?;
+            print_status_summary(&snap);
+        }
+        Commands::SetActiveAgy { account } => set_active_agy(&sock, &db, &account)?,
+        Commands::Approve(_)
+        | Commands::StartCalibration(_)
+        | Commands::ClearReconciliation(_)
+        | Commands::ConfirmAmbiguousAbsent(_)
+        | Commands::ClearUnresolvedHold(_) => {
+            eprintln!("ultra: {APPROVAL_IN_APP}");
+            std::process::exit(1);
         }
         Commands::Sync { json } => {
-            let resp = send_ipc_with_timeout(
-                &sock,
-                IpcRequest::SyncTelemetryWait,
-                Duration::from_secs(25),
-            )?;
-            let snap = match resp {
-                IpcResponse {
-                    ok: true,
-                    payload: IpcPayload::Snapshot(s),
-                    ..
-                } => Arc::unwrap_or_clone(s),
-                other => {
-                    eprintln!("{}", serde_json::to_string_pretty(&other)?);
-                    std::process::exit(1);
-                }
-            };
+            let snap = send_for_snapshot(&sock, PublicIpcRequest::SyncTelemetryWait, PROVIDER)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {
@@ -497,37 +789,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Probe { json } => {
-            let resp = send_ipc(&sock, IpcRequest::RunLocalProbes)?;
-            match resp {
-                IpcResponse {
-                    ok: true,
-                    payload: IpcPayload::Snapshot(snap),
-                    ..
-                } => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
+            let snap = send_for_snapshot(&sock, PublicIpcRequest::RunLocalProbes, SHORT)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "PROBES  ·  Mac loopback: {}  ·  Coding: {}",
+                    snap.mac_binding_status, snap.allowances.coding_window_label
+                );
+                for gid in ["G9", "G10", "G12"] {
+                    if let Some(g) = snap.gates.iter().find(|g| g.gate_id == gid) {
                         println!(
-                            "PROBES  ·  Mac loopback: {}  ·  Coding: {}",
-                            snap.mac_binding_status, snap.allowances.coding_window_label
+                            "  [{:<7}] {:<4}  {}  ({} · {})",
+                            g.status.as_str(),
+                            g.gate_id,
+                            g.evidence_summary,
+                            g.detail,
+                            g.age_label
                         );
-                        for gid in ["G9", "G10", "G12"] {
-                            if let Some(g) = snap.gates.iter().find(|g| g.gate_id == gid) {
-                                println!(
-                                    "  [{:<7}] {:<4}  {}  ({} · {})",
-                                    g.status.as_str(),
-                                    g.gate_id,
-                                    g.evidence_summary,
-                                    g.detail,
-                                    g.age_label
-                                );
-                            }
-                        }
                     }
-                }
-                other => {
-                    eprintln!("{}", serde_json::to_string_pretty(&other)?);
-                    std::process::exit(1);
                 }
             }
         }
@@ -544,7 +824,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let balance_mcu = MilliCu((cu * 1_000.0).round() as i64);
-            let resp = send_ipc(
+            let resp = send_v3(
                 &sock,
                 IpcRequest::RecordBalanceRefresh {
                     account_id,
@@ -564,19 +844,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             music,
             note,
         } => {
-            let resp = send_ipc(
-                &sock,
-                IpcRequest::RecordFlowUsage {
-                    owner_id: owner,
-                    video_delta: video,
-                    music_delta: music,
-                    note,
-                },
-            )?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if !resp.ok {
-                std::process::exit(1);
-            }
+            let request = PublicIpcRequest::RecordFlowUsage {
+                owner_id: owner,
+                video_delta: video,
+                music_delta: music,
+                note,
+            };
+            send_and_print(&sock, request, SHORT)?;
         }
         Commands::RecordGcp {
             owner,
@@ -593,20 +867,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let cost_uusd = MicroUsd((usd * 1_000_000.0).round() as i64);
-            let resp = send_ipc(
-                &sock,
-                IpcRequest::RecordGcpSpend {
-                    account_id,
-                    owner_id: owner,
-                    project_id,
-                    route,
-                    cost_uusd,
-                },
-            )?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if !resp.ok {
-                std::process::exit(1);
-            }
+            let request = PublicIpcRequest::RecordGcpSpend {
+                account_id,
+                owner_id: owner,
+                project_id,
+                route,
+                cost_uusd,
+            };
+            send_and_print(&sock, request, SHORT)?;
         }
         Commands::Account { action } => {
             handle_account_command(&sock, &db, action)?;
@@ -777,6 +1045,9 @@ fn print_status_summary(snap: &CockpitSnapshot) {
         "ADMISSION   {:?}   {}   (Ledger age {}s)",
         snap.admission_state, snap.admission_reason, snap.ledger_age_s
     );
+    if let Some(alert) = &snap.stop_worker_alert {
+        println!("ATTENTION   {alert}");
+    }
     println!(
         "Mac: {}  |  Colab socket evidence: {:?}",
         snap.mac_binding_status, snap.colab_socket_evidence
@@ -960,6 +1231,106 @@ fn print_status_summary(snap: &CockpitSnapshot) {
             );
         }
     }
+    print_runtime_control(snap);
+}
+
+/// The Release 2.0 views. Each section shows only when the daemon sends data for it.
+fn print_runtime_control(snap: &CockpitSnapshot) {
+    if !snap.runtime_leases.is_empty() {
+        println!("Runtimes ({}):", snap.runtime_leases.len());
+        for lease in &snap.runtime_leases {
+            println!(
+                "  {}  {:?}  {}/{}  {}  reserved {} CU  ttl {} s{}{}",
+                lease.lease_id,
+                lease.state,
+                lease.profile_id,
+                lease.owner_id,
+                lease.hardware_key,
+                lease.reserved_mcu.format_cu(),
+                lease.ttl_s.0,
+                if lease.stop_requested_wall_s.is_some() {
+                    "  stop requested"
+                } else {
+                    ""
+                },
+                if lease.quarantined {
+                    "  quarantined"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    if !snap.stop_timelines.is_empty() {
+        println!("Stops ({}):", snap.stop_timelines.len());
+        for stop in &snap.stop_timelines {
+            let stages: Vec<String> = stop
+                .events
+                .iter()
+                .map(|event| format!("{:?}", event.stage))
+                .collect();
+            println!(
+                "  {}  {}  (attempts {}){}{}{}",
+                stop.lease_id,
+                stages.join(" > "),
+                stop.attempts,
+                if stop.provider_acceptance_not_observed {
+                    "  provider acceptance not observed"
+                } else {
+                    ""
+                },
+                stop.cooldown_remaining_s
+                    .map(|s| format!("  cooldown {s} s"))
+                    .unwrap_or_default(),
+                if stop.manual_action_required {
+                    "  MANUAL ACTION REQUIRED"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    if !snap.hardware_catalog.is_empty() {
+        println!("Hardware ({}):", snap.hardware_catalog.len());
+        for item in &snap.hardware_catalog {
+            println!(
+                "  {:<40} {:<14} {}",
+                item.hardware_key,
+                if item.allocatable {
+                    "allocatable"
+                } else if item.eligible {
+                    "eligible"
+                } else {
+                    "not eligible"
+                },
+                item.calibrated_rate_mcu_h.map_or_else(
+                    || "rate not calibrated".into(),
+                    |rate| format!("{} CU/h", rate.format_cu())
+                )
+            );
+        }
+    }
+    if !snap.pending_approvals.is_empty() {
+        println!("Approvals ({}):", snap.pending_approvals.len());
+        for approval in &snap.pending_approvals {
+            println!(
+                "  {}  {:?}  {}/{}  {}  ttl {} s  {} CU  expires in {} s{}",
+                approval.approval_id,
+                approval.kind,
+                approval.profile_id,
+                approval.owner_id,
+                approval.hardware_key,
+                approval.max_ttl_s.0,
+                approval.max_reservation_mcu.format_cu(),
+                approval.expires_wall_s.saturating_sub(now_wall_s()).max(0),
+                approval
+                    .consumed_by_lease_id
+                    .as_deref()
+                    .map(|lease| format!("  used by {lease}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
 }
 
 fn print_shm_status_summary(copy: &StatusShmCopy) {
@@ -1018,41 +1389,6 @@ fn print_shm_status_summary(copy: &StatusShmCopy) {
         if !parts.is_empty() {
             println!("Accounts: {}", parts.join("  |  "));
         }
-    }
-}
-
-fn slugify_profile_id(alias: &str) -> String {
-    let mut out = String::new();
-    for ch in alias.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.len() > 32 {
-        out.truncate(32);
-    }
-    out
-}
-
-fn derive_short_code(alias: &str) -> String {
-    let mut code = String::new();
-    for ch in alias.chars() {
-        if ch.is_ascii_alphanumeric() {
-            code.push(ch.to_ascii_uppercase());
-            if code.len() == 3 {
-                break;
-            }
-        }
-    }
-    if code.is_empty() {
-        "ACC".into()
-    } else {
-        code
     }
 }
 
@@ -1204,92 +1540,23 @@ fn handle_account_command(
                 }
             }
         }
-        AccountAction::Add(args) => {
-            let AccountAddArgs {
-                alias,
-                id,
-                short,
-                auth,
-                keychain_service,
-                keychain_account,
-                gcp_project,
-                bq_table,
-                gcloud_config,
-                adc_path,
-                disabled,
-                auth_now,
-            } = *args;
-            let profile_id = id.unwrap_or_else(|| slugify_profile_id(&alias));
-            if profile_id.is_empty() {
-                return Err("Could not derive a valid profile_id from alias".into());
-            }
-            let short_code = short.unwrap_or_else(|| derive_short_code(&alias));
-            let colab_auth = match auth.to_ascii_lowercase().as_str() {
-                "oauth" | "oauth2" => ColabAuth::Oauth,
-                "adc" => ColabAuth::Adc,
-                other => return Err(format!("Invalid --auth value '{other}' (expected oauth or adc)").into()),
-            };
-            let kc_service = keychain_service.unwrap_or_else(|| {
-                if profile_id == "per" {
-                    "google-colab-cli".into()
-                } else {
-                    "ultra-cockpit.colab".into()
-                }
-            });
-            let kc_account = keychain_account.unwrap_or_else(|| {
-                if profile_id == "per" && kc_service == "google-colab-cli" {
-                    "oauth_token".into()
-                } else {
-                    profile_id.clone()
-                }
-            });
-            let resp = send_ipc(
-                sock,
-                IpcRequest::UpsertAccount {
-                    profile_id: profile_id.clone(),
-                    alias: alias.clone(),
-                    short_code: short_code.clone(),
-                    colab_auth,
-                    keychain_service: kc_service.clone(),
-                    keychain_account: kc_account.clone(),
-                    gcp_project_id: gcp_project,
-                    bq_billing_table: bq_table,
-                    gcloud_config,
-                    adc_credentials_path: adc_path,
-                    enabled: !disabled,
-                },
-            )?;
-            if !resp.ok {
-                eprintln!("{}", serde_json::to_string_pretty(&resp)?);
-                std::process::exit(1);
-            }
-            println!(
-                "Saved account '{}' ({}, id={}) using Keychain {}/{}.",
-                alias, short_code, profile_id, kc_service, kc_account
-            );
-            if auth_now {
-                let profile = resolve_account_profile(sock, db, &profile_id)?;
-                run_interactive_colab_auth(&profile)?;
-                let _ = send_ipc_with_timeout(
-                    sock,
-                    IpcRequest::RefreshColabAccount { profile_id },
-                    Duration::from_secs(25),
-                );
-            }
+        AccountAction::Add(_) => {
+            eprintln!("ultra: {APPROVAL_IN_APP}");
+            std::process::exit(1);
         }
         AccountAction::Auth { account } => {
             let profile = resolve_account_profile(sock, db, &account)?;
             run_interactive_colab_auth(&profile)?;
-            match send_ipc_with_timeout(
+            match send_v4(
                 sock,
-                IpcRequest::RefreshColabAccount {
+                PublicIpcRequest::RefreshColabAccount {
                     profile_id: profile.profile_id.clone(),
                 },
-                Duration::from_secs(25),
+                PROVIDER,
             ) {
-                Ok(IpcResponse {
+                Ok(PublicIpcResponse {
                     ok: true,
-                    payload: IpcPayload::Snapshot(snap),
+                    payload: PublicIpcPayload::Snapshot(snap),
                     ..
                 }) => {
                     if let Some(acct) = snap
@@ -1321,6 +1588,11 @@ fn handle_account_command(
                         "Credential saved. Daemon refresh returned: {}",
                         serde_json::to_string(&other)?
                     );
+                    if let PublicIpcPayload::Error { code, .. } = &other.payload
+                        && let Some(hint) = refusal_hint(code)
+                    {
+                        eprintln!("{hint}");
+                    }
                 }
                 Err(_) => {
                     println!(
@@ -1330,23 +1602,7 @@ fn handle_account_command(
                 }
             }
         }
-        AccountAction::SetAgy { account } => {
-            let profile = resolve_account_profile(sock, db, &account)?;
-            let resp = send_ipc(
-                sock,
-                IpcRequest::SetActiveAgyAccount {
-                    profile_id: profile.profile_id.clone(),
-                },
-            )?;
-            if !resp.ok {
-                eprintln!("{}", serde_json::to_string_pretty(&resp)?);
-                std::process::exit(1);
-            }
-            println!(
-                "Active agy CLI account set to '{}' ({}). Inactive account's cached snapshot preserved.",
-                profile.alias, profile.short_code
-            );
-        }
+        AccountAction::SetAgy { account } => set_active_agy(sock, db, &account)?,
     }
     Ok(())
 }
