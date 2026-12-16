@@ -47,7 +47,7 @@ const OBSERVE_SPACING_S: i64 = 20;
 const MAX_PROBE_FAILURES: u32 = 3;
 /// `google.rpc.Code.RESOURCE_EXHAUSTED`: the create operation found no capacity.
 const RPC_RESOURCE_EXHAUSTED: i32 = 8;
-pub const G1_VALID_S: i64 = 30 * 86_400;
+pub use ultra_store::G1_VALID_S;
 pub const G4_VALID_S: i64 = 30 * 86_400;
 pub const G11_VALID_S: i64 = 7 * 86_400;
 /// A first sighting this long after the earlier reading leaves time in which the runtime can
@@ -496,49 +496,6 @@ pub(crate) async fn record_gate(
     result
         .inspect_err(|error| warn!(gate = evidence.gate_id, %error, "gate evidence not saved"))
         .is_ok()
-}
-
-/// G1 is the time from the stop request to the confirmed removal. It counts only if the provider
-/// accepted a delete of this lease: a `404` shows no teardown.
-pub(crate) async fn record_g1_teardown(
-    daemon: &DaemonHandle,
-    lease: &RuntimeLeaseRecord,
-    confirmed_wall_s: i64,
-) {
-    let Some(req_s) = lease.stop_requested_wall_s else {
-        return;
-    };
-    if lease.runtime_id.is_none() {
-        return;
-    }
-    let id = lease.lease_id.clone();
-    let accepted = daemon
-        .ledger_read(move |writer| writer.delete_was_accepted(&id))
-        .await
-        .inspect_err(|error| warn!(%error, "cannot read the delete record"))
-        .unwrap_or(false);
-    if !accepted {
-        return;
-    }
-    let teardown_s = confirmed_wall_s.saturating_sub(req_s);
-    let status = if teardown_s <= 900 {
-        GateStatus::Pass
-    } else {
-        GateStatus::Fail
-    };
-    let _ = record_gate(
-        daemon,
-        lease,
-        Evidence {
-            gate_id: "G1",
-            status,
-            source: gate_source(lease),
-            image_version: lease.image_version.clone(),
-            valid_s: G1_VALID_S,
-            summary: format!("runtime teardown confirmed in {teardown_s}s"),
-        },
-    )
-    .await;
 }
 
 fn gate_source(lease: &RuntimeLeaseRecord) -> TrustedGateSource {

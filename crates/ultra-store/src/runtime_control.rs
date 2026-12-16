@@ -462,6 +462,148 @@ fn subject_early_remaining_in(
     Ok(MilliCu(cap.saturating_sub(used).max(0)))
 }
 
+/// Append one partitioned gate result inside the transaction of its caller.
+fn insert_gate_evidence_in(
+    tx: &Transaction<'_>,
+    record: &GateEvidenceRecord<'_>,
+) -> Result<i64, StoreError> {
+    require_hex64(record.verified_subject_id, "verified subject")?;
+    let present = |value: Option<&str>| value.is_some_and(|v| !v.is_empty());
+    // A result without its partition key would never be read, so a failure would be lost.
+    let unbound = match record.gate_id {
+        "G1" | "G11" => !present(record.hardware_key),
+        "G4" => !present(record.image_version),
+        _ => false,
+    };
+    if unbound || record.evidence_hash.is_empty() {
+        return Err(StoreError::Domain(format!(
+            "gate {} evidence needs its hash and partition key",
+            record.gate_id
+        )));
+    }
+    let tail = record
+        .tail_s_unlocked
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| StoreError::Domain("gate tail is out of range".into()))?;
+    tx.execute(
+        "INSERT INTO account_gate_audit_seq(
+            profile_id, gate_id, status, tail_s_unlocked, evidence_summary, detail,
+            verified_wall_s, verified_subject_id, hardware_key, image_version, policy_rev,
+            expires_wall_s, evidence_hash, source
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            record.profile_id,
+            record.gate_id,
+            record.status.as_str(),
+            tail,
+            record.evidence_summary,
+            record.detail,
+            record.verified_wall_s,
+            record.verified_subject_id,
+            record.hardware_key,
+            record.image_version,
+            record.policy_rev,
+            record.expires_wall_s,
+            record.evidence_hash,
+            record.source.as_str(),
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+    append_audit_event(
+        tx,
+        record.verified_wall_s,
+        if record.status == GateStatus::Fail {
+            "CRITICAL"
+        } else {
+            "INFO"
+        },
+        &format!(
+            "Account {} gate {} -> {} (#seq {seq}, {}): {}",
+            record.profile_id,
+            record.gate_id,
+            record.status.as_str(),
+            record.source.as_str(),
+            record.evidence_summary
+        ),
+    )?;
+    Ok(seq)
+}
+
+/// G1: the time from the stop request to the confirmed removal of a runtime. The caller records
+/// it in the transaction that releases the lease, so a restart cannot lose a failure.
+///
+/// An accepted delete gives a pass or a failure. Without one there is no pass, and a failure
+/// needs more than 900 s and a delete that the provider did not answer with `404`.
+fn record_teardown_in(
+    tx: &Transaction<'_>,
+    lease: &RuntimeLeaseRecord,
+    confirmed_wall_s: i64,
+) -> Result<(), StoreError> {
+    let (Some(requested), Some(_), Some(subject)) = (
+        lease.stop_requested_wall_s,
+        &lease.runtime_id,
+        &lease.verified_subject_id,
+    ) else {
+        return Ok(());
+    };
+    let (accepted, refused): (bool, bool) = tx.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM provider_operations WHERE lease_id = ?1
+                   AND op_kind = 'DELETE' AND state IN ('ACCEPTED','SUCCEEDED')),
+            EXISTS(SELECT 1 FROM provider_operations WHERE lease_id = ?1
+                   AND op_kind = 'DELETE' AND state = 'FAILED'
+                   AND COALESCE(http_status, 0) <> 404)",
+        params![lease.lease_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let teardown_s = confirmed_wall_s.saturating_sub(requested);
+    let slow = teardown_s > G1_MAX_TEARDOWN_S;
+    if !accepted && !(slow && refused) {
+        return Ok(());
+    }
+    let status = if slow {
+        GateStatus::Fail
+    } else {
+        GateStatus::Pass
+    };
+    let summary = format!("runtime teardown confirmed in {teardown_s}s");
+    let image = lease.image_version.as_deref();
+    let hash = evidence_hash(&[
+        "G1",
+        status.as_str(),
+        subject,
+        &lease.hardware_key,
+        image.unwrap_or(""),
+        &lease.lease_id,
+        &summary,
+    ]);
+    insert_gate_evidence_in(
+        tx,
+        &GateEvidenceRecord {
+            profile_id: &lease.profile_id,
+            gate_id: "G1",
+            status,
+            tail_s_unlocked: None,
+            evidence_summary: &summary,
+            detail: &lease_gate_detail(&lease.lease_id),
+            verified_wall_s: confirmed_wall_s,
+            verified_subject_id: subject,
+            hardware_key: Some(&lease.hardware_key),
+            image_version: image,
+            policy_rev: GATE_POLICY_REV,
+            expires_wall_s: Some(confirmed_wall_s.saturating_add(G1_VALID_S)),
+            evidence_hash: &hash,
+            source: if lease.workload == WorkloadProfile::Calibration {
+                TrustedGateSource::CalibrationExecutor
+            } else {
+                TrustedGateSource::DaemonInternal
+            },
+        },
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gate_current_in(
     conn: &Connection,
@@ -1315,69 +1457,10 @@ impl LedgerWriter {
         &mut self,
         record: &GateEvidenceRecord<'_>,
     ) -> Result<i64, StoreError> {
-        require_hex64(record.verified_subject_id, "verified subject")?;
-        let present = |value: Option<&str>| value.is_some_and(|v| !v.is_empty());
-        // A result without its partition key would never be read, so a failure would be lost.
-        let unbound = match record.gate_id {
-            "G1" | "G11" => !present(record.hardware_key),
-            "G4" => !present(record.image_version),
-            _ => false,
-        };
-        if unbound || record.evidence_hash.is_empty() {
-            return Err(StoreError::Domain(format!(
-                "gate {} evidence needs its hash and partition key",
-                record.gate_id
-            )));
-        }
-        let tail = record
-            .tail_s_unlocked
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| StoreError::Domain("gate tail is out of range".into()))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO account_gate_audit_seq(
-                profile_id, gate_id, status, tail_s_unlocked, evidence_summary, detail,
-                verified_wall_s, verified_subject_id, hardware_key, image_version, policy_rev,
-                expires_wall_s, evidence_hash, source
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                record.profile_id,
-                record.gate_id,
-                record.status.as_str(),
-                tail,
-                record.evidence_summary,
-                record.detail,
-                record.verified_wall_s,
-                record.verified_subject_id,
-                record.hardware_key,
-                record.image_version,
-                record.policy_rev,
-                record.expires_wall_s,
-                record.evidence_hash,
-                record.source.as_str(),
-            ],
-        )?;
-        let seq = tx.last_insert_rowid();
-        append_audit_event(
-            &tx,
-            record.verified_wall_s,
-            if record.status == GateStatus::Fail {
-                "CRITICAL"
-            } else {
-                "INFO"
-            },
-            &format!(
-                "Account {} gate {} -> {} (#seq {seq}, {}): {}",
-                record.profile_id,
-                record.gate_id,
-                record.status.as_str(),
-                record.source.as_str(),
-                record.evidence_summary
-            ),
-        )?;
+        let seq = insert_gate_evidence_in(&tx, record)?;
         tx.commit()?;
         Ok(seq)
     }
@@ -1427,6 +1510,10 @@ pub const OPERATOR_QUIET_PERIOD_S: i64 = 180;
 pub const STOP_ALERT_FAILURES: u32 = 3;
 /// Revision of the gate rules that new evidence is recorded under.
 pub const GATE_POLICY_REV: u32 = 1;
+/// How long a teardown result counts.
+pub const G1_VALID_S: i64 = 30 * 86_400;
+/// The slowest teardown that passes G1.
+const G1_MAX_TEARDOWN_S: i64 = 900;
 
 const RELIABILITY_WINDOW_S: u64 = 3_600;
 
@@ -1990,16 +2077,6 @@ impl LedgerWriter {
 
     pub fn approval_record(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, StoreError> {
         approval_in(&self.conn, approval_id)
-    }
-
-    /// True if the provider accepted a delete of this lease. A `404` accepts nothing.
-    pub fn delete_was_accepted(&self, lease_id: &str) -> Result<bool, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE lease_id = ?1
-               AND op_kind = 'DELETE' AND state IN ('ACCEPTED','SUCCEEDED'))",
-            params![lease_id],
-            |r| r.get(0),
-        )?)
     }
 
     /// True if this lease itself produced a failure of this gate.
@@ -3347,8 +3424,8 @@ impl LedgerWriter {
         Ok(())
     }
 
-    /// The runtime of a stopped lease is gone. Acknowledge the stop, mark the runtime removed and
-    /// start the settlement cooldown, in one transaction.
+    /// The runtime of a stopped lease is gone. Acknowledge the stop, mark the runtime removed,
+    /// start the settlement cooldown and record the G1 result, in one transaction.
     ///
     /// Absence is refused while a create request can still produce the runtime.
     pub fn ack_stop_outbox_and_confirm_release(
@@ -3409,6 +3486,7 @@ impl LedgerWriter {
             consume_calibration_in(&tx, &lease_id, wall_s)?;
         }
         release_in(&tx, &lease_id, wall_s)?;
+        record_teardown_in(&tx, &lease, wall_s)?;
         append_audit_event(
             &tx,
             wall_s,

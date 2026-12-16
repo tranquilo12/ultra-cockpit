@@ -1526,6 +1526,76 @@ fn a_connection_is_loopback_only_and_needs_an_active_lease() {
     assert_eq!(w.disconnect_connection("l1", None, T0 + 7).unwrap(), 0);
 }
 
+/// A stopped L4 lease `l1` whose runtime was seen and whose delete the provider accepted.
+/// Returns the queued stop.
+fn deleted() -> (LedgerWriter, i64) {
+    let mut w = sent();
+    w.record_runtime_observed(
+        "l1",
+        &ObservedRuntime {
+            runtime_id: "rt-1".into(),
+            hardware_key: L4.into(),
+            image_version: Some("image-1".into()),
+            wall_s: T0 + 2,
+        },
+    )
+    .unwrap();
+    let stop = stop_l1(&mut w);
+    for state in [Op::Intent, Op::Sent, Op::Accepted] {
+        w.record_provider_operation(&ProviderOperationRecord {
+            lease_id: "l1",
+            op_kind: ProviderOpKind::Delete,
+            request_id: "delete-1",
+            runtime_id: "rt-1",
+            operation_name: None,
+            state,
+            http_status: None,
+            wall_s: T0 + 3,
+        })
+        .unwrap();
+    }
+    (w, stop)
+}
+
+#[test]
+fn a_release_and_its_teardown_result_commit_together() {
+    let rows = |w: &LedgerWriter| -> Vec<String> {
+        let mut statement = w
+            .raw_connection()
+            .prepare(
+                "SELECT gate_id || ' ' || status || ' ' || evidence_summary
+                 FROM account_gate_audit_seq WHERE detail = 'lease l1' ORDER BY seq",
+            )
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // A result that cannot be saved also keeps the lease unreleased.
+    let (mut w, stop) = deleted();
+    w.raw_connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_gate BEFORE INSERT ON account_gate_audit_seq
+             BEGIN SELECT RAISE(ABORT, 'no gate row'); END;",
+        )
+        .unwrap();
+    let release = |w: &mut LedgerWriter| {
+        w.ack_stop_outbox_and_confirm_release(stop, ReleaseEvidence::VerifiedAbsent, T0 + 903)
+    };
+    refused(release(&mut w), "no gate row");
+    assert_eq!(lease_state(&w, "l1"), "STOP_REQUESTED");
+    assert_eq!(w.pending_stop_effects().unwrap().len(), 1);
+
+    w.raw_connection()
+        .execute_batch("DROP TRIGGER refuse_gate")
+        .unwrap();
+    release(&mut w).unwrap();
+    // The stop was recorded at T0 + 3, so the teardown took 900 s.
+    assert_eq!(rows(&w), ["G1 PASS runtime teardown confirmed in 900s"]);
+}
+
 #[test]
 fn an_eligibility_refresh_keeps_the_calibrated_rate() {
     let mut w = simulation();

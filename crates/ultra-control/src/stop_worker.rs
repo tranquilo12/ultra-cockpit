@@ -328,12 +328,6 @@ impl Stopper {
                 match released {
                     Ok(lease_id) => {
                         info!(%lease_id, "runtime removal confirmed");
-                        crate::orchestrator::record_g1_teardown(
-                            &self.daemon,
-                            &lease,
-                            confirmed_wall_s,
-                        )
-                        .await;
                         return Attempt::Released;
                     }
                     Err(error) => {

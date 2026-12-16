@@ -1272,3 +1272,60 @@ async fn a_wake_without_a_current_image_version_runs_g4_and_never_activates() {
     orchestrator.step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
 }
+
+#[tokio::test]
+async fn refused_deletes_and_a_late_404_record_a_g1_failure() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let name = format!("runtimes/{}", runtime_of(&harness, &lease));
+    for _ in 0..10 {
+        harness
+            .sim
+            .inject_once(Route::DeleteRuntime, Fault::Unavailable);
+    }
+    harness.stop(&lease).await;
+    let mut worker = harness.stop_worker();
+    for _ in 0..10 {
+        worker.step().await;
+        harness.clock.advance(100);
+    }
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+
+    // The person deletes the runtime, as the alert says. The next delete then gets a 404.
+    let provider = harness.provider();
+    let account = harness.snapshot().accounts[0].profile.clone();
+    let session = provider.session(&account, None).await.unwrap();
+    provider
+        .new_terminator()
+        .unwrap()
+        .delete_runtime(&session, &name)
+        .await
+        .unwrap();
+    worker.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(!harness.snapshot().accounts[0].g1_passed);
+    assert_eq!(
+        gate_rows(&mut harness, "G1", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "runtime teardown confirmed in 1000s".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_shutdown_right_after_a_slow_release_keeps_the_g1_failure() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    harness.stop(&lease).await;
+    harness.clock.advance(901);
+    harness.stop_worker().step().await;
+    // `gate_rows` stops the daemon at once and reads the ledger file.
+    assert_eq!(
+        gate_rows(&mut harness, "G1", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "runtime teardown confirmed in 901s".to_string()
+        )]
+    );
+}
