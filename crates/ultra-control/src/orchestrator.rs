@@ -460,6 +460,43 @@ pub(crate) async fn record_gate(
         .is_ok()
 }
 
+pub(crate) async fn record_g1_teardown(
+    daemon: &DaemonHandle,
+    lease: &RuntimeLeaseRecord,
+    confirmed_wall_s: i64,
+) {
+    let Some(req_s) = lease.stop_requested_wall_s else {
+        return;
+    };
+    if lease.runtime_id.is_none() {
+        return;
+    }
+    let teardown_s = confirmed_wall_s.saturating_sub(req_s);
+    let source = if lease.workload == WorkloadProfile::Calibration {
+        TrustedGateSource::CalibrationExecutor
+    } else {
+        TrustedGateSource::DaemonInternal
+    };
+    let status = if teardown_s <= 900 {
+        GateStatus::Pass
+    } else {
+        GateStatus::Fail
+    };
+    let _ = record_gate(
+        daemon,
+        lease,
+        Evidence {
+            gate_id: "G1",
+            status,
+            source,
+            image_version: lease.image_version.clone(),
+            valid_s: G1_VALID_S,
+            summary: format!("runtime teardown confirmed in {teardown_s}s"),
+        },
+    )
+    .await;
+}
+
 /// Renew G11 from a measured sample and, for a calibration, store the rate. Returns the rate.
 pub(crate) async fn record_burn_sample(
     daemon: &DaemonHandle,
@@ -962,20 +999,6 @@ impl Orchestrator {
             return self.stop(lease, "G4 failed: a socket is reachable").await;
         }
         if calibration {
-            // The specification records G1 for a run that succeeded.
-            record_gate(
-                &self.daemon,
-                lease,
-                Evidence {
-                    gate_id: "G1",
-                    status: GateStatus::Pass,
-                    source,
-                    image_version: image,
-                    valid_s: G1_VALID_S,
-                    summary: "calibration diagnostic ran on the runtime".into(),
-                },
-            )
-            .await;
             self.calibration_vram
                 .insert(lease.lease_id.clone(), report.vram_mb);
         }

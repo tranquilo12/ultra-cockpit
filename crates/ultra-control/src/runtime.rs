@@ -33,9 +33,9 @@ use ultra_gates::probes::{probe_g9_zstd, probe_g10_sqlite_vec};
 use ultra_gates::run_host_doctor;
 use ultra_provider::canonical_c1_diagnostic_sha256;
 use ultra_store::{
-    CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerWriter,
-    NewApproval, OutboxStatus, PendingOutboxItem, RuntimeAdmissionRequest, StopRecord, 
-    StoreError, search_rag_db,
+    CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerKind,
+    LedgerWriter, NewApproval, OutboxStatus, PendingOutboxItem, RuntimeAdmissionRequest,
+    StopRecord, StoreError, search_rag_db,
 };
 
 use crate::orchestrator::{ProviderRuntime, observe_profile};
@@ -281,6 +281,7 @@ pub struct DaemonHandle {
     outbox_notify: Arc<Notify>,
     settlement_notify: Arc<Notify>,
     schema_version: i64,
+    ledger_kind: LedgerKind,
     cooldown_s: u64,
     policy: AdmissionPolicy,
     clock: Arc<dyn SystemClockSource>,
@@ -523,6 +524,7 @@ impl DaemonHandle {
         }
         let initial_seq = initial_snap.snapshot_seq;
         let schema_version = engine.schema_version();
+        let ledger_kind = engine.writer_mut().ledger_kind();
         let cooldown_s = engine.policy().settle_cooldown_s.0;
         let policy = *engine.policy();
 
@@ -858,6 +860,7 @@ impl DaemonHandle {
             outbox_notify,
             settlement_notify,
             schema_version,
+            ledger_kind,
             cooldown_s,
             policy,
             clock,
@@ -875,6 +878,10 @@ impl DaemonHandle {
 
     pub fn provider(&self) -> Option<Arc<ProviderRuntime>> {
         self.provider.clone()
+    }
+
+    pub fn ledger_kind(&self) -> LedgerKind {
+        self.ledger_kind
     }
 
     pub fn daemon_instance_id(&self) -> u64 {
@@ -970,6 +977,19 @@ impl DaemonHandle {
         .await
         .ok()
         .flatten()
+    }
+
+    /// Trigger a policy stop on Mac system sleep (`STOP_ON_SLEEP` leases).
+    pub async fn request_power_sleep_stop(
+        &self,
+        lease_ids: Vec<String>,
+    ) -> Result<StopRecord, StoreError> {
+        self.stop_leases(
+            format!("power-sleep:{}", uuid::Uuid::new_v4()),
+            lease_ids,
+            "Mac system sleep policy".into(),
+        )
+        .await
     }
 
     /// Record a stop of exactly these leases and wake the stop worker.

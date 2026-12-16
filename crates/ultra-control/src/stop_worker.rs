@@ -227,6 +227,7 @@ impl StopWorker {
                 match released {
                     Ok(lease_id) => {
                         info!(%lease_id, "runtime removal confirmed");
+                        crate::orchestrator::record_g1_teardown(&self.daemon, &lease, now).await;
                         return Attempt::Released;
                     }
                     Err(error) => {

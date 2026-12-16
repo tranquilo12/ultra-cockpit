@@ -72,6 +72,7 @@ async fn a_production_lease_runs_from_approval_to_settlement() {
     harness.clock.advance(2);
     harness.stop_worker().step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.snapshot().accounts[0].g1_passed);
     assert!(harness.sim.runtime_names().is_empty());
     assert_eq!(
         harness.stages(&lease),
@@ -164,7 +165,7 @@ async fn calibration_measures_the_rate_then_stops_and_settles() {
         harness.sim.executed_code(),
         [CANONICAL_C1_DIAGNOSTIC_SCRIPT]
     );
-    assert!(harness.snapshot().accounts[0].g1_passed);
+    assert!(!harness.snapshot().accounts[0].g1_passed);
     assert!(!harness.snapshot().accounts[0].g11_passed);
 
     harness.clock.advance(599);
@@ -184,6 +185,7 @@ async fn calibration_measures_the_rate_then_stops_and_settles() {
 
     harness.stop_worker().step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.snapshot().accounts[0].g1_passed);
     harness.clock.advance(1_200);
     harness.sim.set_usage(741.5, 0.0, 0);
     assert_eq!(harness.settle().await, [lease.clone()]);
@@ -310,6 +312,7 @@ async fn a_sleep_gap_stops_a_lease_that_stops_on_sleep() {
     assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
     harness.stop_worker().step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.snapshot().accounts[0].g1_passed);
 
     let response = harness
         .send(PublicIpcRequest::ClearReconciliation {

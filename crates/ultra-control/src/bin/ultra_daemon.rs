@@ -14,12 +14,16 @@ use ultra_control::collectors::{CollectorConfig, run_telemetry_loop};
 use ultra_control::ipc::serve_unix_ipc;
 use ultra_control::lock::LedgerLock;
 use ultra_control::orchestrator::{ProviderRuntime, run_orchestrator_loop};
+#[cfg(target_os = "macos")]
+use ultra_control::power::{MacOsPowerBackend, PowerActionHandler, PowerMonitor};
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
 use ultra_control::reaper::run_reaper_loop;
 use ultra_control::runtime::{DaemonHandle, RuntimeServices};
 use ultra_control::stop_worker::{StopWorker, run_stop_worker};
 use ultra_control::{default_db_path, default_shm_path, default_socket_path};
-use ultra_domain::AdmissionPolicy;
+#[cfg(target_os = "macos")]
+use ultra_domain::SleepPolicy;
+use ultra_domain::{AdmissionPolicy, LeaseState};
 use ultra_engine::{CockpitEngine, HostMacClock, read_host_clock};
 use ultra_store::{LedgerWriter, OpenMode};
 
@@ -68,6 +72,58 @@ fn provider_runtime(collectors: &CollectorConfig) -> Option<Arc<ProviderRuntime>
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_power_active_state(state: LeaseState) -> bool {
+    matches!(
+        state,
+        LeaseState::Reserved
+            | LeaseState::Starting
+            | LeaseState::Active
+            | LeaseState::Unknown
+            | LeaseState::StopRequested
+    )
+}
+
+#[cfg(target_os = "macos")]
+struct DaemonPowerHandler {
+    daemon: DaemonHandle,
+    rt: tokio::runtime::Handle,
+}
+
+#[cfg(target_os = "macos")]
+impl PowerActionHandler for DaemonPowerHandler {
+    fn active_leases(&self) -> Vec<(String, SleepPolicy)> {
+        self.daemon
+            .latest_snapshot_arc()
+            .runtime_leases
+            .iter()
+            .filter(|lease| is_power_active_state(lease.state))
+            .map(|lease| (lease.lease_id.clone(), lease.sleep_policy))
+            .collect()
+    }
+
+    fn stop_leases(&self, lease_ids: &[String]) {
+        if lease_ids.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .rt
+            .block_on(self.daemon.request_power_sleep_stop(lease_ids.to_vec()))
+        {
+            warn!(%error, "power sleep policy stop request failed");
+        }
+    }
+
+    fn reconcile_on_wake(&self) {
+        let daemon = self.daemon.clone();
+        self.rt.spawn(async move {
+            let _ = daemon.trigger_clock_tick().await;
+            daemon.orchestrator_notifier().notify_one();
+            daemon.trigger_sync();
+        });
     }
 }
 
@@ -162,6 +218,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             daemon.clone(),
             shutdown_rx.clone(),
         )));
+    }
+    #[cfg(target_os = "macos")]
+    if !collector_cfg.disabled {
+        match MacOsPowerBackend::new() {
+            Ok(backend) => {
+                let handler = Arc::new(DaemonPowerHandler {
+                    daemon: daemon.clone(),
+                    rt: tokio::runtime::Handle::current(),
+                });
+                let mut monitor = PowerMonitor::new(Arc::new(backend), handler);
+                let mut seq_rx = daemon.subscribe_seq();
+                let power_daemon = daemon.clone();
+                let mut power_shutdown = shutdown_rx.clone();
+                let initial_count = power_daemon
+                    .latest_snapshot_arc()
+                    .runtime_leases
+                    .iter()
+                    .filter(|l| is_power_active_state(l.state))
+                    .count();
+                if let Err(code) = monitor.sync_active_leases(initial_count) {
+                    warn!(code, "initial macOS power assertion sync failed");
+                }
+                runtime_handles.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = power_shutdown.changed() => {
+                                if *power_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            res = seq_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                let count = power_daemon
+                                    .latest_snapshot_arc()
+                                    .runtime_leases
+                                    .iter()
+                                    .filter(|l| is_power_active_state(l.state))
+                                    .count();
+                                if let Err(code) = monitor.sync_active_leases(count) {
+                                    warn!(code, "macOS power assertion sync failed");
+                                }
+                            }
+                        }
+                    }
+                    drop(monitor);
+                }));
+            }
+            Err(code) => warn!(code, "macOS power monitor disabled"),
+        }
     }
     let telemetry_handle = tokio::spawn(run_telemetry_loop(
         daemon.clone(),
