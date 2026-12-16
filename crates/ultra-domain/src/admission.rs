@@ -566,8 +566,8 @@ pub enum WorkloadProfile {
 impl WorkloadProfile {
     /// Gates that must always be current before a create request of this profile.
     ///
-    /// The caller adds the conditional gates: G2 and G9 when the workload uses them, and G6 for
-    /// a long storage job. The result of the whole set is `workload_gates_current`.
+    /// The caller adds one conditional gate: G6 for an `ExternalStorage` job that runs longer
+    /// than 3,600 s. The result of the whole set is `workload_gates_current`.
     pub const fn pre_create_gates(self) -> &'static [&'static str] {
         match self {
             Self::AccountMonitor | Self::Calibration => &[],

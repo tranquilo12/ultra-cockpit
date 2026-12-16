@@ -101,7 +101,8 @@ impl SettlementWatcher {
         let settling: Vec<&RuntimeLeaseRecord> = leases
             .iter()
             .filter(|l| {
-                is_managed(l)
+                // A quarantined lease that a person closed settles too, if it has a subject.
+                (is_managed(l) || l.quarantined)
                     && l.state == LeaseState::Settling
                     && l.verified_subject_id.is_some()
                     && l.release_confirmed_wall_s.is_some()

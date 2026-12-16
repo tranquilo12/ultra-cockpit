@@ -471,8 +471,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
             }
         }
         if has_v6_account_gates {
-            // The newest result of each hardware: a pass of one does not hide a failure of
-            // another.
+            // The newest result of each hardware: a pass of one does not hide a failure, a
+            // pending result or an expired pass of another.
             let mut stmt = conn.prepare_cached(
                 "SELECT g.profile_id, g.gate_id, g.status, g.expires_wall_s
                  FROM account_gate_audit_seq g
@@ -496,17 +496,11 @@ pub fn read_snapshot_with_in_memory_telemetry(
                     r.get::<_, Option<i64>>(3)?,
                 ))
             })?;
-            // (a current pass exists, a current failure exists)
-            let mut seen: HashMap<(String, String), (bool, bool)> = HashMap::new();
+            // A gate passes only if the newest result of each hardware is a current pass.
             for row in rows {
                 let (pid, gid, st, exp) = row?;
-                let current = exp.is_none_or(|e| e > now_wall_s);
-                let entry = seen.entry((pid, gid)).or_default();
-                entry.0 |= current && st == "PASS";
-                entry.1 |= current && st == "FAIL";
-            }
-            for (key, (passed, failed)) in seen {
-                account_gates_passed.insert(key, passed && !failed);
+                let current_pass = st == "PASS" && exp.is_none_or(|e| e > now_wall_s);
+                *account_gates_passed.entry((pid, gid)).or_insert(true) &= current_pass;
             }
         } else {
             let mut stmt = conn.prepare_cached(
@@ -810,12 +804,14 @@ pub fn read_snapshot_with_in_memory_telemetry(
     }
     if has_accounts_table {
         if has_v6_account_gates {
+            // The newest result of each account and hardware, then the worst of those for each
+            // gate. A newer pass of one hardware does not hide a failure of another.
             let mut stmt = conn.prepare_cached(
                 "SELECT g.gate_id, g.seq, g.status, g.evidence_summary, g.detail, g.verified_wall_s, g.expires_wall_s
                  FROM account_gate_audit_seq g
                  INNER JOIN accounts a ON a.profile_id = g.profile_id
                  INNER JOIN (
-                     SELECT ag.gate_id, MAX(ag.seq) AS max_seq
+                     SELECT MAX(ag.seq) AS max_seq
                      FROM account_gate_audit_seq ag
                      INNER JOIN accounts aa ON aa.profile_id = ag.profile_id
                      WHERE ag.source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
@@ -824,8 +820,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
                        AND ag.verified_subject_id != ''
                        AND COALESCE(ag.evidence_hash, '') != ''
                        AND ag.verified_subject_id = aa.verified_subject_id
-                     GROUP BY ag.gate_id
-                 ) m ON g.gate_id = m.gate_id AND g.seq = m.max_seq",
+                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key
+                 ) m ON g.seq = m.max_seq",
             )?;
             let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {
                 Ok((
@@ -838,14 +834,27 @@ pub fn read_snapshot_with_in_memory_telemetry(
                     r.get::<_, Option<i64>>(6)?,
                 ))
             })?;
+            let mut worst: HashMap<String, (i64, GateStatus, String, String, i64)> = HashMap::new();
             for row in rows {
                 let (gid, seq, st_s, sum, det, ts, exp) = row?;
                 let mut st = GateStatus::parse(&st_s).unwrap_or(GateStatus::Pending);
                 if st == GateStatus::Pass && exp.is_some_and(|e| e <= now_wall_s) {
                     st = GateStatus::Stale;
                 }
-                if latest_by_gate.get(&gid).is_none_or(|e| ts >= e.4) {
-                    latest_by_gate.insert(gid, (seq, st, sum, det, ts));
+                if worst
+                    .get(&gid)
+                    .is_none_or(|e| (severity(st), seq) > (severity(e.1), e.0))
+                {
+                    worst.insert(gid, (seq, st, sum, det, ts));
+                }
+            }
+            // A newer result of the ledger before the accounts wins, unless it is better.
+            for (gid, row) in worst {
+                if latest_by_gate
+                    .get(&gid)
+                    .is_none_or(|e| row.4 >= e.4 || severity(row.1) > severity(e.1))
+                {
+                    latest_by_gate.insert(gid, row);
                 }
             }
         } else {
@@ -1551,6 +1560,16 @@ pub fn search_rag_db(rag_db_path: &Path, query: &str, limit: usize) -> Vec<Searc
         return Vec::new();
     };
     rows.filter_map(Result::ok).collect()
+}
+
+/// How far a gate status is from a pass, for the status that a display of several results shows.
+const fn severity(status: GateStatus) -> u8 {
+    match status {
+        GateStatus::Pass => 0,
+        GateStatus::Pending => 1,
+        GateStatus::Stale => 2,
+        GateStatus::Fail => 3,
+    }
 }
 
 fn format_age(delta_s: i64) -> String {

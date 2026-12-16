@@ -2149,6 +2149,46 @@ fn ack_effects_in(
     Ok(())
 }
 
+/// Close a lease that an upgrade quarantined, after a person checked that nothing runs for it.
+///
+/// With a verified subject it settles like each release. Without one no balance change can be
+/// attributed to it, so it is released here. Its release time plus the cooldown is the earliest
+/// settle time that the `leases` table accepts.
+fn close_quarantined_in(
+    tx: &Transaction<'_>,
+    lease: &RuntimeLeaseRecord,
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    let lease_id = lease.lease_id.as_str();
+    match lease.state {
+        // The release time of these is written already, and it cannot change.
+        LeaseState::ReleaseConfirmed | LeaseState::Settling => {
+            tx.execute(
+                "UPDATE leases SET state = 'SETTLING' WHERE lease_id = ?1",
+                params![lease_id],
+            )?;
+            cooldown_start_in(tx, &lease.profile_id, wall_s)?;
+            ack_effects_in(
+                tx,
+                lease_id,
+                "('START_RUNTIME', 'RECONCILE_RUNTIME')",
+                wall_s,
+            )?;
+            ack_effects_in(tx, lease_id, STOP_EFFECT_KINDS, wall_s)?;
+        }
+        _ => release_in(tx, lease_id, wall_s)?,
+    }
+    if lease.verified_subject_id.is_none() {
+        tx.execute(
+            "UPDATE leases SET state = 'RELEASED',
+                    settled_wall_s = MAX(?2, release_confirmed_wall_s + ?3)
+             WHERE lease_id = ?1",
+            params![lease_id, wall_s, SETTLEMENT_COOLDOWN_S],
+        )?;
+    }
+    Ok(())
+}
+
 /// `RELEASE_CONFIRMED` then `SETTLING`, with the cooldown start of the account.
 fn release_in(tx: &Transaction<'_>, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
     tx.execute(
@@ -3670,10 +3710,12 @@ impl LedgerWriter {
         Ok(lease_id)
     }
 
-    /// The person confirms that a create with an unknown result made no runtime.
+    /// The person confirms that a create with an unknown result made no runtime. This is also the
+    /// way out for a lease that an upgrade quarantined, and then `note` must say what was checked.
     ///
     /// The lease does not become `VOIDED`: it goes through the cooldown and settlement, so that a
-    /// charge still shows up.
+    /// charge still shows up. A quarantined lease without a verified subject cannot settle, so it
+    /// is released at once. The account cooldown still starts.
     pub fn confirm_ambiguous_absent(
         &mut self,
         lease_id: &str,
@@ -3684,32 +3726,47 @@ impl LedgerWriter {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lease = lease_in(&tx, lease_id)?;
-        if !lease.ready_for_absent_confirmation(wall_s) {
-            return Err(StoreError::Domain(format!(
-                "lease {lease_id} is not ready: it needs an ambiguous create, \
-                 {OPERATOR_QUIET_PERIOD_S} s of quiet and two absence checks"
-            )));
-        }
-        let create = lease
-            .create
-            .as_ref()
-            .ok_or_else(|| StoreError::Domain("no create for this lease".into()))?;
-        tx.execute(
-            "UPDATE provider_operations SET state = 'FAILED', updated_wall_s = ?2
-             WHERE request_id = ?1",
-            params![create.request_id, wall_s],
-        )?;
-        tx.execute(
-            "UPDATE runtimes SET state = 'REMOVAL_CONFIRMED' WHERE runtime_id = ?1",
-            params![create.runtime_id],
-        )?;
-        consume_calibration_in(&tx, lease_id, wall_s)?;
-        release_in(&tx, lease_id, wall_s)?;
-        // Keep the hold while another lease still needs a person or a provider answer.
+        let quarantined =
+            lease.quarantined && !matches!(lease.state, LeaseState::Released | LeaseState::Voided);
+        let closed = if quarantined {
+            if note.trim().is_empty() {
+                return Err(StoreError::Domain(format!(
+                    "lease {lease_id}: a quarantined lease needs a note of what you checked"
+                )));
+            }
+            close_quarantined_in(&tx, &lease, wall_s)?;
+            "quarantined lease closed by hand"
+        } else {
+            if !lease.ready_for_absent_confirmation(wall_s) {
+                return Err(StoreError::Domain(format!(
+                    "lease {lease_id} is not ready: it needs an ambiguous create, \
+                     {OPERATOR_QUIET_PERIOD_S} s of quiet and two absence checks"
+                )));
+            }
+            let create = lease
+                .create
+                .as_ref()
+                .ok_or_else(|| StoreError::Domain("no create for this lease".into()))?;
+            tx.execute(
+                "UPDATE provider_operations SET state = 'FAILED', updated_wall_s = ?2
+                 WHERE request_id = ?1",
+                params![create.request_id, wall_s],
+            )?;
+            tx.execute(
+                "UPDATE runtimes SET state = 'REMOVAL_CONFIRMED' WHERE runtime_id = ?1",
+                params![create.runtime_id],
+            )?;
+            consume_calibration_in(&tx, lease_id, wall_s)?;
+            release_in(&tx, lease_id, wall_s)?;
+            "absence of an ambiguous create confirmed by hand"
+        };
+        // Keep the hold while another lease still needs a person or a provider answer. A
+        // quarantined lease that can settle needs neither.
         let unresolved: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM leases
              WHERE state IN ('UNKNOWN','STOP_REQUESTED')
-                OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')))",
+                OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')
+                    AND NOT (state = 'SETTLING' AND verified_subject_id IS NOT NULL)))",
             [],
             |r| r.get(0),
         )?;
@@ -3727,7 +3784,7 @@ impl LedgerWriter {
             &tx,
             wall_s,
             "CRITICAL",
-            &format!("Lease {lease_id}: absence of an ambiguous create confirmed by hand: {note}"),
+            &format!("Lease {lease_id}: {closed}: {note}"),
         )?;
         tx.commit()?;
         Ok(())

@@ -2084,3 +2084,111 @@ fn a_failure_on_one_hardware_is_not_hidden_by_a_pass_on_another() {
     record(&mut w, "G1", L4, GateStatus::Pass);
     assert_eq!(account(&w), (true, true));
 }
+
+#[test]
+fn a_gate_display_never_hides_a_result_of_other_hardware() {
+    const A100: &str = "VARIANT_GPU/A100/SHAPE_STANDARD";
+    let alice = subject('a');
+    // The status of the L4 row and of the newer A100 row, and what the account shows.
+    for (l4, a100, expires, shown) in [
+        (GateStatus::Pass, GateStatus::Pass, T0 + 100, GateStatus::Pass),
+        (GateStatus::Pass, GateStatus::Pending, T0 + 100, GateStatus::Pending),
+        (GateStatus::Fail, GateStatus::Pass, T0 + 100, GateStatus::Fail),
+        // The L4 pass is expired.
+        (GateStatus::Pass, GateStatus::Pass, T0, GateStatus::Stale),
+        (GateStatus::Pending, GateStatus::Fail, T0 + 100, GateStatus::Fail),
+    ] {
+        let mut w = simulation();
+        w.raw_connection()
+            .execute(
+                "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+                [&alice],
+            )
+            .unwrap();
+        for (hardware, status, expires) in [(L4, l4, expires), (A100, a100, T0 + 100)] {
+            let mut row = evidence("G1", &alice);
+            row.hardware_key = Some(hardware);
+            row.status = status;
+            row.policy_rev = GATE_POLICY_REV;
+            row.expires_wall_s = Some(expires);
+            w.record_gate_evidence_v6(&row).unwrap();
+        }
+        let snapshot = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            T0,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: T0,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let case = format!("{l4:?} {a100:?} {expires}");
+        let gate = snapshot.gates.iter().find(|g| g.gate_id == "G1").unwrap();
+        assert_eq!(gate.status, shown, "{case}");
+        assert_eq!(
+            snapshot.accounts[0].g1_passed,
+            shown == GateStatus::Pass,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_person_closes_a_quarantined_migrated_lease_and_frees_its_lane() {
+    for state in ["ACTIVE", "STOP_REQUESTED", "SETTLING"] {
+        let dir = Scratch::new("quarantine-exit");
+        let path = dir.0.join("cockpit.db");
+        {
+            let conn = v5_ledger();
+            conn.execute(
+                "INSERT INTO owner_budgets(owner_id, colab_limit_mcu, gcp_limit_uusd,
+                    flow_video_limit, flow_music_limit) VALUES (?1, 460000, 0, 0, 0)",
+                [OWNER],
+            )
+            .unwrap();
+            let settling = state == "SETTLING";
+            let first = if settling { "ACTIVE" } else { state };
+            v5_lease(&conn, "old", "per", "L4", first, 2_977);
+            if settling {
+                conn.execute_batch(
+                    "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = 200;
+                     UPDATE leases SET state = 'SETTLING';",
+                )
+                .unwrap();
+            }
+            conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+                .unwrap();
+        }
+        let mut w = LedgerWriter::open_file(&path, OpenMode::ExistingOnly, T0).unwrap();
+        let pending = |w: &LedgerWriter| -> i64 {
+            scalar(
+                w.raw_connection(),
+                "SELECT reconciliation_pending FROM ledger_state",
+            )
+        };
+        assert_eq!(pending(&w), 1, "{state}");
+
+        refused(w.confirm_ambiguous_absent("old", " ", T0), "needs a note");
+        w.confirm_ambiguous_absent("old", "checked in Colab", T0)
+            .unwrap();
+        assert_eq!(lease_state(&w, "old"), "RELEASED", "{state}");
+        assert_eq!(pending(&w), 0, "{state}");
+        let audit: String = scalar(
+            w.raw_connection(),
+            "SELECT severity || ' ' || summary FROM audit_events ORDER BY event_id DESC LIMIT 1",
+        );
+        assert_eq!(
+            audit,
+            "CRITICAL Lease old: quarantined lease closed by hand: checked in Colab"
+        );
+        // The GPU lane is free again.
+        Row::new("next", Accelerator::L4Ada, "RESERVED")
+            .insert(w.raw_connection())
+            .unwrap();
+    }
+}

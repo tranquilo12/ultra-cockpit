@@ -1677,7 +1677,9 @@ fn record_lsc_rate(writer: &mut LedgerWriter, rate_mcu_h: i64) {
         }),
         inventory: ColabInventory::default(),
     };
-    writer.record_colab_check_for_profile("lsc", &check).unwrap();
+    writer
+        .record_colab_check_for_profile("lsc", &check)
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1689,9 +1691,7 @@ async fn the_live_burn_of_another_account_counts_against_the_one_rate_cap() {
             .with_ledger(move |writer| record_lsc_rate(writer, external))
             .await;
         let approval = harness.approve_runtime(600).await;
-        let response = harness
-            .send(Harness::runtime_request(&approval, 600))
-            .await;
+        let response = harness.send(Harness::runtime_request(&approval, 600)).await;
         match response.payload {
             PublicIpcPayload::RuntimeAdmitted { .. } => assert!(admits, "{external}"),
             PublicIpcPayload::RuntimeRejected { decision } => {
@@ -1737,11 +1737,53 @@ async fn the_burn_of_a_lease_of_another_account_counts_one_time() {
         })
         .await;
     let approval = harness.approve_runtime(600).await;
-    let response = harness
-        .send(Harness::runtime_request(&approval, 600))
-        .await;
+    let response = harness.send(Harness::runtime_request(&approval, 600)).await;
     let PublicIpcPayload::RuntimeAdmitted { decision, .. } = response.payload else {
         panic!("{:?}", response.payload);
     };
     assert_eq!(decision.combined_rate_mcu_h, MilliCu(3_554 + 2_977));
+}
+
+// ---------------------------------------------------------------------------
+// A quarantined lease that a person closes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_closed_quarantined_lease_with_a_subject_settles_after_the_cooldown() {
+    let mut harness = Harness::calibrated().await;
+    harness
+        .with_ledger(|writer| {
+            let subject = writer
+                .list_accounts()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.profile_id == PROFILE)
+                .and_then(|a| a.verified_subject_id)
+                .unwrap();
+            writer
+                .raw_connection()
+                .execute(
+                    &format!(
+                        "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane,
+                            accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu,
+                            created_wall_s, job_label, profile_id, verified_subject_id,
+                            hardware_key, quarantined)
+                         VALUES ('legacy', 'legacy', '{OWNER}', 'GPU', 'L4', 'ACTIVE', 2977, 600,
+                            960, 1291, {T0}, 'legacy', '{PROFILE}', '{subject}', '{L4}', 1)"
+                    ),
+                    [],
+                )
+                .unwrap();
+        })
+        .await;
+    let response = harness
+        .send(PublicIpcRequest::ConfirmAmbiguousAbsent {
+            lease_id: "legacy".into(),
+            note: "checked in Colab".into(),
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.payload);
+    assert_eq!(harness.state("legacy"), Some(LeaseState::Settling));
+    harness.clock.advance(1_200);
+    assert_eq!(harness.settle().await, ["legacy"]);
 }
