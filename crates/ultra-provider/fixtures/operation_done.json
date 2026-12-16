@@ -1,0 +1,10 @@
+{
+  "name": "operations/synthetic-create-0001",
+  "done": true,
+  "response": {
+    "@type": "type.googleapis.com/synthetic.Runtime",
+    "name": "runtimes/uc-0123456789abcdef0123456789abcdef",
+    "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+    "version": "2026.11"
+  }
+}

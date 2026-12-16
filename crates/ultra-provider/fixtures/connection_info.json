@@ -1,0 +1,11 @@
+{
+  "name": "runtimes/uc-0123456789abcdef0123456789abcdef",
+  "version": "2026.11",
+  "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+  "connectionInfo": {
+    "url": "https://synthetic-runtime.example.invalid",
+    "token": "synthetic-proxy-token",
+    "expireTime": "2026-12-16T13:30:45.123456Z",
+    "endpoint": "synthetic-endpoint-1"
+  }
+}

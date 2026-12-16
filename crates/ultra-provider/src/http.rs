@@ -1,0 +1,126 @@
+//! One bounded HTTP client builder, one bounded response reader and the Google request headers.
+
+use reqwest::{Client, Method, RequestBuilder, StatusCode, header, redirect, retry};
+use serde_json::Value;
+
+use crate::auth::VerifiedSession;
+use crate::config::{EndpointConfig, join};
+use crate::error::ProviderError;
+use crate::resource::project_id;
+
+/// Largest response body that the crate reads, after decompression.
+pub(crate) const MAX_BODY_BYTES: usize = 1 << 20;
+/// Value of `X-Colab-Client-Agent`.
+pub(crate) const CLIENT_AGENT: &str = "ultra-cockpit";
+
+/// No proxy, no redirect, no automatic retry and bounded times.
+pub(crate) fn build_client(config: &EndpointConfig) -> Result<Client, ProviderError> {
+    config.validate()?;
+    Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .connect_timeout(config.connect_timeout())
+        .timeout(config.request_timeout())
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|_| ProviderError::ClientBuild)
+}
+
+/// A reply with a status. The body can fail on its own after the status arrived.
+pub(crate) struct Reply {
+    pub status: StatusCode,
+    pub body: Result<Vec<u8>, ProviderError>,
+}
+
+impl Reply {
+    pub fn success_body(self) -> Result<Vec<u8>, ProviderError> {
+        if !self.status.is_success() {
+            return Err(self.error());
+        }
+        self.body
+    }
+
+    /// The error for a reply that is not a success.
+    pub fn error(&self) -> ProviderError {
+        if self.status == StatusCode::UNAUTHORIZED {
+            return ProviderError::Unauthorized;
+        }
+        ProviderError::Status {
+            status: self.status.as_u16(),
+            rpc_status: self.body.as_deref().ok().and_then(|b| rpc_error(b).0),
+        }
+    }
+}
+
+/// The `reqwest` error holds the URL, so only its class leaves this function.
+fn transport_error(error: &reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        ProviderError::Timeout
+    } else if error.is_connect() {
+        ProviderError::Connect
+    } else {
+        ProviderError::Transport
+    }
+}
+
+pub(crate) async fn send(request: RequestBuilder) -> Result<Reply, ProviderError> {
+    let mut response = request.send().await.map_err(|e| transport_error(&e))?;
+    let status = response.status();
+    let body = read_body(&mut response).await;
+    Ok(Reply { status, body })
+}
+
+async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| transport_error(&e))? {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(ProviderError::BodyTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Read `error.status` and `error.message` of a Google RPC error.
+pub(crate) fn rpc_error(body: &[u8]) -> (Option<String>, String) {
+    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let status = value
+        .pointer("/error/status")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        })
+        .map(str::to_string);
+    let message = value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(bounded_text)
+        .unwrap_or_default();
+    (status, message)
+}
+
+/// Keep server text short.
+pub(crate) fn bounded_text(text: &str) -> String {
+    text.chars().take(300).collect()
+}
+
+/// A request to the Colaboratory public API. Only this surface gets the quota project.
+pub(crate) fn public_request(
+    client: &Client,
+    config: &EndpointConfig,
+    session: &VerifiedSession,
+    method: Method,
+    path: &str,
+) -> Result<RequestBuilder, ProviderError> {
+    let project = session
+        .quota_project()
+        .filter(|p| project_id(p))
+        .ok_or(ProviderError::QuotaProjectMissing)?;
+    Ok(client
+        .request(method, join(&config.public_api, path))
+        .bearer_auth(session.access_token().expose())
+        .header("X-Goog-User-Project", project)
+        .header(header::ACCEPT, "application/json"))
+}

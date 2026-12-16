@@ -1,0 +1,2 @@
+)]}'
+{"currentBalance":742.5019,"consumptionRateHourly":12.8811,"assignmentsCount":1}

@@ -8,6 +8,7 @@ members = [
     "crates/ultra-gates",
     "crates/ultra-control",
     "crates/ultra-cli",
+    "crates/ultra-provider",
 ]
 
 [workspace.package]
@@ -22,11 +23,13 @@ ultra-contract = { path = "crates/ultra-contract" }
 ultra-store = { path = "crates/ultra-store" }
 ultra-engine = { path = "crates/ultra-engine" }
 ultra-gates = { path = "crates/ultra-gates" }
+ultra-provider = { path = "crates/ultra-provider" }
 
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 arc-swap = "1.7"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
 hex = "0.4"
 libc = "0.2"
 postcard = { version = "1.1", features = ["alloc"] }
@@ -39,6 +42,7 @@ subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "io-util", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.12", features = ["v4"] }

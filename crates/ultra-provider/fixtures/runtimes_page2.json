@@ -1,0 +1,8 @@
+{
+  "runtimes": [
+    {
+      "name": "runtimes/external-synthetic-7",
+      "runtimeSpec": {"variant": "VARIANT_CPU"}
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "runtimes": [
+    {
+      "name": "runtimes/uc-0123456789abcdef0123456789abcdef",
+      "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+      "version": "2026.11"
+    }
+  ],
+  "nextPageToken": "synthetic-page-2"
+}
