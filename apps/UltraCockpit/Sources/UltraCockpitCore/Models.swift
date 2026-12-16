@@ -76,6 +76,24 @@ public enum LeaseState: String, Codable, Equatable, Sendable {
     case releaseConfirmed = "ReleaseConfirmed"
     case settling = "Settling"
     case released = "Released"
+    case voided = "VOIDED"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        guard let state = Self(rawValue: value == "Voided" ? "VOIDED" : value) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown lease state: \(value)")
+        }
+        self = state
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(self == .voided ? "Voided" : rawValue)
+    }
+
+    public var isTerminal: Bool { self == .released || self == .voided }
+    public var holdsReservation: Bool { !isTerminal }
 
     public var shortLabel: String {
         switch self {
@@ -87,6 +105,7 @@ public enum LeaseState: String, Codable, Equatable, Sendable {
         case .releaseConfirmed: return "REL_CONF"
         case .settling: return "SETTLING"
         case .released: return "RELEASED"
+        case .voided: return "VOIDED"
         }
     }
 
@@ -94,13 +113,13 @@ public enum LeaseState: String, Codable, Equatable, Sendable {
         switch self {
         case .reserved, .starting, .active, .unknown, .stopRequested:
             return true
-        case .releaseConfirmed, .settling, .released:
+        case .releaseConfirmed, .settling, .released, .voided:
             return false
         }
     }
 
     public var occupiesLane: Bool {
-        self != .released
+        !isTerminal
     }
 
     public var blocksNewAdmission: Bool {

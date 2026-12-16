@@ -2,6 +2,43 @@ import XCTest
 @testable import UltraCockpitCore
 
 final class ContractDecodingTests: XCTestCase {
+    func testV4GoldenFixtures() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func load<T: Codable & Equatable>(_ name: String, as type: T.Type) throws -> T {
+            let data = try Data(contentsOf: root.appendingPathComponent("crates/ultra-contract/fixtures/" + name))
+            let value = try JSONDecoder().decode(T.self, from: data)
+            let encoded = try JSONEncoder().encode(value)
+            XCTAssertEqual(try JSONDecoder().decode(T.self, from: encoded), value)
+            let original = try JSONSerialization.jsonObject(with: data) as AnyObject
+            let roundTrip = try JSONSerialization.jsonObject(with: encoded) as AnyObject
+            XCTAssertTrue(original.isEqual(roundTrip), "Fixture fields changed: \(name)")
+            return value
+        }
+        _ = try load("v4_public_snapshot.json", as: PublicSnapshot.self)
+        let lease = try load("v4_runtime_lease_voided.json", as: RuntimeLeaseV4View.self)
+        XCTAssertEqual(lease.state, .voided)
+        XCTAssertTrue(lease.state.isTerminal)
+        XCTAssertFalse(lease.state.occupiesLane)
+        XCTAssertFalse(lease.state.holdsReservation)
+        _ = try load("v4_stop_timeline.json", as: StopTimelineView.self)
+        let envelope = try load("v4_ipc_envelope.json", as: PublicIpcEnvelope.self)
+        XCTAssertEqual(try envelope.request.canonicalRequestHash(), envelope.human_auth?.canonical_request_sha256)
+    }
+
+    func testSurfaceAndDaemonInstanceState() {
+        XCTAssertFalse(SurfaceTickerState.hasVisibleSurface(popover: false, controlCentre: false))
+        XCTAssertTrue(SurfaceTickerState.hasVisibleSurface(popover: true, controlCentre: false))
+        XCTAssertTrue(SurfaceTickerState.hasVisibleSurface(popover: false, controlCentre: true))
+        XCTAssertFalse(DaemonInstanceTracker.changed(previous: nil, current: 1))
+        XCTAssertFalse(DaemonInstanceTracker.changed(previous: 1, current: 0))
+        XCTAssertFalse(DaemonInstanceTracker.changed(previous: 1, current: 1))
+        XCTAssertTrue(DaemonInstanceTracker.changed(previous: 1, current: 2))
+        XCTAssertNil(DaemonInstanceTracker.previousSequenceAfterInstanceChange(previousInstance: 1, currentInstance: 2, previousSequence: 100))
+        XCTAssertEqual(DaemonInstanceTracker.previousSequenceAfterInstanceChange(previousInstance: 1, currentInstance: 1, previousSequence: 100), 100)
+    }
+
     func testDecodesRealSnapshotEnvelopeWithOptionalTelemetry() throws {
         let json = """
         {

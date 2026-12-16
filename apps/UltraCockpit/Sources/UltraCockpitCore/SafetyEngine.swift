@@ -75,8 +75,6 @@ public struct AgyHeadlineQuota: Equatable, Sendable {
 
 public enum SafetyEngine {
     public static let maxBalanceAgeS: UInt64 = 900
-    public static let requiredGateIds: [String] = (1...12).map { "G\($0)" }
-
     public static func effectiveLedgerAgeS(
         snapshot: CockpitSnapshot,
         nowWallS: Int64 = Int64(Date().timeIntervalSince1970)
@@ -101,112 +99,33 @@ public enum SafetyEngine {
         return raw - elapsed
     }
 
-    public static func hasCompletePassedGates(_ snapshot: CockpitSnapshot) -> Bool {
-        var passed = Set<String>()
-        for g in snapshot.gates where g.status == .pass {
-            passed.insert(g.gateId)
-        }
-        return requiredGateIds.allSatisfy { passed.contains($0) }
-    }
-
-    /// Conservative UI admission evaluator matching `ultra-tui`'s `AppState::admission()`.
-    /// Never displays `ALLOW` when daemon is offline, balance is unrecorded/stale,
-    /// release time is missing, cooldown is active, or any gate/socket check is incomplete.
+    /// Applies transport and freshness guards to the daemon decision.
     public static func evaluateAdmission(
         snapshot: CockpitSnapshot?,
         daemonConnected: Bool,
         nowWallS: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> EffectiveAdmission {
         guard daemonConnected, let s = snapshot, s.daemonConnected else {
-            return EffectiveAdmission(
-                state: .blocked,
-                reason: "Daemon offline. Reconnect or start daemon.",
+            return EffectiveAdmission(state: .blocked, reason: "Daemon offline. Reconnect or start daemon.",
                 effectiveLedgerAgeS: snapshot.map { effectiveLedgerAgeS(snapshot: $0, nowWallS: nowWallS) } ?? 0,
-                missingRelease: false,
-                completeChecks: false
-            )
+                missingRelease: false, completeChecks: false)
         }
-
-        let ageS = effectiveLedgerAgeS(snapshot: s, nowWallS: nowWallS)
-        let missingRelease = s.activeLeases.contains { lease in
-            !lease.state.potentiallyBurning && lease.releaseConfirmedWallS == nil
+        let age = effectiveLedgerAgeS(snapshot: s, nowWallS: nowWallS)
+        let state: AdmissionBannerState
+        let reason: String
+        if s.reconciliationPending {
+            state = .blocked; reason = "Reconciliation pending."
+        } else if !s.allowances.colabBalanceRecorded {
+            state = .blocked; reason = "No Colab balance on record."
+        } else if age > maxBalanceAgeS {
+            state = .blocked; reason = "Refresh the stale balance."
+        } else if s.admissionState == .allow && (remainingCooldownS(snapshot: s, nowWallS: nowWallS) ?? 0) > 0 {
+            state = .hold; reason = "Settlement cooldown active."
+        } else {
+            state = s.admissionState; reason = s.admissionReason
         }
-        let completeChecks = hasCompletePassedGates(s)
-
-        if missingRelease {
-            return EffectiveAdmission(
-                state: .hold,
-                reason: "Missing provider release time",
-                effectiveLedgerAgeS: ageS,
-                missingRelease: true,
-                completeChecks: completeChecks
-            )
-        }
-
-        if s.admissionState == .allow {
-            if s.combinedRateMcuH > s.maxCombinedRateMcuH
-                || s.allowances.colabAvailableMcu <= s.allowances.colabFloorMcu
-            {
-                return EffectiveAdmission(
-                    state: .blocked,
-                    reason: "Check the rate and reserve floor.",
-                    effectiveLedgerAgeS: ageS,
-                    missingRelease: false,
-                    completeChecks: completeChecks
-                )
-            }
-            if !s.allowances.colabBalanceRecorded {
-                return EffectiveAdmission(
-                    state: .hold,
-                    reason: "No Colab balance on record.",
-                    effectiveLedgerAgeS: ageS,
-                    missingRelease: false,
-                    completeChecks: completeChecks
-                )
-            }
-            if ageS > maxBalanceAgeS {
-                return EffectiveAdmission(
-                    state: .hold,
-                    reason: "Refresh the stale balance.",
-                    effectiveLedgerAgeS: ageS,
-                    missingRelease: false,
-                    completeChecks: completeChecks
-                )
-            }
-            if s.settlement.awaitingBalanceRefresh
-                || s.settlement.cooldownRemainingS != nil
-                || s.reconciliationPending
-                || s.activeLeases.contains(where: { $0.state.blocksNewAdmission })
-            {
-                return EffectiveAdmission(
-                    state: .hold,
-                    reason: "Settlement / provider cooldown active.",
-                    effectiveLedgerAgeS: ageS,
-                    missingRelease: false,
-                    completeChecks: completeChecks
-                )
-            }
-            if s.colabSocketEvidence != .pass
-                || !completeChecks
-                || s.gates.contains(where: { $0.status != .pass })
-            {
-                return EffectiveAdmission(
-                    state: .blocked,
-                    reason: "Check gates G1–G12 and socket status.",
-                    effectiveLedgerAgeS: ageS,
-                    missingRelease: false,
-                    completeChecks: completeChecks
-                )
-            }
-        }
-
-        return EffectiveAdmission(
-            state: s.admissionState,
-            reason: s.admissionReason,
-            effectiveLedgerAgeS: ageS,
-            missingRelease: false,
-            completeChecks: completeChecks
-        )
+        return EffectiveAdmission(state: state, reason: reason, effectiveLedgerAgeS: age,
+            missingRelease: false, completeChecks: true)
     }
 
     // MARK: - Frozen Two-Step Emergency Stop

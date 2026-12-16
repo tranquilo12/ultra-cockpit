@@ -26,6 +26,18 @@ final class ColabMonitorTests: XCTestCase {
         return try JSONDecoder().decode(ColabMonitor.self, from: JSONSerialization.data(withJSONObject: data))
     }
 
+    func testUnitsFormatsSignedValues() {
+        let cases: [(Int64, String)] = [
+            (0, "0.00"), (1_400_000, "1400.00"), (1_500, "1.50"),
+            (5, "0.005"), (-5, "-0.005"), (-250, "-0.25"),
+            (-1_500, "-1.50"), (-1_005, "-1.005"),
+            (Int64.min, "-9223372036854775.808")
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(ColabMonitor.units(input), expected)
+        }
+    }
+
     func testAccountAndLocalValuesRemainDistinct() throws {
         let monitor = try fixture()
         XCTAssertEqual(monitor.connection(at: 101, connected: true), "Connected · OAuth")

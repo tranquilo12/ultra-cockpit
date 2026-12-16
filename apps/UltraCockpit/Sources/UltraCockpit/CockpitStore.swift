@@ -52,7 +52,7 @@ final class CockpitStore {
         didSet {
             if oldValue != selectedAccountId {
                 UserDefaults.standard.set(selectedAccountId ?? "", forKey: "ultraCockpit.selectedAccountId")
-                if isPopoverOpen {
+                if hasVisibleSurface {
                     syncHudPropertiesFromLatest()
                 }
             }
@@ -82,8 +82,18 @@ final class CockpitStore {
         }
     }
 
+    var isControlCentreOpen: Bool = false {
+        didSet {
+            currentWallS = Int64(Date().timeIntervalSince1970)
+            if isControlCentreOpen { syncHudPropertiesFromLatest() }
+            updateTickTimer()
+        }
+    }
+    var hasVisibleSurface: Bool { SurfaceTickerState.hasVisibleSurface(popover: isPopoverOpen, controlCentre: isControlCentreOpen) }
+
     // MARK: - Background Push State (Ignored by SwiftUI while HUD is closed)
 
+    @ObservationIgnored private var lastDaemonInstanceId: UInt64?
     @ObservationIgnored private var latestSnapshot: CockpitSnapshot?
     @ObservationIgnored private var latestShmFallback: ShmStatus?
     @ObservationIgnored private var latestDaemonConnected: Bool = false
@@ -128,7 +138,7 @@ final class CockpitStore {
         guard subscriber == nil else { return }
 
         // Instant zero-syscall hydration from 4 KiB status.shm while UDS Subscribe connects
-        latestShmFallback = shmClient.readConsistent()
+        refreshShm()
         currentWallS = Int64(Date().timeIntervalSince1970)
         emitMenuBarIfChanged()
 
@@ -182,11 +192,23 @@ final class CockpitStore {
 
     // MARK: - Push & Timer Lifecycle
 
+    private func refreshShm() {
+        latestShmFallback = shmClient.readConsistent()
+        if let id = latestShmFallback?.daemonInstanceId, id != 0 {
+            if DaemonInstanceTracker.changed(previous: lastDaemonInstanceId, current: id) {
+                latestSnapshot = nil
+                snapshot = nil
+            }
+            lastDaemonInstanceId = id
+        }
+    }
+
     private func applyPushSnapshot(_ snap: CockpitSnapshot) {
+        refreshShm()
         if let cur = latestSnapshot, snap.snapshotSeq < cur.snapshotSeq && latestDaemonConnected {
             return
         }
-        guard snap.protocolVersion == 3 else {
+        guard snap.protocolVersion == 3 || snap.protocolVersion == 4 else {
             handleDisconnected(reason: "Update the daemon and menu bar application together.")
             return
         }
@@ -195,7 +217,7 @@ final class CockpitStore {
         latestDisconnectReason = nil
         currentWallS = Int64(Date().timeIntervalSince1970)
 
-        if isPopoverOpen {
+        if hasVisibleSurface {
             syncHudPropertiesFromLatest()
         }
         updateTickTimer()
@@ -206,9 +228,9 @@ final class CockpitStore {
         latestDaemonConnected = false
         latestDisconnectReason = reason
         currentWallS = Int64(Date().timeIntervalSince1970)
-        latestShmFallback = shmClient.readConsistent()
+        refreshShm()
 
-        if isPopoverOpen {
+        if hasVisibleSurface {
             syncHudPropertiesFromLatest()
         }
         updateTickTimer()
@@ -460,7 +482,7 @@ final class CockpitStore {
         let nextShmLabel: String
         if !latestDaemonConnected, let shm = latestShmFallback {
             let elapsed = UInt64(max(0, currentWallS - shm.capturedWallS))
-            nextShmLabel = "Last snapshot seq \(shm.snapshotSeq) · \(CockpitFormatters.ageShort(elapsed)) ago"
+            nextShmLabel = shm.ledgerAgeKnown ? "Last snapshot seq \(shm.snapshotSeq) · \(CockpitFormatters.ageShort(elapsed)) ago" : "Age unknown"
         } else {
             nextShmLabel = ""
         }
@@ -504,17 +526,17 @@ final class CockpitStore {
     }
 
     private func updateTickTimer() {
-        // Zero idle timers: run 1s ticker ONLY when popover is open or live 1,200s cooldown counts down.
-        let shouldRun = isPopoverOpen || hasLiveCooldown
+        // Run the ticker only while a surface is visible.
+        let shouldRun = hasVisibleSurface
         if shouldRun && tickTimer == nil {
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.currentWallS = Int64(Date().timeIntervalSince1970)
-                    if self.isPopoverOpen {
+                    if self.hasVisibleSurface {
                         self.syncTimeDerivedHudProperties()
                     }
-                    if !self.isPopoverOpen && !self.hasLiveCooldown {
+                    if !self.hasVisibleSurface {
                         self.updateTickTimer()
                     }
                     self.emitMenuBarIfChanged()

@@ -170,7 +170,8 @@ public struct ColabMonitor: Codable, Equatable, Sendable {
     }
 
     public static func units(_ mcu: Int64) -> String {
-        let fraction = String(format: "%03lld", mcu % 1000)
-        return "\(mcu / 1000)." + (fraction.last == "0" ? String(fraction.dropLast()) : fraction)
+        let magnitude = mcu.magnitude
+        let fraction = String(format: "%03llu", magnitude % 1000)
+        return "\(mcu < 0 ? "-" : "")\(magnitude / 1000)." + (fraction.last == "0" ? String(fraction.dropLast()) : fraction)
     }
 }

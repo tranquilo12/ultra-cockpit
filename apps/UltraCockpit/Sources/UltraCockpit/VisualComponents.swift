@@ -257,6 +257,9 @@ struct HudTabSwitch: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.97))
+        .accessibilityLabel("\(tab.label) tab")
+        .accessibilityValue(selected ? "Selected" : "Not selected")
+        .accessibilityHint("Show \(tab.label).")
         .onHover { isOver in
             withAnimation(HudMotion.hover) {
                 hoveredTab = isOver ? tab : (hoveredTab == tab ? nil : hoveredTab)
@@ -350,6 +353,9 @@ struct AccountScopeSwitch: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.98))
+        .accessibilityLabel("Account scope: \(opt.label)")
+        .accessibilityValue(selected ? "Selected" : "Not selected")
+        .accessibilityHint("Show this account scope.")
         .onHover { isOver in
             withAnimation(HudMotion.hover) {
                 hoveredId = isOver ? opt.id : (hoveredId == opt.id ? nil : hoveredId)

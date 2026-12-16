@@ -112,25 +112,41 @@ final class SafetyEngineTests: XCTestCase {
             .blocked
         )
 
-        // Unrecorded balance -> Hold (never Allow on initial 1,000 CU grant)
+        // Unrecorded balance -> Blocked (never Allow on initial 1,000 CU grant)
         let unrecorded = makeHealthySnapshot(capturedWallS: now, balanceRecorded: false, availableMcu: 1_000_000)
         XCTAssertEqual(
             SafetyEngine.evaluateAdmission(snapshot: unrecorded, daemonConnected: true, nowWallS: now).state,
-            .hold
+            .blocked
         )
 
-        // Stale balance (> 900 s) -> Hold
+        // Stale balance (> 900 s) -> Blocked
         XCTAssertEqual(
             SafetyEngine.evaluateAdmission(snapshot: healthy, daemonConnected: true, nowWallS: now + 901).state,
-            .hold
+            .blocked
         )
 
-        // Socket violation -> Blocked
+        // The daemon decision remains authoritative for socket evidence
         let violation = makeHealthySnapshot(capturedWallS: now, socketEvidence: .violation)
         XCTAssertEqual(
             SafetyEngine.evaluateAdmission(snapshot: violation, daemonConnected: true, nowWallS: now).state,
-            .blocked
+            .allow
         )
+    }
+
+    func testDaemonAdmissionAndFreshnessGuards() {
+        let now: Int64 = 1_797_000_100
+        let authoritative = makeHealthySnapshot(capturedWallS: now, availableMcu: 1,
+            combinedRate: 50_000, admissionState: .allow, gates: [])
+        let result = SafetyEngine.evaluateAdmission(snapshot: authoritative, daemonConnected: true, nowWallS: now)
+        XCTAssertEqual(result.state, .allow)
+        XCTAssertEqual(result.reason, authoritative.admissionReason)
+        let pending = makeHealthySnapshot(capturedWallS: now, reconciliationPending: true)
+        XCTAssertEqual(SafetyEngine.evaluateAdmission(snapshot: pending, daemonConnected: true, nowWallS: now).state, .blocked)
+        let cooling = makeHealthySnapshot(capturedWallS: now, cooldownRemainingS: 10)
+        XCTAssertEqual(SafetyEngine.evaluateAdmission(snapshot: cooling, daemonConnected: true, nowWallS: now).state, .hold)
+        XCTAssertEqual(SafetyEngine.evaluateAdmission(snapshot: cooling, daemonConnected: true, nowWallS: now + 10).state, .allow)
+        let blocked = makeHealthySnapshot(capturedWallS: now, cooldownRemainingS: 10, admissionState: .blocked)
+        XCTAssertEqual(SafetyEngine.evaluateAdmission(snapshot: blocked, daemonConnected: true, nowWallS: now).state, .blocked)
     }
 
     func testFrozenKillTargetInvalidatesOnLeaseChangeOrDisconnect() {

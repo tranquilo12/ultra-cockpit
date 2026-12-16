@@ -47,6 +47,9 @@ struct ColabPanel: View {
                     Spacer()
                     Text(reading.assignmentLabel)
                 }.monospacedDigit()
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Colab balance, rate and assignments")
+                    .accessibilityValue("\(ColabMonitor.units(reading.balanceMcu)) compute units, \(ColabMonitor.units(reading.rateMcuH)) compute units per hour, \(reading.assignmentLabel)")
                 Text("Google account · \(CockpitFormatters.ageShort(age)) ago")
                     .font(.system(size: 11))
                 if let check {
@@ -97,6 +100,9 @@ struct ColabPanel: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(QuietPressButtonStyle(pressedScale: 0.99))
+            .accessibilityLabel("Runtimes, budgets and history")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .accessibilityHint("Show or hide details.")
             .onHover { isOver in
                 withAnimation(HudMotion.hover) {
                     disclosureHovered = isOver

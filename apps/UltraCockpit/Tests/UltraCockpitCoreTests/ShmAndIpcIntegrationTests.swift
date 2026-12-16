@@ -118,7 +118,8 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             .deletingLastPathComponent() // ultra-cockpit
         let daemonBin = ProcessInfo.processInfo.environment["ULTRA_TEST_DAEMON"] ?? repoRoot.appendingPathComponent("target/release/ultra-daemon").path
         guard FileManager.default.isExecutableFile(atPath: daemonBin) else {
-            throw XCTSkip("ultra-daemon binary not built at \(daemonBin)")
+            XCTFail("ultra-daemon binary not built at \(daemonBin)")
+            return
         }
 
         let tmpDir = FileManager.default.temporaryDirectory
@@ -279,7 +280,8 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             .deletingLastPathComponent()
         let daemonBin = ProcessInfo.processInfo.environment["ULTRA_TEST_DAEMON"] ?? repoRoot.appendingPathComponent("target/release/ultra-daemon").path
         guard FileManager.default.isExecutableFile(atPath: daemonBin) else {
-            throw XCTSkip("ultra-daemon binary not built at \(daemonBin)")
+            XCTFail("ultra-daemon binary not built at \(daemonBin)")
+            return
         }
 
         let tmpDir = FileManager.default.temporaryDirectory

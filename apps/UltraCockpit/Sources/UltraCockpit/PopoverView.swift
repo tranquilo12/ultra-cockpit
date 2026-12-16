@@ -18,6 +18,11 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if let risk = riskMessage {
+                statusBannerPill(risk)
+                    .accessibilityLabel("Risk alert")
+                    .accessibilityValue(risk)
+            }
             if let banner = store.statusBanner {
                 statusBannerPill(banner)
                     .transition(.opacity.combined(with: .move(edge: .top)))
@@ -53,6 +58,24 @@ struct PopoverView: View {
             }
             balanceCuInput = ""
         }
+    }
+
+    private var riskMessage: String? {
+        guard store.daemonConnected else { return "Daemon disconnected. Runtime status is unknown." }
+        guard let snapshot = store.snapshot else { return "Runtime status is unknown." }
+        if snapshot.reconciliationPending { return "Reconciliation is pending." }
+        let atRisk = snapshot.activeLeases.contains { lease in
+            guard lease.state == .active || lease.state == .stopRequested || lease.state == .unknown else { return false }
+            let account = snapshot.accounts.first { $0.profile.profileId == lease.accountId }
+            let monitor: ColabMonitor?
+            if let account {
+                monitor = account.monitor ?? account.colabApi?.monitor
+            } else {
+                monitor = snapshot.accounts.isEmpty ? snapshot.colabApi?.monitor : nil
+            }
+            return monitor?.current(at: store.liveWallS, connected: store.daemonConnected) == nil
+        }
+        return atRisk ? "A running or stopping lease has no current Colab observation." : nil
     }
 
     // MARK: - Transient Banner
@@ -124,6 +147,10 @@ struct PopoverView: View {
                         store.syncTelemetry()
                     }
                 }
+
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Daemon status")
+                .accessibilityValue("\(header.badge). \(header.headlineMeta). \(header.syncFreshnessLabel)")
 
                 // Plain-English infrastructure summary when idle; concrete fault/hold cause when alerting
                 Text(sublineText)
@@ -429,6 +456,9 @@ struct PopoverView: View {
                     .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
                     .foregroundStyle(HudInk.primary(colorScheme))
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("GCP monthly spend")
+            .accessibilityValue("\(CockpitFormatters.usd(spent)) of \(CockpitFormatters.usd(cap))")
             QuietProgressBar(
                 fraction: frac,
                 tint: spent >= cap ? HudInk.critical(colorScheme) : HudInk.primary(colorScheme).opacity(0.85),
@@ -1208,7 +1238,7 @@ struct PopoverView: View {
             return HudInk.accent(colorScheme)
         case .unknown, .stopRequested, .releaseConfirmed, .settling:
             return HudInk.warning(colorScheme)
-        case .released:
+        case .released, .voided:
             return HudInk.muted(colorScheme)
         }
     }
