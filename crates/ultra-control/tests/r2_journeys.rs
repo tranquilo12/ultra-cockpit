@@ -36,7 +36,9 @@ use ultra_control::peer_auth::{AuditToken, PeerAuthError, PeerVerifier, SignedPe
 use ultra_control::power::{PowerActionHandler, PowerBackend, PowerEvent, PowerMonitor};
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
 use ultra_control::runtime::DaemonHandle;
-use ultra_domain::{LeaseState, MilliCu, Seconds, SleepPolicy, WorkloadProfile};
+use ultra_domain::{
+    Accelerator, LeaseState, MicroUsd, MilliCu, Seconds, SleepPolicy, WorkloadProfile,
+};
 use ultra_provider::simulator::{self, Fault, KernelScript, PROXY_TOKEN, Route};
 use ultra_provider::{
     CANONICAL_C1_DIAGNOSTIC_SCRIPT, ColabTerminator, ProxyWebSocket, ProxyWsMessage, Terminator,
@@ -1205,7 +1207,18 @@ async fn journey_h_the_socket_refuses_each_v3_write() {
     };
     let before = world.harness.snapshot().runtime_leases;
 
-    for request in [
+    // Each request of the v3 contract that is not a read. The refusal table of the daemon is an
+    // exhaustive match, so a new request cannot reach the engine by default.
+    let writes = [
+        IpcRequest::RequestLease {
+            account_id: None,
+            owner_id: OWNER.into(),
+            accelerator: Accelerator::L4Ada,
+            ttl_s: Seconds(600),
+            tail_s: None,
+            job_label: "v3".into(),
+            replacing_lease_id: None,
+        },
         IpcRequest::RequestStop {
             lease_id: Some(lease.clone()),
             reason: "v3".into(),
@@ -1222,14 +1235,59 @@ async fn journey_h_the_socket_refuses_each_v3_write() {
             lease_id: lease.clone(),
         },
         IpcRequest::ClearReconciliation { note: "v3".into() },
+        IpcRequest::RecordBalanceRefresh {
+            account_id: None,
+            balance_mcu: MilliCu(1),
+            observed_wall_s: T0,
+            oldest_tranche_age_days: 1,
+        },
         IpcRequest::RecordGate {
             gate_id: "G2".into(),
             status: GateStatus::Pass,
             evidence_summary: "v3".into(),
             detail: "v3".into(),
         },
+        IpcRequest::TriggerReconcile,
+        IpcRequest::SyncTelemetry,
+        IpcRequest::SyncTelemetryWait,
+        IpcRequest::RecordFlowUsage {
+            owner_id: OWNER.into(),
+            video_delta: 1,
+            music_delta: 1,
+            note: "v3".into(),
+        },
+        IpcRequest::RecordGcpSpend {
+            account_id: None,
+            owner_id: OWNER.into(),
+            project_id: "v3".into(),
+            route: "v3".into(),
+            cost_uusd: MicroUsd(1),
+        },
         IpcRequest::RefreshColab,
-    ] {
+        IpcRequest::RefreshColabAccount {
+            profile_id: PROFILE.into(),
+        },
+        IpcRequest::UpsertAccount {
+            profile_id: LSC.into(),
+            alias: "changed by v3".into(),
+            short_code: "V3".into(),
+            colab_auth: ColabAuth::Oauth,
+            keychain_service: "v3".into(),
+            keychain_account: "v3".into(),
+            gcp_project_id: None,
+            bq_billing_table: None,
+            gcloud_config: None,
+            adc_credentials_path: None,
+            enabled: false,
+        },
+        IpcRequest::SetActiveAgyAccount {
+            profile_id: LSC.into(),
+        },
+    ];
+    assert_eq!(writes.len(), 17);
+    let accounts = world.harness.snapshot().accounts[1].profile.clone();
+
+    for request in writes {
         let response: IpcResponse = world.socket.call(&v3(request.clone())).await;
         assert!(!response.ok, "{request:?}");
         let IpcPayload::Error { code, .. } = response.payload else {
@@ -1238,6 +1296,7 @@ async fn journey_h_the_socket_refuses_each_v3_write() {
         assert_eq!(code, "v3_write_disabled", "{request:?}");
     }
     assert_eq!(world.harness.snapshot().runtime_leases, before);
+    assert_eq!(world.harness.snapshot().accounts[1].profile, accounts);
     assert_ne!(gate(&world.harness, "G2"), Some(GateStatus::Pass));
 
     // A v3 read still works.
