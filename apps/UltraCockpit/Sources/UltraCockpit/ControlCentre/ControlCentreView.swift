@@ -51,9 +51,12 @@ struct ControlCentreView: View {
             ScrollView {
                 content
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
+                    .padding(.top, 11)
+                    .padding(.bottom, 16)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            // Outside the scroll view: a scrolled row never touches the rule under the tabs.
+            .padding(.top, 5)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))

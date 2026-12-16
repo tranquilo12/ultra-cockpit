@@ -289,8 +289,11 @@ struct RuntimesStopView: View {
                 }
             }
             if timeline.manual_action_required {
+                // The stop alert above already tells what to do when it names this lease.
                 CCNote(
-                    "Manual action is necessary: open the Google Colab console and check this runtime. The daemon cannot confirm it.",
+                    store.persistentStopAlert?.contains(timeline.lease_id) == true
+                        ? "Manual action is necessary."
+                        : "Manual action is necessary: open the Google Colab console and check this runtime. The daemon cannot confirm it.",
                     tone: HudInk.critical(scheme))
             }
         }

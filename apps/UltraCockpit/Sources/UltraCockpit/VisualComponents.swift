@@ -2,7 +2,9 @@ import AppKit
 import SwiftUI
 import UltraCockpitCore
 
-// MARK: - High-Contrast Adaptive Ink & Surface Tokens (Option 2A)
+// MARK: - Ink and Surface Tokens
+// Type scale of the HUD: 13 pt titles, 12 pt rows and controls, 11 pt notes.
+// Red ink marks only a stop. Cobalt marks only a live runtime. Other risks are amber.
 
 enum HudInk {
     static func primary(_ scheme: ColorScheme) -> Color {
@@ -19,14 +21,14 @@ enum HudInk {
 
     static func accent(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.42, green: 0.68, blue: 1.0)
-            : Color(red: 0.08, green: 0.40, blue: 0.86)
+            ? Color(red: 0.55, green: 0.71, blue: 0.93)
+            : Color(red: 0.17, green: 0.37, blue: 0.67)
     }
 
     static func warning(_ scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 1.0, green: 0.72, blue: 0.25)
-            : Color(red: 0.66, green: 0.33, blue: 0.0)
+            : Color(red: 0.59, green: 0.30, blue: 0.0)
     }
 
     static func critical(_ scheme: ColorScheme) -> Color {
@@ -65,11 +67,12 @@ struct QuietPressButtonStyle: ButtonStyle {
     }
 }
 
-struct HudTileSurface<S: InsettableShape>: ViewModifier {
-    let shape: S
+/// The one translucent surface of the HUD: a frosted fill and a 1 pt rim, with no shadow.
+struct HudSurface: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         content
             .clipShape(shape)
             .background {
@@ -77,32 +80,54 @@ struct HudTileSurface<S: InsettableShape>: ViewModifier {
                     shape.fill(.regularMaterial)
                     shape.fill(
                         Color(nsColor: .windowBackgroundColor)
-                            .opacity(colorScheme == .dark ? 0.88 : 0.90)
-                    )
+                            .opacity(colorScheme == .dark ? 0.90 : 0.92))
                 }
-                .clipShape(shape)
-                // Attach shadow strictly to the simple rounded shape (never the composite text subtree)
-                // so CoreAnimation never re-rasterizes the tile silhouette during height animations.
-                .shadow(
-                    color: Color.black.opacity(colorScheme == .dark ? 0.40 : 0.16),
-                    radius: 10,
-                    x: 0,
-                    y: 4
-                )
             }
             .overlay {
-                shape.strokeBorder(
-                    Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.16),
-                    lineWidth: 1.0
-                )
-                .allowsHitTesting(false)
+                shape.strokeBorder(HudInk.divider(colorScheme), lineWidth: 1)
+                    .allowsHitTesting(false)
             }
     }
 }
 
 extension View {
-    func hudTileSurface<S: InsettableShape>(in shape: S) -> some View {
-        modifier(HudTileSurface(shape: shape))
+    func hudSurface() -> some View {
+        modifier(HudSurface())
+    }
+}
+
+// MARK: - Pinned Header, Scrolling Body, Pinned Footer
+
+/// Three subviews inside one height limit. The header and the footer keep their natural height.
+/// The body takes its content height, or the room that is left, and then it scrolls.
+///
+/// A `Layout` settles in one pass, so the first drawing already obeys the limit.
+struct HudColumn: Layout {
+    var maxHeight: CGFloat
+    /// A very long header must not hide the body completely.
+    var minBodyHeight: CGFloat = 64
+
+    private func heights(width: CGFloat, _ subviews: Subviews) -> [CGFloat] {
+        let proposal = ProposedViewSize(width: width, height: nil)
+        let natural = subviews.map { $0.sizeThatFits(proposal).height }
+        guard natural.count == 3 else { return natural }
+        let room = max(minBodyHeight, maxHeight - natural[0] - natural[2])
+        return [natural[0], min(natural[1], room), natural[2]]
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 376
+        return CGSize(width: width, height: heights(width: width, subviews).reduce(0, +))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for (subview, height) in zip(subviews, heights(width: bounds.width, subviews)) {
+            subview.place(
+                at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
+        }
     }
 }
 
@@ -131,7 +156,7 @@ struct QuietStatusDot: View {
 struct QuietProgressBar: View {
     let fraction: Double
     var tint: Color? = nil
-    var height: CGFloat = 5.5
+    var height: CGFloat = 4
     var markerFraction: Double? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -160,115 +185,82 @@ struct QuietProgressBar: View {
         }
         .frame(height: height)
         .animation(HudMotion.bar, value: clamped)
+        .accessibilityHidden(true)
     }
 
     private func barCore(fillTint: Color) -> some View {
         ZStack(alignment: .leading) {
-            Capsule()
+            Rectangle()
                 .fill(HudInk.barTrack(colorScheme))
             Rectangle()
                 .fill(fillTint)
                 .scaleEffect(x: clamped > 0.005 ? clamped : 0.0, y: 1.0, anchor: .leading)
         }
-        .clipShape(Capsule())
     }
 }
 
-// MARK: - Quiet HUD Tab Switch (Usage | Services | Checks)
+// MARK: - Underlined Segment (HUD tabs and account scope)
 
-private struct TabSegmentAnchorKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        if let next = nextValue() {
-            value = next
-        }
-    }
-}
+/// Text above a 2 pt rule that marks the selection, as the Control Centre tabs do.
+private struct HudSegment: View {
+    let title: String
+    var dot: (color: Color, outlined: Bool)? = nil
+    let selected: Bool
+    let action: () -> Void
 
-private struct ScopeSegmentAnchorKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        if let next = nextValue() {
-            value = next
+    @State private var hovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                HStack(spacing: 5) {
+                    if let dot {
+                        QuietStatusDot(color: dot.color, size: 5.5, outlined: dot.outlined)
+                    }
+                    Text(title)
+                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(
+                            selected || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme))
+                        .lineLimit(1)
+                }
+                Rectangle()
+                    .fill(selected ? HudInk.primary(colorScheme) : .clear)
+                    .frame(height: 2)
+            }
+            .fixedSize()
+            .contentShape(Rectangle())
         }
+        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.98))
+        .onHover { isOver in
+            withAnimation(HudMotion.hover) {
+                hovered = isOver
+            }
+        }
+        .accessibilityValue(selected ? "Selected" : "Not selected")
     }
 }
 
 struct HudTabSwitch: View {
     @Binding var selection: HudTab
-    @State private var hoveredTab: HudTab? = nil
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 14) {
             ForEach(HudTab.allCases, id: \.self) { tab in
-                segment(tab)
-            }
-        }
-        .padding(2.5)
-        .backgroundPreferenceValue(TabSegmentAnchorKey.self) { anchor in
-            GeometryReader { proxy in
-                if let anchor {
-                    let rect = proxy[anchor]
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.24 : 0.16))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14), lineWidth: 0.5)
-                        )
-                        .frame(width: rect.width, height: rect.height)
-                        .offset(x: rect.minX, y: rect.minY)
-                        .animation(HudMotion.tabSwitch, value: selection)
-                }
-            }
-            .allowsHitTesting(false)
-        }
-        .background(
-            Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-    }
-
-    private func segment(_ tab: HudTab) -> some View {
-        let selected = (selection == tab)
-        let hovered = (hoveredTab == tab && !selected)
-        return Button {
-            guard selection != tab else { return }
-            withAnimation(HudMotion.tabSwitch) {
-                selection = tab
-            }
-        } label: {
-            Text(tab.label)
-                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                .foregroundStyle(
-                    selected || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme)
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
-                .background {
-                    if hovered {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                HudSegment(title: tab.label, selected: selection == tab) {
+                    guard selection != tab else { return }
+                    withAnimation(HudMotion.tabSwitch) {
+                        selection = tab
                     }
                 }
-                .anchorPreference(key: TabSegmentAnchorKey.self, value: .bounds) { bounds in
-                    selected ? bounds : nil
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.97))
-        .accessibilityLabel("\(tab.label) tab")
-        .accessibilityValue(selected ? "Selected" : "Not selected")
-        .accessibilityHint("Show \(tab.label).")
-        .onHover { isOver in
-            withAnimation(HudMotion.hover) {
-                hoveredTab = isOver ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                .accessibilityLabel("\(tab.label) tab")
+                .accessibilityHint("Show \(tab.label).")
             }
         }
     }
 }
 
-// MARK: - Quiet Multi-Account Scope Switch (All (2) | Personal | LSC)
+// MARK: - Multi-Account Scope Switch (All (2) | Personal | LSC)
 
 struct AccountScopeOption: Identifiable, Equatable {
     let id: String // "" for All, or profileId
@@ -281,95 +273,33 @@ struct AccountScopeOption: Identifiable, Equatable {
 struct AccountScopeSwitch: View {
     let options: [AccountScopeOption]
     @Binding var selection: String?
-    @State private var hoveredId: String? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 18) {
             ForEach(options) { opt in
-                segment(opt)
-            }
-        }
-        .padding(2.5)
-        .backgroundPreferenceValue(ScopeSegmentAnchorKey.self) { anchor in
-            GeometryReader { proxy in
-                if let anchor {
-                    let rect = proxy[anchor]
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.12), lineWidth: 0.5)
-                        )
-                        .frame(width: rect.width, height: rect.height)
-                        .offset(x: rect.minX, y: rect.minY)
-                        .animation(HudMotion.tabSwitch, value: selection)
+                HudSegment(
+                    title: opt.label,
+                    dot: opt.dotTone.map { (dotColor($0), opt.outlinedDot) },
+                    selected: selection == opt.profileId
+                ) {
+                    guard selection != opt.profileId else { return }
+                    withAnimation(HudMotion.tabSwitch) {
+                        selection = opt.profileId
+                    }
                 }
+                .accessibilityLabel("Account scope: \(opt.label)")
+                .accessibilityHint("Show this account scope.")
             }
-            .allowsHitTesting(false)
-        }
-        .background(
-            Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-    }
-
-    private func segment(_ opt: AccountScopeOption) -> some View {
-        let selected = (selection == opt.profileId)
-        let hovered = (hoveredId == opt.id && !selected)
-        return Button {
-            guard selection != opt.profileId else { return }
-            withAnimation(HudMotion.tabSwitch) {
-                selection = opt.profileId
-            }
-        } label: {
-            HStack(spacing: 5) {
-                if let tone = opt.dotTone {
-                    QuietStatusDot(
-                        color: dotColor(tone),
-                        size: 5.5,
-                        outlined: opt.outlinedDot
-                    )
-                }
-                Text(opt.label)
-                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(
-                        selected || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme)
-                    )
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
-            .background {
-                if hovered {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05))
-                }
-            }
-            .anchorPreference(key: ScopeSegmentAnchorKey.self, value: .bounds) { bounds in
-                selected ? bounds : nil
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.98))
-        .accessibilityLabel("Account scope: \(opt.label)")
-        .accessibilityValue(selected ? "Selected" : "Not selected")
-        .accessibilityHint("Show this account scope.")
-        .onHover { isOver in
-            withAnimation(HudMotion.hover) {
-                hoveredId = isOver ? opt.id : (hoveredId == opt.id ? nil : hoveredId)
-            }
+            Spacer(minLength: 0)
         }
     }
 
     private func dotColor(_ tone: SemanticTone) -> Color {
         switch tone {
-        case .neutral: return HudInk.primary(colorScheme)
+        case .neutral, .active: return HudInk.primary(colorScheme)
         case .muted: return HudInk.muted(colorScheme)
-        case .active: return HudInk.accent(colorScheme)
-        case .warning: return HudInk.warning(colorScheme)
-        case .critical: return HudInk.critical(colorScheme)
+        case .warning, .critical: return HudInk.warning(colorScheme)
         }
     }
 }
@@ -381,6 +311,8 @@ struct BorderlessIconButton: View {
     var tint: Color? = nil
     var isDisabled: Bool = false
     let help: String
+    /// The short spoken name. Without one, VoiceOver reads the help text.
+    var accessibilityLabel: String? = nil
     let action: () -> Void
 
     @State private var hovered = false
@@ -393,8 +325,8 @@ struct BorderlessIconButton: View {
                 .foregroundStyle(foreground)
                 .frame(width: 24, height: 24)
                 .background(
-                    hovered && !isDisabled ? Color.primary.opacity(0.14) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    hovered && !isDisabled ? Color.primary.opacity(0.08) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 4)
                 )
                 .contentShape(Rectangle())
         }
@@ -406,16 +338,18 @@ struct BorderlessIconButton: View {
             }
         }
         .help(help)
+        .accessibilityLabel(accessibilityLabel ?? help)
     }
 
     private var foreground: Color {
         if isDisabled { return HudInk.muted(colorScheme).opacity(0.55) }
-        if let tint { return hovered ? tint : tint.opacity(0.90) }
+        if let tint { return tint }
         return hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme)
     }
 }
 
-struct QuietCapsuleButton: View {
+/// Text inside a 1 pt rule, the same control as in the Control Centre. `tint` marks a stop.
+struct HairlineButton: View {
     let title: String
     var systemName: String? = nil
     var tint: Color? = nil
@@ -431,26 +365,28 @@ struct QuietCapsuleButton: View {
             HStack(spacing: 4) {
                 if let systemName {
                     Image(systemName: systemName)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                 }
                 Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(labelColor)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            // A continuous capsule with a stroke draws a tick at each end. A circular one does not.
+            .foregroundStyle(ink)
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
             .background(
-                bgColor,
-                in: Capsule(style: .circular)
+                hovered && !isDisabled ? ink.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 4)
             )
             .overlay(
-                Capsule(style: .circular)
-                    .strokeBorder(borderColor, lineWidth: 0.85)
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(
+                        isDisabled ? HudInk.divider(colorScheme) : ink.opacity(0.55), lineWidth: 1)
             )
-            .contentShape(Capsule(style: .circular))
+            .contentShape(Rectangle())
+            .fixedSize()
         }
-        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.96))
+        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.97))
         .disabled(isDisabled)
         .onHover { isOver in
             withAnimation(HudMotion.hover) {
@@ -460,23 +396,9 @@ struct QuietCapsuleButton: View {
         .help(help)
     }
 
-    private var labelColor: Color {
-        if isDisabled { return HudInk.muted(colorScheme).opacity(0.55) }
+    private var ink: Color {
+        if isDisabled { return HudInk.muted(colorScheme) }
         return tint ?? HudInk.primary(colorScheme)
-    }
-
-    private var bgColor: Color {
-        if let tint, !isDisabled {
-            return tint.opacity(hovered ? 0.26 : 0.16)
-        }
-        return Color.primary.opacity(hovered && !isDisabled ? 0.22 : 0.13)
-    }
-
-    private var borderColor: Color {
-        if let tint, !isDisabled {
-            return tint.opacity(hovered ? 0.55 : 0.34)
-        }
-        return Color.primary.opacity(hovered && !isDisabled ? 0.36 : 0.26)
     }
 }
 
@@ -494,19 +416,16 @@ struct FooterTextButton: View {
             HStack(spacing: 4) {
                 if isActive {
                     Circle()
-                        .fill(HudInk.accent(colorScheme))
+                        .fill(HudInk.primary(colorScheme))
                         .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
                 }
                 Text(title)
-                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
                     .foregroundStyle(isActive || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3.5)
-            .background(
-                hovered ? Color.primary.opacity(0.12) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
             .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.96))
@@ -516,6 +435,7 @@ struct FooterTextButton: View {
             }
         }
         .help(help)
+        .accessibilityValue(isActive ? "On" : "")
     }
 }
 
@@ -525,7 +445,8 @@ struct HairlineDivider: View {
     var body: some View {
         Rectangle()
             .fill(HudInk.divider(colorScheme))
-            .frame(height: 0.75)
+            .frame(height: 1)
+            .accessibilityHidden(true)
     }
 }
 

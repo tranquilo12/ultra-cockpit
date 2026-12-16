@@ -2,8 +2,9 @@ import AppKit
 import SwiftUI
 import UltraCockpitCore
 
-/// Two-Tile High-Contrast Frosted HUD (`376 pt` content width + `16 pt` outer gutter).
-/// Zero scrollbars, 3-size typographic hierarchy (`13 / 12 / 11 pt`), tabular numbers.
+/// One flat translucent surface, `376 pt` wide inside a `16 pt` gutter.
+/// The header with its Stop controls and the footer stay in place. The body between them scrolls.
+/// Type scale `13 / 12 / 11 pt`, tabular numbers, 1 pt rules.
 struct PopoverView: View {
     @Bindable var store: CockpitStore
     var onOpenControlCentre: (() -> Void)? = nil
@@ -15,30 +16,24 @@ struct PopoverView: View {
     @State private var hoveredCheckId: String? = nil
     /// The lease set of an open Stop All confirmation.
     @State private var frozenStopAll: FrozenStopAll? = nil
+    @State private var bodyScroll = ScrollPosition(edge: .top)
+    /// The body has no scroll bar, so the footer says when it holds more.
+    @State private var hasMoreBelow = false
     @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View {
-        VStack(spacing: 8) {
-            if let alert = store.persistentStopAlert {
-                stopAlertTile(alert)
-            }
-            if let risk = riskMessage {
-                statusBannerPill(risk)
-                    .accessibilityLabel("Risk alert")
-                    .accessibilityValue(risk)
-            }
-            if let banner = store.statusBanner {
-                statusBannerPill(banner)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+    private static let gutter: CGFloat = 16
+    private static let width: CGFloat = 376
 
-            operationsTile
-            telemetryTile
+    var body: some View {
+        HudColumn(maxHeight: store.hudMaxHeight - 2 * Self.gutter) {
+            pinnedHeader
+            telemetryBody
+            footerBar
         }
-        .animation(HudMotion.tabSwitch, value: store.statusBanner != nil)
-        .frame(width: 376)
-        // Clear outer gutter so tile shadows and crisp rims never clip
-        .padding(16)
+        .frame(width: Self.width)
+        .hudSurface()
+        // Clear outer gutter so that the rim never clips
+        .padding(Self.gutter)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -47,12 +42,17 @@ struct PopoverView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.clear)
+        .animation(HudMotion.tabSwitch, value: store.statusBanner != nil)
         .onChange(of: store.isPopoverOpen) { _, open in
             if !open {
                 selectedCheckId = nil
                 showColabDrills = false
                 frozenStopAll = nil
+                bodyScroll.scrollTo(edge: .top)
             }
+        }
+        .onChange(of: store.activeTab) { _, _ in
+            bodyScroll.scrollTo(edge: .top)
         }
     }
 
@@ -74,50 +74,103 @@ struct PopoverView: View {
         return atRisk ? "A running or stopping lease has no current Colab observation." : nil
     }
 
-    // MARK: - Transient Banner
+    // MARK: - Pinned Header
 
-    private func statusBannerPill(_ text: String) -> some View {
-        HStack(spacing: 6) {
+    /// The alert, the notices, the open runtimes and their Stop controls. This part never scrolls.
+    private var pinnedHeader: some View {
+        VStack(spacing: 0) {
+            if let alert = store.persistentStopAlert {
+                stopAlertSection(alert)
+                HairlineDivider()
+            }
+            if let risk = riskMessage {
+                noticeRow(risk, rule: HudInk.warning(colorScheme))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Risk alert")
+                    .accessibilityValue(risk)
+                HairlineDivider()
+            }
+            if let banner = store.statusBanner {
+                noticeRow(banner, rule: nil)
+                    .transition(.opacity)
+                HairlineDivider()
+            }
+
+            operationsSection
+            HairlineDivider()
+
+            if store.accountScopeOptions.count > 1 {
+                AccountScopeSwitch(
+                    options: store.accountScopeOptions,
+                    selection: $store.selectedAccountId
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 7)
+                .padding(.bottom, 4)
+                HairlineDivider()
+            }
+        }
+    }
+
+    // MARK: - Transient and Risk Notices
+
+    private func noticeRow(_ text: String, rule: Color?) -> some View {
+        HStack(spacing: 8) {
+            if let rule {
+                Rectangle()
+                    .fill(rule)
+                    .frame(width: 2)
+                    .accessibilityHidden(true)
+            }
             Text(text)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(HudInk.primary(colorScheme))
-                .lineLimit(4)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .help(text)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .hudTileSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     // MARK: - Persistent Stop Alert & Emergency Stop
 
     /// No timer removes this. Only a resolved condition or Dismiss does.
-    private func stopAlertTile(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Stop alert")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HudInk.critical(colorScheme))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                QuietCapsuleButton(title: "Dismiss", help: "Close this alert. It returns if the condition changes.") {
-                    store.dismissStopAlert()
+    private func stopAlertSection(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Rectangle()
+                .fill(HudInk.critical(colorScheme))
+                .frame(width: 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Stop alert")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(HudInk.critical(colorScheme))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    HairlineButton(title: "Dismiss", help: "Close this alert. It returns if the condition changes.") {
+                        store.dismissStopAlert()
+                    }
+                    .accessibilityLabel("Dismiss stop alert")
                 }
-                .accessibilityLabel("Dismiss stop alert")
+                // The full text stays in the tooltip, in VoiceOver and in the Control Centre.
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(HudInk.primary(colorScheme))
+                    .textSelection(.enabled)
+                    .lineLimit(frozenStopAll == nil ? 6 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(message)
+                    .accessibilityLabel("Stop alert")
+                    .accessibilityValue(message)
             }
-            Text(message)
-                .font(.system(size: 11))
-                .foregroundStyle(HudInk.primary(colorScheme))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Stop alert")
-                .accessibilityValue(message)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .hudTileSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.vertical, 8)
     }
 
     private func runtimeRow(_ lease: RuntimeLeaseV4View) -> some View {
@@ -137,35 +190,35 @@ struct PopoverView: View {
                     .foregroundStyle(HudInk.primary(colorScheme))
                     .fixedSize()
                 Text(lease.owner_id)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(HudInk.secondary(colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(lease.owner_id)
                 Spacer(minLength: 4)
-                Text(CockpitFormatters.cuRate(lease.rate_max_mcu_h))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                Text(CockpitFormatters.cuRateExact(lease.rate_max_mcu_h))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(HudInk.primary(colorScheme))
                     .fixedSize()
             }
             .accessibilityElement(children: .combine)
             // The state and the reservation never shorten. Only the job label does.
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(lease.state.shortLabel)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(HudInk.primary(colorScheme))
                     .fixedSize()
                 Text("· \(lease.job_label)")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(HudInk.muted(colorScheme))
                     .lineLimit(1)
                     .help(lease.job_label)
-                Text("· Reserved \(ColabMonitor.units(lease.reserved_mcu)) CU")
-                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                Text("· Reserved \(CC.cu(lease.reserved_mcu)) CU")
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(HudInk.muted(colorScheme))
                     .fixedSize()
                 Spacer(minLength: 4)
-                QuietCapsuleButton(
+                HairlineButton(
                     title: stopping ? "Stopping…" : "Stop",
                     tint: HudInk.critical(colorScheme),
                     isDisabled: stopping || lease.release_confirmed_wall_s != nil,
@@ -187,11 +240,11 @@ struct PopoverView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(HudInk.primary(colorScheme))
                     .accessibilityAddTraits(.isHeader)
-                ForEach(frozen.lines, id: \.self) { line in
-                    Text(line)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(HudInk.secondary(colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
+                if frozen.lines.count > 4 {
+                    ScrollView { stopAllLines(frozen) }
+                        .frame(height: 112)
+                } else {
+                    stopAllLines(frozen)
                 }
                 if !drift.isEmpty {
                     Text("The open runtimes changed. Review them again.")
@@ -200,11 +253,11 @@ struct PopoverView: View {
                 }
                 HStack(spacing: 6) {
                     Spacer()
-                    QuietCapsuleButton(title: "Cancel", help: "Send no stop") {
+                    HairlineButton(title: "Cancel", help: "Send no stop") {
                         frozenStopAll = nil
                     }
                     if drift.isEmpty {
-                        QuietCapsuleButton(
+                        HairlineButton(
                             title: "Stop \(frozen.leaseIds.count)",
                             tint: HudInk.critical(colorScheme),
                             help: "Stop exactly the runtimes in this list"
@@ -215,16 +268,16 @@ struct PopoverView: View {
                             frozenStopAll = nil
                         }
                     } else {
-                        QuietCapsuleButton(title: "Review again", help: "Freeze the current list") {
+                        HairlineButton(title: "Review again", help: "Freeze the current list") {
                             frozenStopAll = SafetyEngine.freezeStopAll(snap)
                         }
                     }
                 }
             }
         } else {
-            // One row, with the two buttons apart: the HUD has no scroll view.
+            // One row, with the two buttons apart.
             HStack {
-                QuietCapsuleButton(
+                HairlineButton(
                     title: "Stop All…",
                     tint: HudInk.critical(colorScheme),
                     help: "Show each open runtime, then stop them"
@@ -237,8 +290,20 @@ struct PopoverView: View {
         }
     }
 
+    private func stopAllLines(_ frozen: FrozenStopAll) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(frozen.lines, id: \.self) { line in
+                Text(line)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(HudInk.secondary(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var controlCentreButton: some View {
-        QuietCapsuleButton(
+        HairlineButton(
             title: "Control Centre",
             systemName: "macwindow",
             help: "Open the Control Centre (⌘O)"
@@ -249,26 +314,27 @@ struct PopoverView: View {
         .accessibilityHint("Runtimes, launch, budgets and accounts.")
     }
 
-    // MARK: - Tile 1: Two-Tier Status & Active Compute Lanes
+    // MARK: - Status Header & Active Compute Lanes
 
-    private var operationsTile: some View {
+    private var operationsSection: some View {
         let header = store.hudHeader
         let snap = store.snapshot
         let connected = store.daemonConnected && (snap?.daemonConnected ?? false)
         let sublineText = connected ? header.subline : (store.lastDisconnectReason ?? header.subline)
         let sublineColor: Color
         switch header.tone {
-        case .critical:
-            sublineColor = HudInk.critical(colorScheme)
-        case .warning:
+        case .critical, .warning:
             sublineColor = HudInk.warning(colorScheme)
         case .neutral, .muted, .active:
             sublineColor = HudInk.secondary(colorScheme)
         }
+        let hasOpenRuntimes = snap.map { !SafetyEngine.openLeaseIds($0).isEmpty } ?? false
+        // With no Stop All row, the Control Centre button shares the status subline.
+        let buttonOnSubline = !hasOpenRuntimes || frozenStopAll != nil
 
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                // Header Row: Dot + Badge + Headline Meta + Sync Freshness + Sync Icon
+        return VStack(alignment: .leading, spacing: 6) {
+            // Dot, badge, meta and freshness are one spoken element. Sync stays a separate button.
+            HStack(spacing: 6) {
                 HStack(spacing: 6) {
                     QuietStatusDot(
                         color: toneColor(header.tone),
@@ -282,7 +348,7 @@ struct PopoverView: View {
 
                     if !header.headlineMeta.isEmpty {
                         Text(header.headlineMeta)
-                            .font(.system(size: 12))
+                            .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(HudInk.secondary(colorScheme))
                             .lineLimit(1)
                     }
@@ -291,141 +357,138 @@ struct PopoverView: View {
 
                     if !header.syncFreshnessLabel.isEmpty {
                         Text(header.syncFreshnessLabel)
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(HudInk.muted(colorScheme))
                     }
-
-                    BorderlessIconButton(
-                        systemName: "arrow.clockwise",
-                        isDisabled: !connected || store.isBusyAction,
-                        help: "Sync live GCP, Agy, Colab & local probes"
-                    ) {
-                        store.syncTelemetry()
-                    }
                 }
-
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Daemon status")
                 .accessibilityValue("\(header.badge). \(header.headlineMeta). \(header.syncFreshnessLabel)")
 
-                // Plain-English infrastructure summary when idle; concrete fault/hold cause when alerting
+                BorderlessIconButton(
+                    systemName: "arrow.clockwise",
+                    isDisabled: !connected || store.isBusyAction,
+                    help: "Sync live GCP, Agy, Colab & local probes",
+                    accessibilityLabel: "Sync"
+                ) {
+                    store.syncTelemetry()
+                }
+            }
+
+            // Plain-English infrastructure summary when idle; concrete fault/hold cause when alerting
+            HStack(alignment: .center, spacing: 8) {
                 Text(sublineText)
                     .font(.system(size: 11))
                     .foregroundStyle(sublineColor)
-                    .lineLimit((header.tone == .critical || header.tone == .warning || !connected) ? 2 : 1)
-
-                if !connected {
-                    HStack {
-                        if !store.lastShmAgeLabel.isEmpty {
-                            Text(store.lastShmAgeLabel)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(HudInk.muted(colorScheme))
-                        }
-                        Spacer()
-                        QuietCapsuleButton(
-                            title: "Start Daemon",
-                            systemName: "play.fill",
-                            help: "Bootstrap & start local.ultra-cockpit.daemon"
-                        ) {
-                            store.startDaemon()
-                        }
-                    }
-                    .padding(.top, 2)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(sublineText)
+                Spacer(minLength: 4)
+                if buttonOnSubline {
+                    controlCentreButton
                 }
+            }
 
-                // Combined rate bar when any lease is active
-                let scopedLeases: [LeaseView] = {
-                    guard let snap else { return [] }
-                    if let sel = store.selectedAccount {
-                        return snap.activeLeases.filter { $0.accountId == sel.profile.profileId }
-                    }
-                    return snap.activeLeases
-                }()
-                let scopedRate = store.selectedAccount?.combinedRateMcuH ?? snap?.combinedRateMcuH ?? 0
-                let scopedMaxRate = store.selectedAccount?.maxCombinedRateMcuH ?? snap?.maxCombinedRateMcuH ?? 18_000
-
-                if snap != nil, connected, !scopedLeases.isEmpty || scopedRate > 0 {
-                    let frac = scopedMaxRate > 0
-                        ? Double(scopedRate) / Double(scopedMaxRate)
-                        : 0
-                    let overLimit = scopedRate > scopedMaxRate
-                    VStack(spacing: 4) {
-                        HStack {
-                            Text("Local plan · Rate limit")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(HudInk.muted(colorScheme))
-                            Spacer()
-                            Text("\(CockpitFormatters.cuRate(scopedRate)) / \(CockpitFormatters.cuRate(scopedMaxRate))")
-                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(overLimit ? HudInk.critical(colorScheme) : HudInk.secondary(colorScheme))
-                        }
-                        QuietProgressBar(
-                            fraction: frac,
-                            tint: overLimit ? HudInk.critical(colorScheme) : HudInk.accent(colorScheme),
-                            height: 5.5
-                        )
-                    }
-                    .padding(.top, 2)
-                }
-
-                // Active / Non-Released Leases. Stop stays available with the last known list:
-                // a lost subscription does not mean that the daemon cannot take a stop.
-                if let snap, !SafetyEngine.openLeaseIds(snap).isEmpty {
-                    let runtimes = snap.runtimeLeases.filter { !$0.state.isTerminal }
-                    let scoped = runtimes.filter {
-                        store.selectedAccount == nil
-                            || $0.profile_id == store.selectedAccount?.profile.profileId
-                    }
-                    if !connected {
-                        Text("Last known runtimes")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HudInk.warning(colorScheme))
-                    }
-                    ForEach(scoped, id: \.lease_id) { lease in
-                        HairlineDivider().padding(.vertical, 2)
-                        runtimeRow(lease)
-                    }
-                    if scoped.count < runtimes.count {
-                        Text("\(runtimes.count - scoped.count) more in other accounts")
-                            .font(.system(size: 11))
+            if !connected {
+                HStack {
+                    if !store.lastShmAgeLabel.isEmpty {
+                        Text(store.lastShmAgeLabel)
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(HudInk.muted(colorScheme))
                     }
-                    stopAllBlock(snap)
-                } else if snap != nil, connected, !scopedLeases.isEmpty {
-                    ForEach(scopedLeases) { lease in
-                        HairlineDivider().padding(.vertical, 2)
-                        leaseRow(lease)
+                    Spacer()
+                    HairlineButton(
+                        title: "Start Daemon",
+                        systemName: "play.fill",
+                        help: "Bootstrap & start local.ultra-cockpit.daemon"
+                    ) {
+                        store.startDaemon()
                     }
                 }
-                if let snap, connected, snap.settlement.awaitingBalanceRefresh || snap.reconciliationPending {
-                    Text(snap.settlement.label)
-                        .font(.system(size: 11))
+            }
+
+            // Combined rate bar when any lease is active
+            let scopedLeases: [LeaseView] = {
+                guard let snap else { return [] }
+                if let sel = store.selectedAccount {
+                    return snap.activeLeases.filter { $0.accountId == sel.profile.profileId }
+                }
+                return snap.activeLeases
+            }()
+            let scopedRate = store.selectedAccount?.combinedRateMcuH ?? snap?.combinedRateMcuH ?? 0
+            let scopedMaxRate = store.selectedAccount?.maxCombinedRateMcuH ?? snap?.maxCombinedRateMcuH ?? 18_000
+
+            if snap != nil, connected, !scopedLeases.isEmpty || scopedRate > 0 {
+                let frac = scopedMaxRate > 0
+                    ? Double(scopedRate) / Double(scopedMaxRate)
+                    : 0
+                let overLimit = scopedRate > scopedMaxRate
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("Local plan · Rate limit")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HudInk.muted(colorScheme))
+                        Spacer()
+                        Text("\(CC.cu(scopedRate)) / \(CockpitFormatters.cuRateExact(scopedMaxRate))")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(overLimit ? HudInk.warning(colorScheme) : HudInk.secondary(colorScheme))
+                    }
+                    .accessibilityElement(children: .combine)
+                    QuietProgressBar(
+                        fraction: frac,
+                        tint: overLimit ? HudInk.warning(colorScheme) : HudInk.primary(colorScheme).opacity(0.8)
+                    )
+                }
+            }
+
+            // Active / Non-Released Leases. Stop stays available with the last known list:
+            // a lost subscription does not mean that the daemon cannot take a stop.
+            if let snap, hasOpenRuntimes {
+                let runtimes = snap.runtimeLeases.filter { !$0.state.isTerminal }
+                let scoped = runtimes.filter {
+                    store.selectedAccount == nil
+                        || $0.profile_id == store.selectedAccount?.profile.profileId
+                }
+                if !connected {
+                    Text("Last known runtimes")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HudInk.warning(colorScheme))
                 }
-
-                // The Stop All row holds this button while open runtimes show.
-                if frozenStopAll != nil || snap.map({ SafetyEngine.openLeaseIds($0).isEmpty }) ?? true {
-                    HStack {
-                        Spacer()
-                        controlCentreButton
-                    }
+                ForEach(scoped.filter { $0.release_confirmed_wall_s == nil }, id: \.lease_id) { lease in
+                    HairlineDivider()
+                    runtimeRow(lease)
+                }
+                // A released runtime takes no stop. One line holds the count and the reserved CU.
+                let released = scoped.filter { $0.release_confirmed_wall_s != nil }
+                if !released.isEmpty {
+                    let held = released.reduce(Int64(0)) { $0 + $1.reserved_mcu }
+                    Text((released.count == 1
+                        ? "1 released runtime waits for settlement"
+                        : "\(released.count) released runtimes wait for settlement")
+                        + " · \(CC.cu(held)) CU")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(HudInk.muted(colorScheme))
+                }
+                if scoped.count < runtimes.count {
+                    Text("\(runtimes.count - scoped.count) more in other accounts")
+                        .font(.system(size: 11))
+                        .foregroundStyle(HudInk.muted(colorScheme))
+                }
+                stopAllBlock(snap)
+            } else if snap != nil, connected, !scopedLeases.isEmpty {
+                ForEach(scopedLeases) { lease in
+                    HairlineDivider()
+                    leaseRow(lease)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-
-            if store.accountScopeOptions.count > 1 {
-                HairlineDivider()
-                AccountScopeSwitch(
-                    options: store.accountScopeOptions,
-                    selection: $store.selectedAccountId
-                )
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+            if let snap, connected, snap.settlement.awaitingBalanceRefresh || snap.reconciliationPending {
+                Text(snap.settlement.label)
+                    .font(.system(size: 11))
+                    .foregroundStyle(HudInk.warning(colorScheme))
             }
         }
-        .hudTileSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .animation(HudMotion.tabSwitch, value: store.selectedAccountId)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private func leaseRow(_ lease: LeaseView) -> some View {
@@ -444,35 +507,31 @@ struct PopoverView: View {
                     .foregroundStyle(HudInk.primary(colorScheme))
 
                 Text("\(lease.ownerId) · \(lease.state.shortLabel)")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(HudInk.secondary(colorScheme))
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
-                Text(CockpitFormatters.cuRate(lease.rateMaxMcuH))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                Text(CockpitFormatters.cuRateExact(lease.rateMaxMcuH))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(HudInk.primary(colorScheme))
             }
 
-            HStack(spacing: 6) {
-                Text("\(lease.jobLabel) · Reserved \(CockpitFormatters.cuShort(lease.reservedMcu)) CU")
-                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(HudInk.muted(colorScheme))
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-            }
+            Text("\(lease.jobLabel) · Reserved \(CC.cu(lease.reservedMcu)) CU")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(HudInk.muted(colorScheme))
+                .lineLimit(1)
         }
+        .accessibilityElement(children: .combine)
     }
 
-    // MARK: - Tile 2: Zero-Scrollbar Tabbed Body (Usage | Services | Checks)
+    // MARK: - Scrolling Body (Usage | Services | Checks)
 
-    private var telemetryTile: some View {
+    private var telemetryBody: some View {
         let snap = store.snapshot
 
-        return VStack(spacing: 0) {
+        return ScrollView(.vertical) {
             SmoothMorphLayout(activeTag: store.activeTab.rawValue) {
                 switch store.activeTab {
                 case .overview:
@@ -490,13 +549,17 @@ struct PopoverView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .clipped()
-
-            HairlineDivider()
-            footerBar
+            .padding(.vertical, 11)
         }
-        .hudTileSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .scrollPosition($bodyScroll)
+        .scrollBounceBehavior(.basedOnSize)
+        // A scroll bar would take 15 pt from the right edge. The footer shows that more follows.
+        .scrollIndicators(.never)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.containerSize.height < geometry.contentSize.height - 8
+        } action: { _, more in
+            hasMoreBelow = more
+        }
         .animation(HudMotion.tabSwitch, value: store.activeTab)
         .animation(HudMotion.tabSwitch, value: store.selectedAccountId)
     }
@@ -527,11 +590,11 @@ struct PopoverView: View {
                 Spacer(minLength: 4)
                 if isInactiveSingle, let acct = selectedAcct {
                     Text(store.agyScopeTag)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(HudInk.muted(colorScheme))
                         .lineLimit(1)
                     if store.daemonConnected {
-                        QuietCapsuleButton(
+                        HairlineButton(
                             title: "Set active",
                             isDisabled: store.isBusyAction,
                             help: "Tag \(acct.profile.alias) as the active signed-in agy CLI account"
@@ -542,7 +605,7 @@ struct PopoverView: View {
                 } else if let q {
                     if q.ok {
                         Text(store.agyScopeTag.isEmpty ? "agy \(q.cliVersion)" : store.agyScopeTag)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: 11))
                             .foregroundStyle(HudInk.muted(colorScheme))
                     } else {
                         Text(q.error ?? "Unavailable")
@@ -564,10 +627,11 @@ struct PopoverView: View {
                         let lowQuota = row.remainingPct <= 20
                         let activeTint: Color = lowQuota
                             ? HudInk.warning(colorScheme)
-                            : (row.isFocal ? HudInk.accent(colorScheme) : HudInk.primary(colorScheme).opacity(0.82))
+                            : HudInk.primary(colorScheme).opacity(row.isFocal ? 0.92 : 0.66)
                         let barTint: Color = isInactiveSingle
                             ? HudInk.muted(colorScheme).opacity(0.75)
                             : activeTint
+                        let spokenReset = row.resetCountdown.map { ", resets in \($0)" } ?? ""
                         let isUntouched3P = !row.label.hasPrefix("Gemini") && row.remainingPct == 100
                         let rightText = row.resetCountdown.map { "\(row.remainingPct)% · \($0)" } ?? "\(row.remainingPct)%"
 
@@ -584,12 +648,11 @@ struct PopoverView: View {
 
                             QuietProgressBar(
                                 fraction: Double(row.remainingPct) / 100.0,
-                                tint: barTint,
-                                height: 5.5
+                                tint: barTint
                             )
 
                             Text(rightText)
-                                .font(.system(size: 11, weight: (row.isFocal || lowQuota) && !isInactiveSingle ? .semibold : .medium, design: .monospaced).monospacedDigit())
+                                .font(.system(size: 11, weight: (row.isFocal || lowQuota) && !isInactiveSingle ? .semibold : .medium).monospacedDigit())
                                 .foregroundStyle(
                                     isInactiveSingle
                                         ? HudInk.muted(colorScheme)
@@ -600,6 +663,11 @@ struct PopoverView: View {
                                 .frame(width: 104, alignment: .trailing)
                                 .lineLimit(1)
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(row.label)
+                        .accessibilityValue(
+                            "\(row.remainingPct) percent remaining\(spokenReset)"
+                                + (isInactiveSingle ? ", cached" : ""))
                     }
                 }
             } else if isInactiveSingle {
@@ -609,14 +677,14 @@ struct PopoverView: View {
                     .lineLimit(2)
             } else {
                 Text(snap?.allowances.codingWindowLabel ?? "Waiting for quota sync")
-                    .font(.system(size: 12, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(HudInk.secondary(colorScheme))
                     .lineLimit(1)
             }
 
             if let inactiveLine = store.inactiveAgySummary {
                 Text(inactiveLine)
-                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(HudInk.muted(colorScheme))
                     .lineLimit(1)
             }
@@ -638,7 +706,7 @@ struct PopoverView: View {
                     .foregroundStyle(HudInk.primary(colorScheme))
                 Spacer()
                 Text("\(CockpitFormatters.usd(spent)) / \(CockpitFormatters.usd(cap))")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(HudInk.primary(colorScheme))
             }
             .accessibilityElement(children: .combine)
@@ -646,8 +714,7 @@ struct PopoverView: View {
             .accessibilityValue("\(CockpitFormatters.usd(spent)) of \(CockpitFormatters.usd(cap))")
             QuietProgressBar(
                 fraction: frac,
-                tint: spent >= cap ? HudInk.critical(colorScheme) : HudInk.primary(colorScheme).opacity(0.85),
-                height: 5.5
+                tint: spent >= cap ? HudInk.warning(colorScheme) : HudInk.primary(colorScheme).opacity(0.8)
             )
             HStack {
                 if let bq {
@@ -663,7 +730,7 @@ struct PopoverView: View {
                             .lineLimit(1)
                     } else {
                         Text("Net \(CockpitFormatters.usd(bq.netUusd)) · Credits \(CockpitFormatters.usd(bq.creditsUusd))")
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(HudInk.secondary(colorScheme))
                             .lineLimit(1)
                     }
@@ -679,7 +746,7 @@ struct PopoverView: View {
                 }
                 Spacer()
                 Text("\(CockpitFormatters.usd(hourly))/hr")
-                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(HudInk.muted(colorScheme))
             }
 
@@ -690,7 +757,7 @@ struct PopoverView: View {
                     .joined(separator: "  ·  ")
                 if !splitLine.isEmpty {
                     Text(splitLine)
-                        .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(HudInk.muted(colorScheme))
                         .lineLimit(1)
                 }
@@ -711,7 +778,7 @@ struct PopoverView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if store.daemonConnected {
-                    QuietCapsuleButton(
+                    HairlineButton(
                         title: "Refresh",
                         isDisabled: store.isBusyAction,
                         help: selectedAcct.map { "Check \($0.profile.alias) Colab account only" } ?? "Check all Colab accounts"
@@ -772,7 +839,6 @@ struct PopoverView: View {
         }
         let fleetMcu = freshReadings.reduce(Int64(0)) { $0 + $1.1.balanceMcu }
         let fleetRate = freshReadings.reduce(Int64(0)) { $0 + $1.1.rateMcuH }
-        let fleetAssign = freshReadings.reduce(UInt32(0)) { $0 + $1.1.activeAssignments }
         let missingAccount = accounts.first { acct in
             let issue = (acct.monitor ?? acct.colabApi?.monitor)?.check?.issue
             return issue == "credentials_missing" || issue == "rejected"
@@ -781,16 +847,12 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !freshReadings.isEmpty {
                 HStack {
-                    Text("\(ColabMonitor.units(fleetMcu)) CU")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
+                    Text("\(CC.cu(fleetMcu)) CU")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(HudInk.primary(colorScheme))
                     Spacer()
-                    Text("\(ColabMonitor.units(fleetRate)) CU/h")
-                        .font(.system(size: 12, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(fleetRate > 0 ? HudInk.accent(colorScheme) : HudInk.secondary(colorScheme))
-                    Spacer()
-                    Text(fleetAssign == 1 ? "1 assignment" : "\(fleetAssign) assignments")
-                        .font(.system(size: 12))
+                    Text(CockpitFormatters.cuRateExact(fleetRate))
+                        .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(HudInk.secondary(colorScheme))
                 }
             } else {
@@ -803,7 +865,7 @@ struct PopoverView: View {
                     .foregroundStyle(HudInk.warning(colorScheme))
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(accounts) { acct in
                     accountSummaryRow(acct, now: now, connected: connected)
                 }
@@ -836,9 +898,9 @@ struct PopoverView: View {
             let floorHit = cur.balanceMcu <= acct.colabFloorMcu
             dotTone = floorHit ? .critical : (cur.rateMcuH > 0 ? .active : .neutral)
             outlined = false
-            let rateSuffix = cur.rateMcuH > 0 ? " · \(CockpitFormatters.cuRate(cur.rateMcuH))" : ""
-            rightValue = "\(ColabMonitor.units(cur.balanceMcu)) CU\(rateSuffix)"
-            valueColor = floorHit ? HudInk.critical(colorScheme) : HudInk.primary(colorScheme)
+            let rateSuffix = cur.rateMcuH > 0 ? " · \(CockpitFormatters.cuRateExact(cur.rateMcuH))" : ""
+            rightValue = "\(CC.cu(cur.balanceMcu)) CU\(rateSuffix)"
+            valueColor = floorHit ? HudInk.warning(colorScheme) : HudInk.primary(colorScheme)
         } else if let issue = mon?.check?.issue {
             dotTone = .warning
             outlined = true
@@ -863,28 +925,23 @@ struct PopoverView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(HudInk.primary(colorScheme))
                     .lineLimit(1)
-                Text(acct.profile.shortCode)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(HudInk.muted(colorScheme))
+                if !acct.profile.repeatsShortCode {
+                    Text(acct.profile.shortCode)
+                        .font(.system(size: 11))
+                        .foregroundStyle(HudInk.muted(colorScheme))
+                }
                 Spacer(minLength: 4)
                 Text(rightValue)
-                    .font(.system(size: 11, weight: cur != nil ? .medium : .regular, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 11, weight: cur != nil ? .medium : .regular).monospacedDigit())
                     .foregroundStyle(valueColor)
                     .lineLimit(1)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
                     .foregroundStyle(isHovered ? HudInk.secondary(colorScheme) : HudInk.muted(colorScheme))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3.5)
-            .background(
-                Color.primary.opacity(
-                    isHovered
-                        ? (colorScheme == .dark ? 0.11 : 0.08)
-                        : (colorScheme == .dark ? 0.05 : 0.035)
-                ),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
+            .padding(.vertical, 4)
+            .background(isHovered ? Color.primary.opacity(0.06) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.985))
@@ -912,10 +969,10 @@ struct PopoverView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(HudInk.primary(colorScheme))
                     Text("\(svcsUp)/\(svcs.count) running")
-                        .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                        .foregroundStyle((svcs.isEmpty || svcsUp == svcs.count) ? HudInk.secondary(colorScheme) : HudInk.critical(colorScheme))
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle((svcs.isEmpty || svcsUp == svcs.count) ? HudInk.secondary(colorScheme) : HudInk.warning(colorScheme))
                     Spacer(minLength: 4)
-                    QuietCapsuleButton(
+                    HairlineButton(
                         title: "Doctor",
                         isDisabled: !store.daemonConnected || store.isBusyAction,
                         help: "Run read-only Mac security and loopback checks"
@@ -933,7 +990,7 @@ struct PopoverView: View {
                         ForEach(svcs) { svc in
                             HStack(spacing: 7) {
                                 QuietStatusDot(
-                                    color: svc.ok ? HudInk.primary(colorScheme) : HudInk.critical(colorScheme),
+                                    color: svc.ok ? HudInk.primary(colorScheme) : HudInk.warning(colorScheme),
                                     size: 6
                                 )
                                 Text(CockpitFormatters.serviceShortName(svc.label))
@@ -946,8 +1003,8 @@ struct PopoverView: View {
                                 Spacer(minLength: 4)
                                 let statusVal = svc.ok ? (svc.latencyMs.map { "\($0) ms" } ?? "Running") : "Offline"
                                 Text(statusVal)
-                                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                    .foregroundStyle(svc.ok ? HudInk.secondary(colorScheme) : HudInk.critical(colorScheme))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(svc.ok ? HudInk.secondary(colorScheme) : HudInk.warning(colorScheme))
                             }
                         }
                     }
@@ -1005,7 +1062,7 @@ struct PopoverView: View {
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 Text(CockpitFormatters.usd(svc.grossUusd))
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                                     .foregroundStyle(HudInk.primary(colorScheme))
                             }
                         }
@@ -1022,7 +1079,7 @@ struct PopoverView: View {
                             .foregroundStyle(HudInk.primary(colorScheme))
                         Spacer(minLength: 4)
                         Text("Video \(a.flowVideoUsed)/\(CockpitFormatters.commaInt(vCap)) · Music \(a.flowMusicUsed)/\(CockpitFormatters.commaInt(mCap))")
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(HudInk.secondary(colorScheme))
                     }
                 }
@@ -1030,7 +1087,7 @@ struct PopoverView: View {
         }
     }
 
-    // MARK: - Tab 3: Checks (Option 3A — Plain-English Grouped Health, Zero Scrollbars)
+    // MARK: - Tab 3: Checks (Option 3A — Plain-English Grouped Health)
 
     private struct CheckDisplayItem: Identifiable {
         let id: String
@@ -1057,7 +1114,7 @@ struct PopoverView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(HudInk.primary(colorScheme))
                 Spacer(minLength: 4)
-                QuietCapsuleButton(
+                HairlineButton(
                     title: "Re-check",
                     isDisabled: !store.daemonConnected || store.isBusyAction,
                     help: "Re-run Mac CLI, vector & doctor checks"
@@ -1091,8 +1148,8 @@ struct PopoverView: View {
                             .foregroundStyle(HudInk.primary(colorScheme))
                         Spacer(minLength: 4)
                         Text(colabFailed > 0 ? "\(colabFailed) failed" : "\(colabPassed)/\(colabTotal) verified")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(colabFailed > 0 ? HudInk.critical(colorScheme) : HudInk.secondary(colorScheme))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(colabFailed > 0 ? HudInk.warning(colorScheme) : HudInk.secondary(colorScheme))
                     }
                     .contentShape(Rectangle())
                 }
@@ -1110,10 +1167,11 @@ struct PopoverView: View {
                             : (acct.g1Passed ? "G11 pending" : (acct.g11Passed ? "G1 pending" : "G1/G11 pending"))
                         return "\(acct.profile.shortCode): \(status)"
                     }.joined(separator: "  ·  ")
-                    Text("Per-account launch unlock · \(gateSummary)")
-                        .font(.system(size: 11, design: .monospaced))
+                    Text("Launch unlock · \(gateSummary)")
+                        .font(.system(size: 11))
                         .foregroundStyle(HudInk.muted(colorScheme))
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 AccordionReveal(isExpanded: showColabDrills) {
@@ -1173,9 +1231,9 @@ struct PopoverView: View {
                 title: g12Info.title,
                 subtitle: agyVersion,
                 statusLabel: agyFail ? "Failed" : (agyOk ? "Ready" : "Not run"),
-                dotColor: agyFail ? HudInk.critical(colorScheme) : (agyOk ? HudInk.primary(colorScheme) : HudInk.muted(colorScheme)),
+                dotColor: agyFail ? HudInk.warning(colorScheme) : (agyOk ? HudInk.primary(colorScheme) : HudInk.muted(colorScheme)),
                 outlinedDot: !agyOk && !agyFail,
-                statusColor: agyFail ? HudInk.critical(colorScheme) : (agyOk ? HudInk.primary(colorScheme) : HudInk.muted(colorScheme)),
+                statusColor: agyFail ? HudInk.warning(colorScheme) : (agyOk ? HudInk.primary(colorScheme) : HudInk.muted(colorScheme)),
                 detailText: g12.map { "\(g12Info.purpose) (\($0.evidenceSummary))" } ?? g12Info.purpose
             )
         )
@@ -1218,7 +1276,7 @@ struct PopoverView: View {
                 outlined = false
             case .fail:
                 statusWord = "Failed"
-                color = HudInk.critical(colorScheme)
+                color = HudInk.warning(colorScheme)
                 outlined = false
             case .stale:
                 statusWord = "Stale"
@@ -1262,7 +1320,7 @@ struct PopoverView: View {
                 detail = "\(info.purpose) (\(gate.evidenceSummary))"
             case .fail:
                 statusWord = "Failed"
-                color = HudInk.critical(colorScheme)
+                color = HudInk.warning(colorScheme)
                 outlined = false
                 detail = "\(info.purpose) (\(gate.evidenceSummary))"
             case .stale:
@@ -1309,7 +1367,7 @@ struct PopoverView: View {
                     .lineLimit(1)
                 if !item.subtitle.isEmpty {
                     Text(item.subtitle)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(HudInk.muted(colorScheme))
                         .lineLimit(1)
                 }
@@ -1320,12 +1378,13 @@ struct PopoverView: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, titleSize >= 12 ? 3.5 : 2.5)
-            .background(
-                isSelected
-                    ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
-                    : (isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
+            .background(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+            // A 2 pt rule marks the selected check. Its detail shows below the list.
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(isSelected ? HudInk.primary(colorScheme) : .clear)
+                    .frame(width: 2)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.985))
@@ -1338,45 +1397,44 @@ struct PopoverView: View {
 
     // MARK: - Footer Bar
 
+    /// Sync and Start Daemon are in the header, so the footer does not repeat them.
     private var footerBar: some View {
-        HStack(spacing: 6) {
-            HudTabSwitch(selection: $store.activeTab)
+        VStack(spacing: 0) {
+            HairlineDivider()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HudTabSwitch(selection: $store.activeTab)
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-            FooterTextButton(
-                title: "Pin",
-                isActive: store.isPinned,
-                help: store.isPinned ? "Unpin HUD back to menu bar" : "Pin HUD floating on desktop (draggable)"
-            ) {
-                withAnimation(HudMotion.hover) {
-                    store.isPinned.toggle()
+                if hasMoreBelow {
+                    Text("More below ↓")
+                        .font(.system(size: 11))
+                        .foregroundStyle(HudInk.muted(colorScheme))
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 4)
+                }
+
+                FooterTextButton(
+                    title: "Pin",
+                    isActive: store.isPinned,
+                    help: store.isPinned ? "Unpin HUD back to menu bar" : "Pin HUD floating on desktop (draggable)"
+                ) {
+                    withAnimation(HudMotion.hover) {
+                        store.isPinned.toggle()
+                    }
+                }
+
+                FooterTextButton(
+                    title: "Quit",
+                    help: "Quit Ultra Cockpit"
+                ) {
+                    NSApp.terminate(nil)
                 }
             }
-
-            FooterTextButton(
-                title: store.daemonConnected ? "Sync" : "Start",
-                help: store.daemonConnected
-                    ? "Sync live telemetry via ultra-daemon"
-                    : "Start local.ultra-cockpit.daemon LaunchAgent"
-            ) {
-                if store.daemonConnected {
-                    store.syncTelemetry()
-                } else {
-                    store.startDaemon()
-                }
-            }
-
-            FooterTextButton(
-                title: "Quit",
-                help: "Quit Ultra Cockpit"
-            ) {
-                NSApp.terminate(nil)
-            }
+            .padding(.horizontal, 14)
+            .padding(.top, 7)
+            .padding(.bottom, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8.5)
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
     }
 
     // MARK: - Color Mapping
@@ -1386,15 +1444,14 @@ struct PopoverView: View {
         case .neutral: return HudInk.primary(colorScheme)
         case .muted: return HudInk.muted(colorScheme)
         case .active: return HudInk.accent(colorScheme)
-        case .warning: return HudInk.warning(colorScheme)
-        case .critical: return HudInk.critical(colorScheme)
+        case .warning, .critical: return HudInk.warning(colorScheme)
         }
     }
 
     private func leaseDotColor(_ state: LeaseState) -> Color {
         switch state {
         case .active, .starting, .reserved:
-            return HudInk.accent(colorScheme)
+            return store.daemonConnected ? HudInk.accent(colorScheme) : HudInk.muted(colorScheme)
         case .unknown, .stopRequested, .releaseConfirmed, .settling:
             return HudInk.warning(colorScheme)
         case .released, .voided:

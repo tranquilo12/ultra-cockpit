@@ -27,6 +27,20 @@ struct AdmissionOutcome: Equatable {
     let decision: RuntimeAdmissionDecision
 }
 
+/// Asks the person for one proof. The app uses `HumanAuthBridge`.
+typealias HumanAuthorizer = @Sendable (PublicIpcRequest) async throws -> HumanAuthProof
+
+/// The height limit of the HUD, with its outer gutter.
+enum HudMetrics {
+    /// The HUD fits a 13 inch screen.
+    static let maxHeight: CGFloat = 700
+
+    /// A screen with less visible height lowers the limit.
+    static func maxHeight(visibleScreenHeight: CGFloat) -> CGFloat {
+        min(maxHeight, max(320, visibleScreenHeight - 8))
+    }
+}
+
 /// Socket calls block their thread. A separate GCD queue adds threads when calls wait, so a slow
 /// sync cannot hold back a stop as the fixed Swift task pool could.
 private let ipcQueue = DispatchQueue(
@@ -94,6 +108,10 @@ final class CockpitStore {
     func showAdmissionForRendering(_ outcome: AdmissionOutcome) {
         lastAdmission = outcome
     }
+
+    /// Tests answer here, because a Touch ID prompt needs a person. The release build has no
+    /// such member.
+    @ObservationIgnored var authorizerForTesting: HumanAuthorizer?
     #endif
     /// Independent of `isBusyAction`: a stop never waits for a sync or a probe.
     var isStoppingAction: Bool { !stopsInFlight.isEmpty }
@@ -101,6 +119,8 @@ final class CockpitStore {
 
     var statusBanner: String?
     var isBusyAction: Bool = false
+    /// The HUD body scrolls inside this height.
+    var hudMaxHeight: CGFloat = HudMetrics.maxHeight
     var selectedAccountId: String? {
         didSet {
             if oldValue != selectedAccountId {
@@ -132,6 +152,7 @@ final class CockpitStore {
                 syncHudPropertiesFromLatest()
             }
             updateTickTimer()
+            emitMenuBarIfChanged()
         }
     }
 
@@ -140,6 +161,7 @@ final class CockpitStore {
             currentWallS = Int64(Date().timeIntervalSince1970)
             if isControlCentreOpen { syncHudPropertiesFromLatest() }
             updateTickTimer()
+            emitMenuBarIfChanged()
         }
     }
     var hasVisibleSurface: Bool { SurfaceTickerState.hasVisibleSurface(popover: isPopoverOpen, controlCentre: isControlCentreOpen) }
@@ -233,16 +255,9 @@ final class CockpitStore {
             snapshot: latestSnapshot,
             shmFallback: latestShmFallback,
             daemonConnected: latestDaemonConnected,
-            nowWallS: currentWallS
+            nowWallS: currentWallS,
+            showsCountdown: hasVisibleSurface
         )
-    }
-
-    var hasLiveCooldown: Bool {
-        guard let snap = latestSnapshot, latestDaemonConnected else { return false }
-        if let rem = SafetyEngine.remainingCooldownS(snapshot: snap, nowWallS: currentWallS), rem > 0 {
-            return true
-        }
-        return false
     }
 
     // MARK: - Push & Timer Lifecycle
@@ -871,7 +886,7 @@ final class CockpitStore {
         var proof: HumanAuthProof?
         if needsApproval {
             do {
-                proof = try await HumanAuthBridge().authorize(request)
+                proof = try await authorize(request)
             } catch {
                 return finish(ActionResult(
                     ok: false, message: "No approval: \(error.localizedDescription)"))
@@ -900,6 +915,13 @@ final class CockpitStore {
                 ok: false,
                 message: "Result unknown: \(error.localizedDescription). Check the list before you try again."))
         }
+    }
+
+    private func authorize(_ request: PublicIpcRequest) async throws -> HumanAuthProof {
+        #if DEBUG
+        if let authorizerForTesting { return try await authorizerForTesting(request) }
+        #endif
+        return try await HumanAuthBridge().authorize(request)
     }
 
     private func finish(_ result: ActionResult) -> ActionResult {

@@ -19,12 +19,27 @@ enum CC {
 
     static func rate(_ mcuH: Int64) -> String { cu(mcuH) + " CU/h" }
 
-    static func time(_ wallS: Int64?) -> String {
+    /// `20:16:05` today, `Dec 15, 20:16` on another day of this year. One 24-hour clock, so
+    /// that a column of times aligns.
+    static func time(_ wallS: Int64?, now: Date = Date()) -> String {
         guard let wallS else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(wallS))
-        return Calendar.current.isDateInToday(date)
-            ? date.formatted(date: .omitted, time: .standard)
-            : date.formatted(date: .abbreviated, time: .shortened)
+        let calendar = Calendar.current
+        if calendar.isDate(date, inSameDayAs: now) { return todayFormat.string(from: date) }
+        return calendar.isDate(date, equalTo: now, toGranularity: .year)
+            ? dayFormat.string(from: date)
+            : yearFormat.string(from: date)
+    }
+
+    private static let todayFormat = fixedFormat("HH:mm:ss")
+    private static let dayFormat = fixedFormat("MMM d, HH:mm")
+    private static let yearFormat = fixedFormat("MMM d yyyy, HH:mm")
+
+    private static func fixedFormat(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = pattern
+        return formatter
     }
 
     static func duration(_ seconds: Int64) -> String {
@@ -111,6 +126,8 @@ extension CCSection where Actions == EmptyView {
 struct CCHead: View {
     let text: String
     var numeric = false
+    /// Extra room before a column whose values differ in form from the ones at its left.
+    var leadingGap: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -118,6 +135,7 @@ struct CCHead: View {
             .font(CC.note)
             .foregroundStyle(HudInk.muted(scheme))
             .lineLimit(1)
+            .padding(.leading, leadingGap)
             .gridColumnAlignment(numeric ? .trailing : .leading)
     }
 }
@@ -127,6 +145,7 @@ struct CCNumber: View {
     let column: String
     let value: String
     var tone: Color? = nil
+    var leadingGap: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -135,6 +154,7 @@ struct CCNumber: View {
             .foregroundStyle(tone ?? HudInk.primary(scheme))
             .lineLimit(1)
             .fixedSize()
+            .padding(.leading, leadingGap)
             .accessibilityLabel(column)
             .accessibilityValue(value)
     }
@@ -152,13 +172,22 @@ struct CCPair: View {
     let top: String
     let bottom: String
     var bottomTone: Color? = nil
+    /// The top line is an identifier that the person can copy.
+    var code = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(top)
-                .font(CC.body)
-                .foregroundStyle(HudInk.primary(scheme))
+            if code {
+                Text(top)
+                    .font(CC.code)
+                    .foregroundStyle(HudInk.primary(scheme))
+                    .textSelection(.enabled)
+            } else {
+                Text(top)
+                    .font(CC.body)
+                    .foregroundStyle(HudInk.primary(scheme))
+            }
             Text(bottom)
                 .font(CC.note)
                 .foregroundStyle(bottomTone ?? HudInk.muted(scheme))
@@ -174,6 +203,8 @@ struct CCFact: View {
     let label: String
     let value: String
     var tone: Color? = nil
+    /// Numbers align right. It sets the whole grid column, so give one value to all rows of a grid.
+    var numeric = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -186,7 +217,9 @@ struct CCFact: View {
                 .font(CC.body.monospacedDigit())
                 .foregroundStyle(tone ?? HudInk.primary(scheme))
                 .textSelection(.enabled)
+                .multilineTextAlignment(numeric ? .trailing : .leading)
                 .fixedSize(horizontal: false, vertical: true)
+                .gridColumnAlignment(numeric ? .trailing : .leading)
                 .accessibilityLabel(label)
                 .accessibilityValue(value)
         }

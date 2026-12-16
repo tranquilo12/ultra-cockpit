@@ -17,6 +17,12 @@ final class StandInDaemon: @unchecked Sendable {
     private var clients: Set<Int32> = []
     /// Request name, such as `Subscribe`, to the JSON payload of its reply.
     private var replies: [String: String] = [:]
+    /// Connections that sent `Subscribe`. `push` writes to them.
+    private var subscribers: Set<Int32> = []
+    /// Request name to the gate that keeps its reply back.
+    private var gates: [String: DispatchSemaphore] = [:]
+    /// Each request line that arrived, in order.
+    private var log: [(name: String, line: Data)] = []
 
     init() throws {
         // `sun_path` holds 104 bytes, so the folder name stays short.
@@ -33,15 +39,47 @@ final class StandInDaemon: @unchecked Sendable {
     }
 
     func snapshot(_ snapshot: CockpitSnapshot) throws {
+        reply("Subscribe", payload: try Self.snapshotPayload(snapshot))
+    }
+
+    static func snapshotPayload(_ snapshot: CockpitSnapshot) throws -> String {
         let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
-        reply("Subscribe", payload: "{\"Snapshot\":\(json)}")
+        return "{\"Snapshot\":\(json)}"
+    }
+
+    /// Send a later snapshot to each subscriber, as the daemon does after a change.
+    func push(_ snapshot: CockpitSnapshot) throws {
+        let line = Self.responseLine(key: "", payload: try Self.snapshotPayload(snapshot))
+        for client in lock.withLock({ subscribers }) {
+            try UnixIpcClient.writeAll(fd: client, data: line)
+        }
+    }
+
+    /// Keep the reply to `request` back until `release`.
+    func hold(_ request: String) {
+        lock.withLock { gates[request] = DispatchSemaphore(value: 0) }
+    }
+
+    func release(_ request: String) {
+        lock.withLock { gates.removeValue(forKey: request) }?.signal()
+    }
+
+    /// The bodies of the requests with this name that arrived.
+    func received(_ request: String) -> [[String: Any]] {
+        lock.withLock { log.filter { $0.name == request } }.map { entry in
+            let envelope = (try? JSONSerialization.jsonObject(with: entry.line)) as? [String: Any]
+            let body = envelope?["request"] as? [String: Any]
+            return body?[request] as? [String: Any] ?? [:]
+        }
     }
 
     /// The status page v3 that the store reads when the daemon does not answer.
-    func writeStatusPage(snapshotSeq: UInt64, capturedWallS: Int64) throws {
+    func writeStatusPage(
+        snapshotSeq: UInt64, capturedWallS: Int64, instanceId: UInt64 = 0x5EED_0001
+    ) throws {
         var copy = UltraShmCopy()
         copy.daemon_pid = UInt32(getpid())
-        copy.daemon_instance_id = 0x5EED_0001
+        copy.daemon_instance_id = instanceId
         copy.snapshot_seq = snapshotSeq
         copy.captured_wall_s = capturedWallS
         copy.ledger_age_s = 42
@@ -54,7 +92,14 @@ final class StandInDaemon: @unchecked Sendable {
         page.withUnsafeMutableBytes { raw in
             ultra_shm_write_test_page(raw.baseAddress, &copy, 2)
         }
-        try Data(page).write(to: URL(fileURLWithPath: shmPath))
+        // Write in place: a reader keeps a mapping of this file, as of the daemon's page.
+        if FileManager.default.fileExists(atPath: shmPath) {
+            let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: shmPath))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: Data(page))
+        } else {
+            try Data(page).write(to: URL(fileURLWithPath: shmPath))
+        }
     }
 
     func start() throws {
@@ -84,12 +129,15 @@ final class StandInDaemon: @unchecked Sendable {
 
     /// Close the socket, as a daemon that ends does.
     func stop() {
-        let (fd, open) = lock.withLock { () -> (Int32, Set<Int32>) in
-            let value = (listener, clients)
+        let (fd, open, waiting) = lock.withLock { () -> (Int32, Set<Int32>, [DispatchSemaphore]) in
+            let value = (listener, clients, Array(gates.values))
             listener = -1
             clients = []
+            subscribers = []
+            gates = [:]
             return value
         }
+        waiting.forEach { $0.signal() }
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -101,6 +149,13 @@ final class StandInDaemon: @unchecked Sendable {
     func remove() {
         stop()
         try? FileManager.default.removeItem(atPath: directory)
+    }
+
+    private static func responseLine(key: String, payload: String) -> Data {
+        let ok = !payload.hasPrefix("{\"Error\"")
+        let response = "{\"protocol_version\":4,\"ok\":\(ok),\"idempotency_key\":\"\(key)\","
+            + "\"payload\":\(payload)}\n"
+        return Data(response.utf8)
     }
 
     private func acceptLoop(_ fd: Int32) {
@@ -116,7 +171,10 @@ final class StandInDaemon: @unchecked Sendable {
 
     private func serve(_ client: Int32) {
         defer {
-            lock.withLock { _ = clients.remove(client) }
+            lock.withLock {
+                _ = clients.remove(client)
+                _ = subscribers.remove(client)
+            }
             Darwin.close(client)
         }
         var line = Data()
@@ -127,17 +185,24 @@ final class StandInDaemon: @unchecked Sendable {
                 continue
             }
             let envelope = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
-            line.removeAll()
             let request = envelope?["request"]
             let name = (request as? String) ?? (request as? [String: Any])?.keys.first ?? ""
             let key = envelope?["idempotency_key"] as? String ?? ""
-            let payload = lock.withLock { replies[name] } ?? "{\"Ack\":{\"message\":\"ok\"}}"
-            let response = "{\"protocol_version\":4,\"ok\":true,\"idempotency_key\":\"\(key)\","
-                + "\"payload\":\(payload)}\n"
+            let received = line
+            line.removeAll()
+            let (payload, gate) = lock.withLock { () -> (String, DispatchSemaphore?) in
+                log.append((name, received))
+                return (replies[name] ?? "{\"Ack\":{\"message\":\"ok\"}}", gates[name])
+            }
+            gate?.wait()
             do {
-                try UnixIpcClient.writeAll(fd: client, data: Data(response.utf8))
+                try UnixIpcClient.writeAll(
+                    fd: client, data: Self.responseLine(key: key, payload: payload))
             } catch {
                 return
+            }
+            if name == "Subscribe" {
+                lock.withLock { _ = subscribers.insert(client) }
             }
         }
     }

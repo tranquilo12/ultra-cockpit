@@ -159,7 +159,8 @@ final class ControlPlaneTests: XCTestCase {
             timelines: [timeline("lease-a", manual: true)],
             alert: "No verified account reading for lease-a for 900 s.")
         state.ingest(first)
-        XCTAssertEqual(state.items.map(\.id).count, 2)
+        // The worker alert names the lease, so no second text says the same.
+        XCTAssertEqual(state.items.map(\.message), ["No verified account reading for lease-a for 900 s."])
         XCTAssertTrue(state.message?.contains("lease-a") == true)
 
         state.dismiss()
@@ -179,6 +180,18 @@ final class ControlPlaneTests: XCTestCase {
         // A condition that ended and returns shows again, also after a dismissal.
         state.ingest(first)
         XCTAssertNotNil(state.message)
+    }
+
+    func testManualActionTextShowsOnlyWhenTheWorkerAlertDoesNotNameTheLease() {
+        let manual = [timeline("lease-a", manual: true), timeline("lease-b", manual: true)]
+        XCTAssertEqual(
+            SafetyEngine.stopAlertConditions(
+                snapshot(timelines: manual, alert: "Stop not confirmed for lease-a.")
+            ).map(\.id),
+            ["worker:Stop not confirmed for lease-a.", "manual:lease-b"])
+        XCTAssertEqual(
+            SafetyEngine.stopAlertConditions(snapshot(timelines: manual)).map(\.id),
+            ["manual:lease-a", "manual:lease-b"])
     }
 
     func testManualActionAlertNeedsTheFlag() {

@@ -96,13 +96,16 @@ struct AccountsGatesView: View {
         let active = account.agy?.isActiveCliAccount == true
         return GridRow(alignment: .center) {
             CCPair(
-                top: "\(profile.alias) (\(profile.shortCode))",
-                bottom: "\(profile.profileId) · \(profile.colabAuth)\(profile.enabled ? "" : " · disabled")")
+                top: profile.displayLabel,
+                bottom: (profile.alias.caseInsensitiveCompare(profile.profileId) == .orderedSame
+                    ? "" : "\(profile.profileId) · ")
+                    + "\(profile.colabAuth)\(profile.enabled ? "" : " · disabled")")
                 .ccFill()
             CCPair(
-                top: CC.short(profile.verifiedSubjectId),
+                top: profile.verifiedSubjectId ?? "not verified",
                 bottom: account.duplicateOfProfileId.map { "Duplicate of \($0)" } ?? "Unique",
-                bottomTone: account.duplicateOfProfileId == nil ? nil : HudInk.warning(scheme))
+                bottomTone: account.duplicateOfProfileId == nil ? nil : HudInk.warning(scheme),
+                code: true)
             CCPair(
                 top: monitor?.connection(at: now, connected: connected) ?? "No monitor",
                 bottom: checked,
@@ -184,7 +187,7 @@ struct AccountsGatesView: View {
                     GridRow {
                         CCHead(text: "Category")
                         CCHead(text: "Check")
-                        CCHead(text: "Result")
+                        CCHead(text: "Result", numeric: true)
                     }
                     CCRule().gridCellUnsizedAxes(.horizontal)
                     ForEach(snapshot.doctor.checks) { check in

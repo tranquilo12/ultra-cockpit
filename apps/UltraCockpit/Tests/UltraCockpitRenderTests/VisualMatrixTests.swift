@@ -251,7 +251,7 @@ final class VisualMatrixTests: XCTestCase {
         _ = NSApplication.shared
         switch scene.surface {
         case .hud:
-            try drawHUD(scene, dark: dark, to: url)
+            try await drawHUD(scene, dark: dark, to: url)
         case .controlCentre(let tab, let sleep, let scrolledToEnd):
             let view = ControlCentreView(
                 store: scene.store, initialTab: tab, initialSleepPolicy: sleep)
@@ -275,25 +275,23 @@ final class VisualMatrixTests: XCTestCase {
         }
     }
 
-    /// The HUD is pure SwiftUI, so `ImageRenderer` draws it. `cacheDisplay` adds a tick at each
-    /// end of a continuous capsule, which the screen does not show.
-    private func drawHUD(_ scene: Scene, dark: Bool, to url: URL) throws {
-        // The HUD is transparent around its tiles, so it needs a desktop behind it.
-        let view = PopoverView(store: scene.store)
-            .frame(width: 408)
-            .fixedSize(horizontal: false, vertical: true)
+    /// The HUD body scrolls below its pinned header. `ImageRenderer` cannot draw a scroll view,
+    /// so the HUD uses the same hosting view as the app and the Control Centre pictures.
+    private func drawHUD(_ scene: Scene, dark: Bool, to url: URL) async throws {
+        let measured = MeasuredSize()
+        // The HUD is transparent around its surface, so it needs a desktop behind it.
+        let view = PopoverView(store: scene.store, onContentSizeChange: { measured.size = $0 })
             .background(Color(white: dark ? 0.06 : 0.80))
-            .environment(\.colorScheme, dark ? .dark : .light)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2
-        var drawn: CGImage?
-        let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
-        appearance.performAsCurrentDrawingAppearance { drawn = renderer.cgImage }
-        let image = try XCTUnwrap(drawn, url.lastPathComponent)
-        // The HUD has no scroll view. This bound catches a state that grows far past the 760 pt
-        // canvas. A screen with less visible height can still cut a tall state.
-        XCTAssertLessThanOrEqual(image.height / 2, 900, "\(scene.name) is too tall for the screen")
-        try write(NSBitmapImageRep(cgImage: image), to: url, dark: dark)
+        try await host(view, size: CGSize(width: 408, height: 760), dark: dark) { window, host in
+            try await self.settle()
+            let height = ceil(measured.size.height)
+            XCTAssertGreaterThan(height, 0, "\(scene.name) reported no size")
+            // The HUD must fit a 13 inch screen.
+            XCTAssertLessThanOrEqual(height, 720, "\(scene.name) is too tall for the screen")
+            window.setContentSize(CGSize(width: 408, height: height))
+            try await self.settle()
+            try self.write(host, to: url, dark: dark)
+        }
     }
 
     private func host<V: View>(
@@ -347,6 +345,12 @@ final class VisualMatrixTests: XCTestCase {
         let png = try XCTUnwrap(representation.representation(using: .png, properties: [:]))
         try png.write(to: url)
     }
+}
+
+/// The last content size that the HUD reported.
+@MainActor
+private final class MeasuredSize {
+    var size: CGSize = .zero
 }
 
 /// Decisions that the daemon printed in `r2_journeys.rs`, journey F, with the lease ID of the

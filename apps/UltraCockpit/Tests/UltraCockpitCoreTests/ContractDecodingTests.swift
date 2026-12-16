@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import UltraCockpitCore
 
@@ -35,8 +36,46 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertFalse(DaemonInstanceTracker.changed(previous: 1, current: 0))
         XCTAssertFalse(DaemonInstanceTracker.changed(previous: 1, current: 1))
         XCTAssertTrue(DaemonInstanceTracker.changed(previous: 1, current: 2))
-        XCTAssertNil(DaemonInstanceTracker.previousSequenceAfterInstanceChange(previousInstance: 1, currentInstance: 2, previousSequence: 100))
-        XCTAssertEqual(DaemonInstanceTracker.previousSequenceAfterInstanceChange(previousInstance: 1, currentInstance: 1, previousSequence: 100), 100)
+    }
+
+    /// The canonical form follows `write_canonical_json` in `crates/ultra-contract/src/v4.rs`:
+    /// keys in byte order, no whitespace, no `null` members, and no escape of `/` or non-ASCII
+    /// text. `PublicIpcRequest::canonical_request_hash` in Rust gave the two digests below.
+    func testUpsertAccountCanonicalHashMatchesTheRustRules() throws {
+        func sha256(_ text: String) -> String {
+            SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        let bare = PublicIpcRequest.upsertAccount(
+            AccountUpsertRequest(
+                profile_id: "per", alias: "Personal", short_code: "PER", colab_auth: "oauth",
+                keychain_service: "google-colab-cli", keychain_account: "oauth_token",
+                gcp_project_id: nil, bq_billing_table: nil, gcloud_config: nil,
+                adc_credentials_path: nil, enabled: true))
+        let bareJson = #"{"UpsertAccount":{"alias":"Personal","colab_auth":"oauth","enabled":true,"#
+            + #""keychain_account":"oauth_token","keychain_service":"google-colab-cli","#
+            + #""profile_id":"per","short_code":"PER"}}"#
+        XCTAssertEqual(try bare.canonicalRequestHash(), sha256(bareJson))
+        XCTAssertEqual(
+            try bare.canonicalRequestHash(),
+            "6962972ab6d3544f7790973858777758984ff30a6f9b56914246275ca927f4da")
+
+        let full = PublicIpcRequest.upsertAccount(
+            AccountUpsertRequest(
+                profile_id: "lsc", alias: "Société", short_code: "LSC", colab_auth: "adc",
+                keychain_service: "ultra-cockpit.colab", keychain_account: "lsc",
+                gcp_project_id: "sim-quota-project",
+                bq_billing_table: "sim-quota-project.billing.export_v1", gcloud_config: "lsc",
+                adc_credentials_path: "/Users/example/.config/gcloud/adc.json", enabled: false))
+        let fullJson = #"{"UpsertAccount":{"adc_credentials_path":"/Users/example/.config/gcloud/adc.json","#
+            + #""alias":"Société","bq_billing_table":"sim-quota-project.billing.export_v1","#
+            + #""colab_auth":"adc","enabled":false,"gcloud_config":"lsc","#
+            + #""gcp_project_id":"sim-quota-project","keychain_account":"lsc","#
+            + #""keychain_service":"ultra-cockpit.colab","profile_id":"lsc","short_code":"LSC"}}"#
+        XCTAssertEqual(try full.canonicalRequestHash(), sha256(fullJson))
+        XCTAssertEqual(
+            try full.canonicalRequestHash(),
+            "cdca3578879a94f221db3efdc8f2734289a5f0580b5660270ca02eac90ec1840")
     }
 
     func testDecodesRealSnapshotEnvelopeWithOptionalTelemetry() throws {

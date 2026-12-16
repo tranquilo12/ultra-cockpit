@@ -32,7 +32,7 @@ struct ColabPanel: View {
             if let profile {
                 let idSnippet = account.map { " · \($0.prefix(10))" } ?? ""
                 let tier = check?.inventory.tierLabel ?? "Tier unknown"
-                Text("\(profile.alias) (\(profile.shortCode))\(idSnippet) · \(tier)")
+                Text("\(profile.displayLabel)\(idSnippet) · \(tier)")
                     .foregroundStyle(HudInk.secondary(colorScheme))
             } else if let account {
                 let prefix = check?.accountId == nil ? "Previous account" : "Account"
@@ -41,15 +41,15 @@ struct ColabPanel: View {
             }
             if let reading = current {
                 HStack {
-                    Text("\(ColabMonitor.units(reading.balanceMcu)) CU").fontWeight(.semibold)
+                    Text("\(CC.cu(reading.balanceMcu)) CU").fontWeight(.semibold)
                     Spacer()
-                    Text("\(ColabMonitor.units(reading.rateMcuH)) CU/h")
+                    Text("\(CC.cu(reading.rateMcuH)) CU/h")
                     Spacer()
                     Text(reading.assignmentLabel)
                 }.monospacedDigit()
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Colab balance, rate and assignments")
-                    .accessibilityValue("\(ColabMonitor.units(reading.balanceMcu)) compute units, \(ColabMonitor.units(reading.rateMcuH)) compute units per hour, \(reading.assignmentLabel)")
+                    .accessibilityValue("\(CC.cu(reading.balanceMcu)) compute units, \(CC.cu(reading.rateMcuH)) compute units per hour, \(reading.assignmentLabel)")
                 Text("Google account · \(CockpitFormatters.ageShort(age)) ago")
                     .font(.system(size: 11))
                 if let check {
@@ -65,7 +65,7 @@ struct ColabPanel: View {
                     Text("Time estimate unavailable")
                 }
             } else if let last = monitor.history.first {
-                Text("Last good balance · \(ColabMonitor.units(last.balanceMcu)) CU · \(CockpitFormatters.ageShort(age)) ago")
+                Text("Last good balance · \(CC.cu(last.balanceMcu)) CU · \(CockpitFormatters.ageShort(age)) ago")
                 Text("Current rate and assignment count unknown")
             } else {
                 Text("Balance, rate and assignment count unknown")
@@ -77,7 +77,7 @@ struct ColabPanel: View {
                     .textSelection(.enabled)
             }
             if let manual = monitor.manual {
-                Text("Manual · \(ColabMonitor.units(manual.balanceMcu)) CU · \(date(manual.observedWallS))")
+                Text("Manual · \(CC.cu(manual.balanceMcu)) CU · \(date(manual.observedWallS))")
                     .foregroundStyle(HudInk.secondary(colorScheme))
             }
             Button {
@@ -87,7 +87,7 @@ struct ColabPanel: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HudInk.secondary(colorScheme))
                         .frame(width: 10)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
@@ -110,52 +110,50 @@ struct ColabPanel: View {
             }
 
             AccordionReveal(isExpanded: expanded) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(snapshot.admissionReason)
-                        if let check, check.accountId != nil {
-                            inventory(check)
-                        } else {
-                            Text("Runtime inventory unavailable")
-                        }
-                        HairlineDivider()
-                        Text("Local project budgets · CU").fontWeight(.medium)
-                        if monitor.localReservedMcu > 0 {
-                            Text("Local reservations have no verified Google account.")
-                        }
-                        Text("Reserved \(ColabMonitor.units(monitor.localReservedMcu)) · Known holds \(ColabMonitor.units(monitor.pendingMcu))")
-                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
-                            GridRow {
-                                Text("Project")
-                                Text("Reserved").gridColumnAlignment(.trailing)
-                                Text("Available").gridColumnAlignment(.trailing)
-                            }
-                            ForEach(snapshot.owners.filter { $0.colabLimitMcu > 0 }) { owner in
-                                GridRow {
-                                    Text(owner.ownerId)
-                                    Text(owner.colabReservedMcu.map(ColabMonitor.units) ?? "—")
-                                    Text(owner.colabRemainingMcu.map(ColabMonitor.units) ?? "—")
-                                }
-                            }
-                        }.monospacedDigit()
-                        HairlineDivider()
-                        Text("Account history · Local time").fontWeight(.medium)
-                        if monitor.history.isEmpty { Text("No verified readings") }
-                        ForEach(Array(monitor.history.enumerated()), id: \.offset) { _, row in
-                            HStack {
-                                Text(date(row.observedWallS))
-                                Spacer()
-                                Text("\(ColabMonitor.units(row.balanceMcu)) CU")
-                                Text("\(ColabMonitor.units(row.rateMcuH)) CU/h")
-                            }.monospacedDigit()
-                        }
-                        Text("Session charges and grant expiry are unknown.")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(snapshot.admissionReason)
+                    if let check, check.accountId != nil {
+                        inventory(check)
+                    } else {
+                        Text("Runtime inventory unavailable")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .font(.system(size: 11))
-                    .padding(.vertical, 4)
-                }.frame(height: 166)
+                    HairlineDivider()
+                    Text("Local project budgets · CU").fontWeight(.medium)
+                    if monitor.localReservedMcu > 0 {
+                        Text("Local reservations have no verified Google account.")
+                    }
+                    Text("Reserved \(CC.cu(monitor.localReservedMcu)) · Known holds \(CC.cu(monitor.pendingMcu))")
+                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                        GridRow {
+                            Text("Project")
+                            Text("Reserved").gridColumnAlignment(.trailing)
+                            Text("Available").gridColumnAlignment(.trailing)
+                        }
+                        ForEach(snapshot.owners.filter { $0.colabLimitMcu > 0 }) { owner in
+                            GridRow {
+                                Text(owner.ownerId)
+                                Text(owner.colabReservedMcu.map(CC.cu) ?? "—")
+                                Text(owner.colabRemainingMcu.map(CC.cu) ?? "—")
+                            }
+                        }
+                    }.monospacedDigit()
+                    HairlineDivider()
+                    Text("Account history · Local time").fontWeight(.medium)
+                    if monitor.history.isEmpty { Text("No verified readings") }
+                    ForEach(Array(monitor.history.enumerated()), id: \.offset) { _, row in
+                        HStack {
+                            Text(date(row.observedWallS))
+                            Spacer()
+                            Text("\(CC.cu(row.balanceMcu)) CU")
+                            Text("\(CC.cu(row.rateMcuH)) CU/h")
+                        }.monospacedDigit()
+                    }
+                    Text("Session charges and grant expiry are unknown.")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .font(.system(size: 11))
+                .padding(.vertical, 4)
             }
         }
         .font(.system(size: 12))

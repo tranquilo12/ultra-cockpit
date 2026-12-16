@@ -41,6 +41,8 @@ struct BudgetsSettlementsView: View {
     private var usage: some View {
         let rows = snapshot.ownerMonthlyUsage
         let month = rows.first?.month ?? "—"
+        // The section note names the month. A column repeats it only if the rows differ.
+        let mixedMonths = Set(rows.map(\.month)).count > 1
         return CCSection(title: "Project budgets", note: "UTC month \(month) · compute units") {
             if rows.isEmpty {
                 CCNote("The daemon sent no monthly usage.")
@@ -48,7 +50,7 @@ struct BudgetsSettlementsView: View {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
                     GridRow {
                         CCHead(text: "Owner")
-                        CCHead(text: "UTC month")
+                        if mixedMonths { CCHead(text: "UTC month") }
                         CCHead(text: "Settled", numeric: true)
                         CCHead(text: "Reserved", numeric: true)
                         CCHead(text: "Unresolved", numeric: true)
@@ -59,7 +61,9 @@ struct BudgetsSettlementsView: View {
                     ForEach(rows, id: \.owner_id) { row in
                         GridRow {
                             Text(row.owner_id).font(CC.body).lineLimit(1).ccFill()
-                            Text(row.month).font(CC.body.monospacedDigit()).lineLimit(1)
+                            if mixedMonths {
+                                Text(row.month).font(CC.body.monospacedDigit()).lineLimit(1)
+                            }
                             CCNumber(column: "\(row.owner_id) settled", value: CC.cu(row.colab_settled_mcu))
                             CCNumber(column: "\(row.owner_id) reserved", value: CC.cu(row.colab_reserved_mcu))
                             CCNumber(
@@ -71,19 +75,19 @@ struct BudgetsSettlementsView: View {
                         }
                     }
                     CCRule().gridCellUnsizedAxes(.horizontal)
-                    total(rows)
+                    total(rows, mixedMonths: mixedMonths)
                 }
             }
         }
     }
 
-    private func total(_ rows: [OwnerMonthlyUsageView]) -> some View {
+    private func total(_ rows: [OwnerMonthlyUsageView], mixedMonths: Bool) -> some View {
         func sum(_ value: KeyPath<OwnerMonthlyUsageView, Int64>) -> String {
             CC.cu(rows.reduce(0) { $0 + $1[keyPath: value] })
         }
         return GridRow {
-            Text("Total").font(CC.strong)
-            Text("\(rows.count) owners").font(CC.note).foregroundStyle(HudInk.muted(scheme))
+            Text("Total · \(rows.count) owners").font(CC.strong)
+            if mixedMonths { Text("") }
             CCNumber(column: "Total settled", value: sum(\.colab_settled_mcu))
             CCNumber(column: "Total reserved", value: sum(\.colab_reserved_mcu))
             CCNumber(column: "Total unresolved", value: sum(\.colab_unresolved_mcu))
@@ -106,7 +110,7 @@ struct BudgetsSettlementsView: View {
                         CCHead(text: "Settled", numeric: true)
                         CCHead(text: "Unresolved", numeric: true)
                         CCHead(text: "Unattributed", numeric: true)
-                        CCHead(text: "Resolved", numeric: true)
+                        CCHead(text: "Resolved", numeric: true, leadingGap: 16)
                         CCHead(text: "")
                     }
                     ForEach(snapshot.settlements, id: \.settlement_id) { row in
@@ -131,7 +135,7 @@ struct BudgetsSettlementsView: View {
                 column: "Unresolved", value: CC.cu(row.unresolved_mcu),
                 tone: held ? HudInk.warning(scheme) : nil)
             CCNumber(column: "Unattributed", value: CC.cu(row.unattributed_mcu))
-            CCNumber(column: "Resolved", value: CC.time(row.resolved_wall_s))
+            CCNumber(column: "Resolved", value: CC.time(row.resolved_wall_s), leadingGap: 16)
             Group {
                 if held {
                     Button("Clear hold…") {

@@ -389,7 +389,6 @@ public final class UnixPushSubscriber: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var reconnectTimer: DispatchSourceTimer?
     private var backoffMs = 250
-    private var lastSeq: UInt64 = 0
 
     private var pending = Data()
     private var readOffset = 0
@@ -607,7 +606,6 @@ public final class UnixPushSubscriber: @unchecked Sendable {
                 do {
                     switch try event(from: lineSlice) {
                     case .snapshot(let snap):
-                        lastSeq = snap.snapshotSeq
                         backoffMs = 250
                         onSnapshot(snap)
                         if stopped { return false }

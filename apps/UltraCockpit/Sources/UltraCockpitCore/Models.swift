@@ -1458,6 +1458,14 @@ public enum CockpitFormatters {
         return "\(sign)\(absVal / 1_000).\((absVal % 1_000) / 100)"
     }
 
+    /// Three decimals of a rate, so that the rows of the HUD add up to its headline.
+    /// The menu bar keeps the short form of `cuRate`.
+    public static func cuRateExact(_ mcuH: Int64) -> String {
+        let sign = mcuH < 0 ? "-" : ""
+        let magnitude = mcuH.magnitude
+        return sign + "\(magnitude / 1_000)." + String(format: "%03llu", magnitude % 1_000) + " CU/h"
+    }
+
     public static func cuRate(_ mcuH: Int64) -> String {
         let sign = mcuH < 0 ? "-" : ""
         let absVal = mcuH < 0 ? (mcuH == Int64.min ? Int64.max : -mcuH) : mcuH

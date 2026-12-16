@@ -368,6 +368,19 @@ final class SafetyEngineTests: XCTestCase {
         XCTAssertEqual(barSettle.text, "SET 14:22")
         let barSettleLater = SafetyEngine.deriveMenuBar(snapshot: settling, shmFallback: nil, daemonConnected: true, nowWallS: now + 10)
         XCTAssertEqual(barSettleLater.text, "SET 14:12")
+        // With no visible surface no timer runs, so the label has no seconds to freeze.
+        let barHidden = SafetyEngine.deriveMenuBar(
+            snapshot: settling, shmFallback: nil, daemonConnected: true, nowWallS: now,
+            showsCountdown: false)
+        XCTAssertEqual(barHidden.text, "SET")
+        XCTAssertEqual(barHidden.tone, .warning)
+
+        // HUD rows carry three decimals, so that their sum equals the headline rate.
+        XCTAssertEqual(CockpitFormatters.cuRateExact(2_977), "2.977 CU/h")
+        XCTAssertEqual(CockpitFormatters.cuRateExact(3_554), "3.554 CU/h")
+        XCTAssertEqual(CockpitFormatters.cuRateExact(2_977 + 3_554), "6.531 CU/h")
+        XCTAssertEqual(CockpitFormatters.cuRateExact(18_000), "18.000 CU/h")
+        XCTAssertEqual(CockpitFormatters.cuRateExact(-5), "-0.005 CU/h")
 
         // 5. Active burn
         let lease1 = LeaseView(

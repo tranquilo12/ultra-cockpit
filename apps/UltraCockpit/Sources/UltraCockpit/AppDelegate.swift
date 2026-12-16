@@ -144,6 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openHUD() {
+        // The screen of the status item sets the height limit before the first layout.
+        updateHudHeightCap(screen: statusItem?.button?.window?.screen)
         // Hydrate observable HUD properties BEFORE layout on first or subsequent opens.
         store.isPopoverOpen = true
         let (panel, host) = ensureHudPanel()
@@ -278,10 +280,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             panel.setFrame(nextFrame, display: false)
         }
+        clampPinnedPanel()
+    }
+
+    private func updateHudHeightCap(screen: NSScreen?) {
+        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
+        let cap = HudMetrics.maxHeight(visibleScreenHeight: visible.height)
+        if store.hudMaxHeight != cap { store.hudMaxHeight = cap }
+    }
+
+    private func clampPinnedPanel() {
+        guard store.isPinned, let panel = hudPanel,
+              let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let frame = Self.pinnedPanelFrame(
+            panel.frame, contentHeight: ceil(lastMeasuredContentSize.height), visible: visible)
+        if frame != panel.frame { panel.setFrame(frame, display: false) }
+    }
+
+    /// A pinned panel stays where the operator put it, but it is never taller than the visible
+    /// screen. Only the content shows: the canvas below it is transparent.
+    static func pinnedPanelFrame(_ frame: NSRect, contentHeight: CGFloat, visible: NSRect) -> NSRect {
+        let height = min(frame.height, visible.height)
+        let content = min(contentHeight, height)
+        let top = max(min(frame.maxY, visible.maxY), visible.minY + content)
+        return NSRect(x: frame.minX, y: top - height, width: frame.width, height: height)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let panel = hudPanel, notification.object as? NSWindow === panel else { return }
+        updateHudHeightCap(screen: panel.screen)
+        clampPinnedPanel()
     }
 
     private func applyPinnedState(_ pinned: Bool) {
         guard let panel = hudPanel else { return }
+        defer { clampPinnedPanel() }
         panel.isMovableByWindowBackground = pinned
         panel.level = pinned ? .floating : .statusBar
         panel.collectionBehavior = pinned
@@ -407,6 +440,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidDeminiaturize(_ notification: Notification) {
         guard notification.object as? NSWindow === controlCentreWindow else { return }
+        store.isControlCentreOpen = true
+    }
+
+    /// A hidden application shows nothing, so the Control Centre clock stops.
+    func applicationDidHide(_ notification: Notification) {
+        store.isControlCentreOpen = false
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        guard let window = controlCentreWindow, window.isVisible, !window.isMiniaturized else { return }
         store.isControlCentreOpen = true
     }
 

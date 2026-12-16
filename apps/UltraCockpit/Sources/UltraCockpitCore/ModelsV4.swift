@@ -733,6 +733,17 @@ public struct RuntimeLeaseRequest: Codable, Equatable, Sendable {
     }
 }
 
+public extension AccountProfileView {
+    /// `LSC` with short code `LSC` reads `LSC`, not `LSC (LSC)`.
+    var repeatsShortCode: Bool {
+        alias.caseInsensitiveCompare(shortCode) == .orderedSame
+    }
+
+    var displayLabel: String {
+        repeatsShortCode ? alias : "\(alias) (\(shortCode))"
+    }
+}
+
 public struct AccountUpsertRequest: Codable, Equatable, Sendable {
     public let profile_id: String
     public let alias: String

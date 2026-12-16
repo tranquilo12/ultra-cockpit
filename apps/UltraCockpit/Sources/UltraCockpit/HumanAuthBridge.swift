@@ -52,16 +52,21 @@ struct HumanAuthBridge: Sendable {
     static func reason(for request: PublicIpcRequest) throws -> String {
         switch request {
         case .approveRuntime(let wanted):
-            return "approve one runtime on \(wanted.hardware_key) for account \(wanted.profile_id), "
-                + "owner \(wanted.owner_id): \(wanted.workload.rawValue), \(wanted.sleep_policy.rawValue), "
-                + "at most \(wanted.max_ttl_s) s and \(cu(wanted.max_reservation_mcu)) CU"
+            let sleep = wanted.sleep_policy == .keepRunning
+                ? "Risk: it keeps running while Mac sleeps."
+                : "It stops when the Mac sleeps."
+            return "approve one \(SafetyEngine.hardwareLabel(wanted.hardware_key)) runtime for account "
+                + "\(wanted.profile_id), owner \(wanted.owner_id): \(CC.workload(wanted.workload)), "
+                + "at most \(duration(wanted.max_ttl_s)) and \(CC.cu(wanted.max_reservation_mcu)) CU. "
+                + sleep
         case .approveCalibration(let wanted):
-            return "approve one calibration on \(wanted.hardware_key) for account \(wanted.profile_id), "
-                + "owner \(wanted.owner_id): at most \(wanted.max_ttl_s) s and "
-                + "\(cu(wanted.max_reservation_mcu)) CU"
+            return "approve one \(SafetyEngine.hardwareLabel(wanted.hardware_key)) calibration for account "
+                + "\(wanted.profile_id), owner \(wanted.owner_id): at most \(duration(wanted.max_ttl_s)) and "
+                + "\(CC.cu(wanted.max_reservation_mcu)) CU, diagnostic "
+                + "\(wanted.diagnostic_sha256.prefix(12))"
         case .startCalibration(let wanted):
             return "start calibration \(wanted.approval_id) for account \(wanted.profile_id), "
-                + "\(wanted.ttl_s) s"
+                + "\(duration(wanted.ttl_s)), diagnostic \(wanted.diagnostic_sha256.prefix(12))"
         case .clearReconciliation(let wanted):
             return "clear the reconciliation hold: \(wanted.note)"
         case .confirmAmbiguousAbsent(let wanted):
@@ -81,7 +86,11 @@ struct HumanAuthBridge: Sendable {
         }
     }
 
-    private static func cu(_ mcu: Int64) -> String {
-        String(format: "%.1f", Double(mcu) / 1_000)
+    /// `30 min (1800 s)`: the short form to read and the exact value that the daemon gets.
+    private static func duration(_ seconds: UInt64) -> String {
+        guard seconds >= 60 else { return "\(seconds) s" }
+        let rest = seconds % 60
+        let short = rest == 0 ? "\(seconds / 60) min" : "\(seconds / 60) min \(rest) s"
+        return "\(short) (\(seconds) s)"
     }
 }

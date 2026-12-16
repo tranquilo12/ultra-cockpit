@@ -373,7 +373,7 @@ public enum SafetyEngine {
                 laneMeta = "\(acct.profile.shortCode) · No Colab GPUs"
             } else {
                 let unit = burning.count == 1 ? "lane" : "lanes"
-                laneMeta = "\(acct.profile.shortCode) · \(burning.count) \(unit) · \(CockpitFormatters.cuRate(acct.combinedRateMcuH))"
+                laneMeta = "\(acct.profile.shortCode) · \(burning.count) \(unit) · \(CockpitFormatters.cuRateExact(acct.combinedRateMcuH))"
             }
         } else if enabledAccounts.count >= 2 && enabledAccounts.contains(where: { ($0.monitor ?? $0.colabApi?.monitor) != nil }) {
             let readings = enabledAccounts.compactMap { acct -> AccountReading? in
@@ -392,7 +392,7 @@ public enum SafetyEngine {
             laneMeta = "No Colab GPUs"
         } else {
             let unit = burning.count == 1 ? "lane" : "lanes"
-            laneMeta = "\(burning.count) Colab \(unit) · \(CockpitFormatters.cuRate(snap.combinedRateMcuH))"
+            laneMeta = "\(burning.count) Colab \(unit) · \(CockpitFormatters.cuRateExact(snap.combinedRateMcuH))"
         }
 
         // Tier 1: Real Faults -> Red BLOCKED
@@ -413,7 +413,7 @@ public enum SafetyEngine {
                 tone: .critical,
                 outlinedDot: false,
                 headlineMeta: laneMeta,
-                subline: "\(rateBreach.profile.alias) rate \(CockpitFormatters.cuRate(rateBreach.combinedRateMcuH)) exceeds \(CockpitFormatters.cuRate(rateBreach.maxCombinedRateMcuH))",
+                subline: "\(rateBreach.profile.alias) rate \(CockpitFormatters.cuRateExact(rateBreach.combinedRateMcuH)) exceeds \(CockpitFormatters.cuRateExact(rateBreach.maxCombinedRateMcuH))",
                 syncFreshnessLabel: freshness
             )
         }
@@ -423,7 +423,7 @@ public enum SafetyEngine {
                 tone: .critical,
                 outlinedDot: false,
                 headlineMeta: laneMeta,
-                subline: "Combined rate \(CockpitFormatters.cuRate(snap.combinedRateMcuH)) exceeds \(CockpitFormatters.cuRate(snap.maxCombinedRateMcuH))",
+                subline: "Combined rate \(CockpitFormatters.cuRateExact(snap.combinedRateMcuH)) exceeds \(CockpitFormatters.cuRateExact(snap.maxCombinedRateMcuH))",
                 syncFreshnessLabel: freshness
             )
         }
@@ -594,7 +594,7 @@ public enum SafetyEngine {
             if burning.count == 1, let only = burning.first {
                 subline = "\(only.accelerator.shortName) · \(only.ownerId) / \(only.jobLabel)"
             } else {
-                subline = "Combined \(CockpitFormatters.cuRate(snap.combinedRateMcuH)) / \(CockpitFormatters.cuRate(snap.maxCombinedRateMcuH))"
+                subline = "Combined \(CockpitFormatters.cuRateExact(snap.combinedRateMcuH)) / \(CockpitFormatters.cuRateExact(snap.maxCombinedRateMcuH))"
             }
             return HudHeaderStatus(
                 badge: "ACTIVE",
@@ -641,7 +641,8 @@ public enum SafetyEngine {
         snapshot: CockpitSnapshot?,
         shmFallback: ShmStatus?,
         daemonConnected: Bool,
-        nowWallS: Int64 = Int64(Date().timeIntervalSince1970)
+        nowWallS: Int64 = Int64(Date().timeIntervalSince1970),
+        showsCountdown: Bool = true
     ) -> MenuBarPresentation {
         if let snap = snapshot, daemonConnected && snap.daemonConnected {
             let admission = evaluateAdmission(snapshot: snap, daemonConnected: true, nowWallS: nowWallS)
@@ -669,7 +670,8 @@ public enum SafetyEngine {
 
             // State 2: Active 1,200 s settlement cooldown
             if let rem = remainingCooldownS(snapshot: snap, nowWallS: nowWallS), rem > 0 {
-                let text = "SET \(CockpitFormatters.mmss(rem))"
+                // With no visible surface no timer runs, so seconds would stay frozen.
+                let text = showsCountdown ? "SET \(CockpitFormatters.mmss(rem))" : "SET"
                 return MenuBarPresentation(
                     text: text,
                     tone: .warning,
@@ -1072,6 +1074,8 @@ public extension SafetyEngine {
             items.append(StopAlertItem(id: "worker:" + identity, message: alert))
         }
         for timeline in snapshot.stopTimelines where timeline.manual_action_required {
+            // The worker alert already names this lease and tells the operator to check it.
+            if snapshot.stopWorkerAlert?.contains(timeline.lease_id) == true { continue }
             items.append(StopAlertItem(
                 id: "manual:" + timeline.lease_id,
                 message: "Manual action is necessary for \(timeline.lease_id). "

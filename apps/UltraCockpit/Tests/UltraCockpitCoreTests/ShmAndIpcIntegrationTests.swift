@@ -390,13 +390,14 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             }
         }
 
-        let initialExp = expectation(description: "Initial snapshot before restart")
+        let initialExp = expectation(description: "Initial v4 snapshot before restart")
         let disconnectExp = expectation(description: "Disconnect callback on daemon exit")
         let reconnectExp = expectation(description: "Reconnect snapshot after daemon restart")
         let pushExp = expectation(description: "Push update after reconnect")
 
         let state = ReconnState()
-        let subscriber = UnixPushSubscriber(
+        // The push stream of the app: IPC v4 `Subscribe`.
+        let subscriber = UnixPushSubscriber.v4(
             socketPath: sockPath,
             onSnapshot: { snap in
                 let f = state.onSnap(snap)

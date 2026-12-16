@@ -86,7 +86,7 @@ struct LaunchCalibrationView: View {
             ForEach(accounts) { item in
                 let state = item.duplicateOfProfileId.map { "duplicate of \($0)" }
                     ?? CC.short(item.profile.verifiedSubjectId)
-                Text("\(item.profile.alias) (\(item.profile.shortCode)) · \(state)")
+                Text("\(item.profile.displayLabel) · \(state)")
                     .tag(item.profile.profileId)
             }
         }
@@ -203,24 +203,33 @@ struct LaunchCalibrationView: View {
         return VStack(alignment: .leading, spacing: 8) {
             if let draft {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                    CCFact(label: "Rate", value: CC.rate(draft.rateMcuH))
-                    CCFact(label: "Time limit + tail", value: "\(ttlS) s + \(draft.tailS) s")
-                    CCFact(label: "Expected reservation", value: "\(CC.cu(draft.reservedMcu)) CU")
+                    CCFact(label: "Rate, CU/h", value: CC.cu(draft.rateMcuH), numeric: true)
                     CCFact(
-                        label: "Approval ceiling",
-                        value: "\(CC.cu(draft.ceilingMcu)) CU · \(SafetyEngine.preGateTailS) s tail")
+                        label: "Time limit + tail, s", value: "\(ttlS) + \(draft.tailS)",
+                        numeric: true)
                     CCFact(
-                        label: "Combined rate after",
-                        value: "\(CC.cu(draft.combinedRateMcuH)) / \(CC.rate(draft.maxCombinedRateMcuH))")
-                    CCFact(label: "Current balance", value: draft.balanceMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
-                    CCFact(label: "Open reservations", value: "\(CC.cu(draft.openReservedMcu)) CU")
+                        label: "Expected reservation, CU", value: CC.cu(draft.reservedMcu),
+                        numeric: true)
                     CCFact(
-                        label: "Balance after ceiling",
-                        value: draft.postAdmissionMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
-                    CCFact(label: "Reserve floor", value: "\(CC.cu(draft.floorMcu)) CU")
+                        label: "Approval ceiling (\(SafetyEngine.preGateTailS) s tail), CU",
+                        value: CC.cu(draft.ceilingMcu), numeric: true)
                     CCFact(
-                        label: "Owner budget after ceiling",
-                        value: draft.ownerRemainingAfterMcu.map { "\(CC.cu($0)) CU" } ?? "unknown")
+                        label: "Combined rate after / cap, CU/h",
+                        value: "\(CC.cu(draft.combinedRateMcuH)) / \(CC.cu(draft.maxCombinedRateMcuH))",
+                        numeric: true)
+                    CCFact(
+                        label: "Current balance, CU",
+                        value: draft.balanceMcu.map(CC.cu) ?? "unknown", numeric: true)
+                    CCFact(
+                        label: "Open reservations, CU", value: CC.cu(draft.openReservedMcu),
+                        numeric: true)
+                    CCFact(
+                        label: "Balance after ceiling, CU",
+                        value: draft.postAdmissionMcu.map(CC.cu) ?? "unknown", numeric: true)
+                    CCFact(label: "Reserve floor, CU", value: CC.cu(draft.floorMcu), numeric: true)
+                    CCFact(
+                        label: "Owner budget after ceiling, CU",
+                        value: draft.ownerRemainingAfterMcu.map(CC.cu) ?? "unknown", numeric: true)
                 }
                 ForEach(draft.warnings, id: \.self) { CCNote($0, tone: HudInk.warning(scheme)) }
                 CCNote("Local forecast. The daemon decides, and it also counts delayed charges and overrun.")
@@ -355,9 +364,13 @@ struct LaunchCalibrationView: View {
                 CCFact(label: "SHA-256", value: CanonicalCalibrationDiagnostic.sha256)
                 CCFact(label: "Local proxy", value: "Off during calibration")
             }
-            HStack(spacing: 16) {
-                accountPicker("Account", selection: $calibrationAccountId)
-                    .frame(maxWidth: 340, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    accountPicker("Account", selection: $calibrationAccountId)
+                    CCNote("Google subject: \(account?.profile.verifiedSubjectId ?? "not verified yet")")
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: 340, alignment: .leading)
                 ownerPicker("Owner", selection: $calibrationOwnerId)
                     .frame(maxWidth: 260, alignment: .leading)
                 Spacer(minLength: 0)

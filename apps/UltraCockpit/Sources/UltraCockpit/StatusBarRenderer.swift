@@ -22,6 +22,25 @@ final class StatusBarRenderer {
         button.imagePosition = .imageLeading
         button.imageHugsTitle = true
         button.attributedTitle = makeAttributedTitle(for: presentation)
+        button.setAccessibilityLabel("Ultra Cockpit")
+        button.setAccessibilityValue(Self.spokenValue(presentation))
+    }
+
+    /// The colour of the star carries the severity, so VoiceOver gets it as a word.
+    static func spokenValue(_ presentation: MenuBarPresentation) -> String {
+        let status: String
+        switch presentation.tone {
+        case .neutral: status = "normal"
+        case .muted: status = "not connected"
+        case .active: status = "runtime active"
+        case .warning: status = "warning"
+        case .critical: status = "critical"
+        }
+        guard presentation.text != presentation.brandLabel else { return status }
+        let text = presentation.text.hasPrefix("SET")
+            ? "settlement cooldown" + presentation.text.dropFirst(3)
+            : presentation.text
+        return "\(text), \(status)"
     }
 
     private func makeAttributedTitle(for presentation: MenuBarPresentation) -> NSAttributedString {

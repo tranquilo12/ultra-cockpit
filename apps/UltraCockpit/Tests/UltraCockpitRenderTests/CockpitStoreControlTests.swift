@@ -1,0 +1,444 @@
+import AppKit
+import SwiftUI
+import XCTest
+
+@testable import UltraCockpit
+@testable import UltraCockpitCore
+
+/// The control paths of the real `CockpitStore` against `StandInDaemon`, and the text of each
+/// Touch ID prompt. No test shows a prompt or opens the socket of the installed daemon.
+@MainActor
+final class CockpitStoreControlTests: XCTestCase {
+    private let fixtures = MatrixFixtures()
+    private let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    // MARK: - Touch ID prompt text
+
+    func testTouchIdPromptNamesTheValuesOfEachGatedRequest() throws {
+        let gated: [(PublicIpcRequest, String)] = [
+            (
+                .approveRuntime(runtimeApproval(.interactiveCompute, .keepRunning, ttl: 1_800)),
+                "approve one L4 runtime for account per, owner ultra-cockpit: Interactive compute, "
+                    + "at most 30 min (1800 s) and 7.443 CU. Risk: it keeps running while Mac sleeps."
+            ),
+            (
+                .approveRuntime(
+                    RuntimeApprovalRequest(
+                        profile_id: "lsc", owner_id: "TPSExperiments",
+                        hardware_key: MatrixFixtures.tpu, workload: .unattendedExecution,
+                        sleep_policy: .stopOnSleep, max_ttl_s: 90, max_reservation_mcu: 500,
+                        expires_wall_s: fixtures.now + 900)),
+                "approve one TPU V5E1 runtime for account lsc, owner TPSExperiments: "
+                    + "Unattended execution, at most 1 min 30 s (90 s) and 0.500 CU. "
+                    + "It stops when the Mac sleeps."
+            ),
+            (
+                .approveCalibration(
+                    CalibrationApprovalRequest(
+                        profile_id: "lsc", owner_id: "ultra-cockpit",
+                        hardware_key: MatrixFixtures.l4, diagnostic_sha256: sha,
+                        max_ttl_s: 1_200, max_reservation_mcu: 33_000,
+                        expires_wall_s: fixtures.now + 900)),
+                "approve one L4 calibration for account lsc, owner ultra-cockpit: "
+                    + "at most 20 min (1200 s) and 33.000 CU, diagnostic 0123456789ab"
+            ),
+            (
+                .startCalibration(
+                    StartCalibrationRequest(
+                        approval_id: "appr-1", profile_id: "per", ttl_s: 45,
+                        diagnostic_sha256: sha)),
+                "start calibration appr-1 for account per, 45 s, diagnostic 0123456789ab"
+            ),
+            (
+                .clearReconciliation(ClearReconciliationRequest(note: "compared with Colab")),
+                "clear the reconciliation hold: compared with Colab"
+            ),
+            (
+                .confirmAmbiguousAbsent(
+                    ConfirmAmbiguousAbsentRequest(lease_id: "lease-1", note: "checked the console")),
+                "confirm that the runtime of lease lease-1 does not exist: checked the console"
+            ),
+            (
+                .clearUnresolvedHold(
+                    ClearUnresolvedHoldRequest(settlement_id: "set-1", note: "no charge in Colab")),
+                "close the unresolved charge set-1: no charge in Colab"
+            ),
+            (
+                .upsertAccount(
+                    AccountUpsertRequest(
+                        profile_id: "lsc", alias: "LSC", short_code: "LSC", colab_auth: "oauth",
+                        keychain_service: "ultra-cockpit.colab", keychain_account: "lsc",
+                        gcp_project_id: nil, bq_billing_table: nil, gcloud_config: nil,
+                        adc_credentials_path: nil, enabled: false)),
+                "save account lsc (LSC), disabled, with Keychain item ultra-cockpit.colab/lsc"
+            ),
+        ]
+        for (request, expected) in gated {
+            XCTAssertEqual(try HumanAuthBridge.reason(for: request), expected)
+        }
+        XCTAssertEqual(
+            Set(gated.map { Self.name(of: $0.0) }),
+            [
+                "approveRuntime", "approveCalibration", "startCalibration", "clearReconciliation",
+                "confirmAmbiguousAbsent", "clearUnresolvedHold", "upsertAccount",
+            ])
+    }
+
+    func testStopsDisconnectAndUngatedRequestsNeverAskForTouchId() {
+        let ungated: [PublicIpcRequest] = [
+            // Tier 1: a stop must never wait for a prompt.
+            .stopSelected(StopSelectedRequest(lease_ids: ["lease-1"], reason: "r")),
+            .stopAllConfirmed(StopAllConfirmedRequest(expected_lease_ids: ["lease-1"], reason: "r")),
+            .disconnect(DisconnectRequest(lease_id: "lease-1", connection_id: nil)),
+            // Signed client.
+            .requestRuntime(launch(approvalId: "appr-1")),
+            .connectRuntime(ConnectRuntimeRequest(lease_id: "lease-1")),
+            .setActiveAgyAccount(SetActiveAgyAccountRequest(profile_id: "per")),
+            .recordGcpSpend(
+                RecordGcpSpendRequest(
+                    account_id: nil, owner_id: "o", project_id: "p", route: "r", cost_uusd: 1)),
+            .recordFlowUsage(
+                RecordFlowUsageRequest(owner_id: "o", video_delta: 1, music_delta: 0, note: "n")),
+            .triggerReconcile,
+            .syncTelemetry,
+            .syncTelemetryWait,
+            .refreshColab,
+            .refreshColabAccount(RefreshColabAccountRequest(profile_id: "per")),
+            .runLocalProbes,
+            // Reads.
+            .ping,
+            .getSnapshot,
+            .subscribe(SubscribeRequest(since_seq: 0)),
+            .runDoctor,
+            .search(SearchRequest(query: "q", limit: 1)),
+        ]
+        for request in ungated {
+            XCTAssertThrowsError(try HumanAuthBridge.reason(for: request), Self.name(of: request)) {
+                guard case HumanAuthError.notHumanGated = $0 else {
+                    return XCTFail("\(Self.name(of: request)) gave \($0)")
+                }
+            }
+        }
+        // 26 request cases, of which 7 are human-gated.
+        XCTAssertEqual(Set(ungated.map { Self.name(of: $0) }).count, 19)
+    }
+
+    /// No `default`: a new request case stops the build here.
+    private static func name(of request: PublicIpcRequest) -> String {
+        switch request {
+        case .stopSelected: "stopSelected"
+        case .stopAllConfirmed: "stopAllConfirmed"
+        case .disconnect: "disconnect"
+        case .approveRuntime: "approveRuntime"
+        case .approveCalibration: "approveCalibration"
+        case .startCalibration: "startCalibration"
+        case .clearReconciliation: "clearReconciliation"
+        case .confirmAmbiguousAbsent: "confirmAmbiguousAbsent"
+        case .clearUnresolvedHold: "clearUnresolvedHold"
+        case .upsertAccount: "upsertAccount"
+        case .requestRuntime: "requestRuntime"
+        case .connectRuntime: "connectRuntime"
+        case .setActiveAgyAccount: "setActiveAgyAccount"
+        case .recordGcpSpend: "recordGcpSpend"
+        case .recordFlowUsage: "recordFlowUsage"
+        case .triggerReconcile: "triggerReconcile"
+        case .syncTelemetry: "syncTelemetry"
+        case .syncTelemetryWait: "syncTelemetryWait"
+        case .refreshColab: "refreshColab"
+        case .refreshColabAccount: "refreshColabAccount"
+        case .ping: "ping"
+        case .getSnapshot: "getSnapshot"
+        case .subscribe: "subscribe"
+        case .runDoctor: "runDoctor"
+        case .runLocalProbes: "runLocalProbes"
+        case .search: "search"
+        }
+    }
+
+    // MARK: - Daemon restart
+
+    func testNewDaemonInstanceInTheStatusPageDropsTheStateOfTheOldDaemon() async throws {
+        let snapshot = oneLeaseSnapshot(sequence: 812)
+        let (daemon, store) = try await connected(snapshot, instanceId: 0xA11CE)
+        defer { close(daemon, store) }
+        try await fill(daemon, store)
+
+        // The same instance keeps the state.
+        daemon.reply("RunDoctor", payload: try StandInDaemon.snapshotPayload(oneLeaseSnapshot(sequence: 813)))
+        store.runDoctor()
+        try await wait("the doctor snapshot arrives") { store.snapshot?.snapshotSeq == 813 }
+        XCTAssertEqual(store.activeConnectionsByLeaseId.count, 1)
+        XCTAssertEqual(store.issuedRuntimeApprovals.count, 1)
+        XCTAssertNotNil(store.lastAdmission)
+
+        // Another daemon wrote the page. The store sees it when the old socket closes.
+        try daemon.writeStatusPage(snapshotSeq: 1, capturedWallS: fixtures.now, instanceId: 0xB0B)
+        daemon.stop()
+        try await wait("the store sees the closed socket") { !store.daemonConnected }
+
+        XCTAssertNil(store.snapshot)
+        XCTAssertEqual(store.activeConnectionsByLeaseId, [:])
+        XCTAssertEqual(store.issuedRuntimeApprovals, [:])
+        XCTAssertNil(store.lastAdmission)
+    }
+
+    // MARK: - Tier 1 never waits
+
+    func testStopsSucceedWhileASlowSyncIsStillInFlight() async throws {
+        let lease = fixtures.lease(MatrixFixtures.activeLease, state: .active)
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 812))
+        defer { close(daemon, store) }
+        daemon.reply("ConnectRuntime", payload: connectionReady)
+        await store.connectRuntime(leaseId: lease.lease_id)
+        XCTAssertNotNil(store.activeConnectionsByLeaseId[lease.lease_id])
+
+        daemon.hold("SyncTelemetryWait")
+        daemon.reply("StopSelected", payload: stopAccepted([lease.lease_id]))
+        daemon.reply("StopAllConfirmed", payload: stopAccepted([lease.lease_id]))
+        store.syncTelemetry()
+        try await wait("the sync reaches the daemon") { !daemon.received("SyncTelemetryWait").isEmpty }
+        XCTAssertTrue(store.isBusyAction)
+
+        store.stopSelected(leaseIds: [lease.lease_id], reason: "test")
+        try await wait("the stop is answered") { !store.isStoppingAction }
+        XCTAssertTrue(store.isBusyAction, "the sync must still be in flight")
+        XCTAssertEqual(store.statusBanner, "Stop requested · 1 lease(s)")
+        XCTAssertNil(store.persistentStopAlert)
+        XCTAssertNil(store.activeConnectionsByLeaseId[lease.lease_id])
+        XCTAssertEqual(
+            daemon.received("StopSelected").first?["lease_ids"] as? [String], [lease.lease_id])
+
+        store.statusBanner = nil
+        store.stopAllConfirmed(expectedLeaseIds: [lease.lease_id], reason: "test")
+        try await wait("Stop All is answered") { !store.isStoppingAction }
+        XCTAssertTrue(store.isBusyAction)
+        XCTAssertEqual(store.statusBanner, "Stop requested · 1 lease(s)")
+        XCTAssertNil(store.persistentStopAlert)
+        XCTAssertEqual(
+            daemon.received("StopAllConfirmed").first?["expected_lease_ids"] as? [String],
+            [lease.lease_id])
+
+        daemon.release("SyncTelemetryWait")
+        try await wait("the sync ends") { !store.isBusyAction }
+    }
+
+    // MARK: - Persistent stop alert
+
+    func testRefusedStopStaysThroughCleanSnapshotsUntilTheStopIsRecorded() async throws {
+        let id = MatrixFixtures.activeLease
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 812))
+        defer { close(daemon, store) }
+        daemon.reply(
+            "StopSelected",
+            payload: "{\"Error\":{\"code\":\"rejected\",\"message\":\"the lease is not open\"}}")
+
+        store.stopSelected(leaseIds: [id], reason: "test")
+        try await wait("the refusal arrives") { store.persistentStopAlert != nil }
+        let refusal = "Stop refused for \(id). rejected: the lease is not open"
+        XCTAssertEqual(store.persistentStopAlert, refusal)
+
+        for sequence in [813, 814] as [UInt64] {
+            try daemon.push(oneLeaseSnapshot(sequence: sequence))
+            try await wait("snapshot \(sequence)") { store.snapshot?.snapshotSeq == sequence }
+            XCTAssertEqual(store.persistentStopAlert, refusal)
+        }
+
+        // The ledger now holds a stop for the lease, so the condition ended.
+        try daemon.push(
+            fixtures.snapshot(
+                sequence: 815,
+                leases: [fixtures.lease(id, state: .stopRequested, stopAgo: 5)]))
+        try await wait("snapshot 815") { store.snapshot?.snapshotSeq == 815 }
+        XCTAssertNil(store.persistentStopAlert)
+    }
+
+    func testFailedStopStaysUntilTheOperatorDismissesIt() async throws {
+        let id = MatrixFixtures.activeLease
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 812))
+        defer { close(daemon, store) }
+
+        // The stand-in answers `Ack`, which is not a stop result.
+        store.stopSelected(leaseIds: [id], reason: "test")
+        try await wait("the failure arrives") { store.persistentStopAlert != nil }
+        let failure = "Stop result unknown for \(id): unexpected reply."
+        XCTAssertEqual(store.persistentStopAlert, failure)
+
+        try daemon.push(oneLeaseSnapshot(sequence: 813))
+        try await wait("snapshot 813") { store.snapshot?.snapshotSeq == 813 }
+        XCTAssertEqual(store.persistentStopAlert, failure)
+
+        store.dismissStopAlert()
+        XCTAssertNil(store.persistentStopAlert)
+        try daemon.push(oneLeaseSnapshot(sequence: 814))
+        try await wait("snapshot 814") { store.snapshot?.snapshotSeq == 814 }
+        XCTAssertNil(store.persistentStopAlert)
+    }
+
+    // MARK: - HUD and window limits
+
+    func testHudAndPinnedPanelStayInsideTheVisibleScreen() {
+        XCTAssertEqual(HudMetrics.maxHeight(visibleScreenHeight: 875), 700)
+        XCTAssertEqual(HudMetrics.maxHeight(visibleScreenHeight: 640), 632)
+        XCTAssertEqual(HudMetrics.maxHeight(visibleScreenHeight: 100), 320)
+
+        let visible = NSRect(x: 0, y: 0, width: 1_440, height: 640)
+        // A canvas taller than the screen shrinks, and its top comes down to the screen.
+        let tall = NSRect(x: 100, y: -20, width: 408, height: 760)
+        XCTAssertEqual(
+            AppDelegate.pinnedPanelFrame(tall, contentHeight: 600, visible: visible),
+            NSRect(x: 100, y: 0, width: 408, height: 640))
+        // A panel dragged low moves up until its content shows.
+        let low = NSRect(x: 100, y: -500, width: 408, height: 640)
+        XCTAssertEqual(
+            AppDelegate.pinnedPanelFrame(low, contentHeight: 600, visible: visible),
+            NSRect(x: 100, y: -40, width: 408, height: 640))
+        // A panel that fits does not move.
+        let fits = NSRect(x: 100, y: 0, width: 408, height: 640)
+        XCTAssertEqual(AppDelegate.pinnedPanelFrame(fits, contentHeight: 500, visible: visible), fits)
+    }
+
+    /// More than the matrix shows: many released runtimes wait for settlement, with a stop alert.
+    func testHudStaysWithinTheLimitWithManyRuntimesAndAStopAlert() async throws {
+        let open = [
+            fixtures.lease(MatrixFixtures.activeLease, state: .active),
+            fixtures.lease(
+                MatrixFixtures.tpuLease, state: .stopRequested, profile: "lsc",
+                hardware: MatrixFixtures.tpu, stopAgo: 75),
+        ]
+        let released = (1...6).map { number in
+            fixtures.lease(
+                "lease-released-\(number)", state: .settling, profile: "lsc", stopAgo: 500,
+                releaseAgo: 480)
+        }
+        let snapshot = fixtures.snapshot(
+            accounts: fixtures.accounts(.blind, leases: 1), leases: open + released,
+            alert: String(repeating: "Stop not confirmed. Check it in Google Colab. ", count: 12))
+        let (daemon, store) = try await connected(snapshot)
+        defer { close(daemon, store) }
+        store.isPopoverOpen = true
+        store.statusBanner = String(repeating: "Sync failed: the daemon did not answer. ", count: 8)
+
+        var measured = CGSize.zero
+        let view = PopoverView(store: store, onContentSizeChange: { measured = $0 })
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(x: -30_000, y: -30_000, width: 408, height: 760),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close() }
+        try await wait("the HUD reports its size") { measured.height > 0 }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertLessThanOrEqual(measured.height, HudMetrics.maxHeight)
+    }
+
+    func testMenuBarSpeaksItsStatusAndSeverity() {
+        func presentation(_ text: String, _ tone: SemanticTone) -> MenuBarPresentation {
+            MenuBarPresentation(text: text, tone: tone, outlinedDot: false, layoutSignature: text)
+        }
+        XCTAssertEqual(StatusBarRenderer.spokenValue(presentation("12.9 CU/h", .active)), "12.9 CU/h, runtime active")
+        XCTAssertEqual(StatusBarRenderer.spokenValue(presentation("SET", .warning)), "settlement cooldown, warning")
+        XCTAssertEqual(
+            StatusBarRenderer.spokenValue(presentation("SET 14:22", .warning)),
+            "settlement cooldown 14:22, warning")
+        XCTAssertEqual(StatusBarRenderer.spokenValue(presentation("BLOCK", .critical)), "BLOCK, critical")
+        XCTAssertEqual(StatusBarRenderer.spokenValue(presentation("ULTRA", .muted)), "not connected")
+    }
+
+    // MARK: - Harness
+
+    private func runtimeApproval(
+        _ workload: WorkloadProfile, _ sleep: SleepPolicy, ttl: UInt64
+    ) -> RuntimeApprovalRequest {
+        RuntimeApprovalRequest(
+            profile_id: "per", owner_id: "ultra-cockpit", hardware_key: MatrixFixtures.l4,
+            workload: workload, sleep_policy: sleep, max_ttl_s: ttl, max_reservation_mcu: 7_443,
+            expires_wall_s: fixtures.now + 900)
+    }
+
+    private func launch(approvalId: String) -> RuntimeLeaseRequest {
+        RuntimeLeaseRequest(
+            profile_id: "per", owner_id: "ultra-cockpit", hardware_key: MatrixFixtures.l4,
+            workload: .interactiveCompute, sleep_policy: .stopOnSleep, ttl_s: 1_800, tail_s: nil,
+            job_label: "interactive", approval_id: approvalId, replacing_lease_id: nil)
+    }
+
+    private func oneLeaseSnapshot(sequence: UInt64) -> CockpitSnapshot {
+        fixtures.snapshot(
+            sequence: sequence, accounts: fixtures.accounts(leases: 1),
+            leases: [fixtures.lease(MatrixFixtures.activeLease, state: .active)])
+    }
+
+    private var connectionReady: String {
+        "{\"ConnectionReady\":{\"loopback_url\":\"http://127.0.0.1:52814/s/s1\","
+            + "\"local_session_id\":\"s1\"}}"
+    }
+
+    private func stopAccepted(_ leaseIds: [String]) -> String {
+        let ids = leaseIds.map { "\"\($0)\"" }.joined(separator: ",")
+        return "{\"StopAccepted\":{\"outcome\":\"StopRequested\",\"affected_lease_ids\":[\(ids)],"
+            + "\"outbox_ids\":[1]}}"
+    }
+
+    /// A store that received `snapshot` from a new stand-in daemon.
+    private func connected(
+        _ snapshot: CockpitSnapshot, instanceId: UInt64 = 0x5EED_0001
+    ) async throws -> (StandInDaemon, CockpitStore) {
+        let daemon = try StandInDaemon()
+        try daemon.snapshot(snapshot)
+        try daemon.writeStatusPage(
+            snapshotSeq: snapshot.snapshotSeq, capturedWallS: fixtures.now, instanceId: instanceId)
+        try daemon.start()
+        let store = CockpitStore(socketPath: daemon.socketPath, shmPath: daemon.shmPath)
+        store.selectedAccountId = nil
+        store.isControlCentreOpen = true
+        store.start()
+        try await wait("the first snapshot") { store.snapshot != nil }
+        return (daemon, store)
+    }
+
+    private func close(_ daemon: StandInDaemon, _ store: CockpitStore) {
+        store.stop()
+        daemon.remove()
+    }
+
+    /// Give the store a proxy, an issued approval and a launch decision.
+    private func fill(_ daemon: StandInDaemon, _ store: CockpitStore) async throws {
+        let approval = fixtures.approval(
+            "appr-1", kind: .runtime, owner: "ultra-cockpit", ttl: 1_800, ceiling: 7_443)
+        let summary = String(decoding: try JSONEncoder().encode(approval), as: UTF8.self)
+        daemon.reply("ConnectRuntime", payload: connectionReady)
+        daemon.reply("ApproveRuntime", payload: "{\"ApprovalIssued\":\(summary)}")
+        daemon.reply(
+            "RequestRuntime",
+            payload: "{\"RuntimeRejected\":{\"decision\":{\"allowed\":false,\"effective_tail_s\":960,"
+                + "\"proposed_reserved_mcu\":7443,\"combined_rate_mcu_h\":5954,"
+                + "\"remaining_rate_capacity_mcu_h\":12046,\"overrun_exposure_mcu\":0,"
+                + "\"required_floor_mcu\":80000,\"projected_post_admission_mcu\":727614,"
+                + "\"projected_worst_case_after_overrun_mcu\":728507,\"reasons\":[]}}}")
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+
+        await store.connectRuntime(leaseId: MatrixFixtures.activeLease)
+        await store.approveRuntime(runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 1_800))
+        await store.requestRuntime(launch(approvalId: "appr-other"))
+        XCTAssertEqual(store.activeConnectionsByLeaseId.count, 1)
+        XCTAssertEqual(store.issuedRuntimeApprovals.count, 1)
+        XCTAssertNotNil(store.lastAdmission)
+    }
+
+    private func wait(_ what: String, until condition: () -> Bool) async throws {
+        for _ in 0..<500 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Timed out: \(what)")
+    }
+}
