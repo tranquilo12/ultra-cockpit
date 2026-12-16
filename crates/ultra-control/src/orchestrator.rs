@@ -1165,12 +1165,17 @@ impl Orchestrator {
         false
     }
 
-    /// Another open lease of the same account shares the balance change.
-    async fn shares_account(&self, lease: &RuntimeLeaseRecord) -> bool {
-        self.leases().await.iter().any(|other| {
-            other.lease_id != lease.lease_id
-                && other.verified_subject_id == lease.verified_subject_id
-        })
+    /// The states of the other open leases of the same account. They share its balance change.
+    async fn other_leases(&self, lease: &RuntimeLeaseRecord) -> Vec<LeaseState> {
+        self.leases()
+            .await
+            .into_iter()
+            .filter(|other| {
+                other.lease_id != lease.lease_id
+                    && other.verified_subject_id == lease.verified_subject_id
+            })
+            .map(|other| other.state)
+            .collect()
     }
 
     /// True if a reading since the first sighting shows a second runtime, or a rate above the
@@ -1199,7 +1204,7 @@ impl Orchestrator {
         if self.runs_away(lease, from, now).await {
             return self.stop(lease, "the calibration runs away").await;
         }
-        if now - from < CALIBRATION_SAMPLE_S || self.shares_account(lease).await {
+        if now - from < CALIBRATION_SAMPLE_S || !self.other_leases(lease).await.is_empty() {
             return false;
         }
         let Some(sample) = measure_burn(&self.daemon, lease, now).await else {
@@ -1223,13 +1228,23 @@ impl Orchestrator {
 
     /// Stop a production runtime that burns faster than the rate that its lease reserved for.
     async fn watch_burn(&mut self, lease: &RuntimeLeaseRecord) -> bool {
-        if self.shares_account(lease).await {
+        let others = self.other_leases(lease).await;
+        // Another runtime adds to the live rate, so no rate then belongs to this lease alone.
+        if others
+            .iter()
+            .any(|s| !matches!(s, LeaseState::ReleaseConfirmed | LeaseState::Settling))
+        {
             return false;
         }
         let now = self.daemon.now().wall_s;
-        let Some(sample) = measure_burn(&self.daemon, lease, now).await else {
+        let Some(mut sample) = measure_burn(&self.daemon, lease, now).await else {
             return false;
         };
+        // A settling lease has no runtime, but its late charges still move the balance. Only
+        // the live rate counts then.
+        if !others.is_empty() {
+            sample.delta_mcu = 0;
+        }
         let verdict = g11_verdict(lease, &sample);
         if !matches!(verdict, G11Verdict::Exceeded(_)) {
             return false;

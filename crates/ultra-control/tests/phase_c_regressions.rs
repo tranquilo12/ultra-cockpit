@@ -183,6 +183,52 @@ async fn a_production_runtime_that_burns_faster_than_its_plan_is_stopped() {
     }
 }
 
+/// A TPU lease of the same account whose runtime is gone and that waits for its settlement.
+fn seed_settling_tpu_lease(writer: &mut LedgerWriter) {
+    let subject = writer
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .unwrap();
+    writer
+        .raw_connection()
+        .execute(
+            &format!(
+                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator,
+                    state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
+                    release_confirmed_wall_s, job_label, profile_id, verified_subject_id,
+                    hardware_key, deadline_wall_s)
+                 VALUES ('tpu', 'tpu', '{OWNER}', 'TPU', 'TPU v5e-1', 'SETTLING', 3554, 3600,
+                    960, 7000, {}, {T0}, 'test', '{PROFILE}', '{subject}',
+                    'VARIANT_TPU/V5E1/SHAPE_STANDARD', {T0})",
+                T0 - 600
+            ),
+            [],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_settling_lease_on_the_other_lane_does_not_hide_a_runaway() {
+    // A balance change can hold late charges of the settling lease, so only a live rate counts.
+    for (balance, rate, stopped) in [(741.9, 2.0, false), (742.4, 3.0, true)] {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        harness.with_ledger(seed_settling_tpu_lease).await;
+        harness.clock.advance(700);
+        harness.sim.set_usage(balance, rate, 1);
+        harness.orchestrator().step().await;
+        let expected = if stopped {
+            LeaseState::StopRequested
+        } else {
+            LeaseState::Active
+        };
+        assert_eq!(harness.state(&lease), Some(expected), "{balance} {rate}");
+    }
+}
+
 #[tokio::test]
 async fn the_time_to_create_a_runtime_does_not_count_for_g11() {
     let mut harness = Harness::calibrated().await;
