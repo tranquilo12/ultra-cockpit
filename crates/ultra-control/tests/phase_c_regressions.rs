@@ -749,16 +749,21 @@ async fn a_removed_runtime_that_appears_again_raises_an_alert_and_is_deleted() {
     harness.stop(&lease).await;
     let mut worker = harness.stop_worker();
     worker.step().await;
-    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    harness.clock.advance(1_200);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+    assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
 
     harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
     observe_profile(&harness.daemon, PROFILE).await.unwrap();
     assert!(harness.alert().contains("appeared again"), "{}", harness.alert());
+    // It costs money again, so a shutdown must not report that nothing is open.
+    assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 1);
     worker.step().await;
     assert!(harness.sim.runtime_names().is_empty());
     assert_eq!(deletes_of(&harness, &runtime), 2);
     assert!(!harness.alert().contains("appeared again"), "{}", harness.alert());
-    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+    assert_eq!(harness.state(&lease), None, "the lease stays released");
 }
 
 #[tokio::test]

@@ -981,10 +981,25 @@ impl DaemonHandle {
         self.attach_proxies.revoke_all();
     }
 
-    /// Leases that are not released and not void, as the ledger holds them now.
+    /// Leases that are not released and not void, as the ledger holds them now. A released lease
+    /// whose removed runtime appeared again counts until that runtime is deleted.
     pub async fn open_lease_count(&self) -> Result<usize, StoreError> {
-        self.ledger_read(|writer| Ok(writer.runtime_leases()?.len()))
-            .await
+        self.ledger_read(|writer| {
+            let mut open: HashSet<String> = writer
+                .runtime_leases()?
+                .into_iter()
+                .map(|lease| lease.lease_id)
+                .collect();
+            open.extend(
+                writer
+                    .pending_stop_effects()?
+                    .into_iter()
+                    .filter(|effect| effect.reappeared)
+                    .map(|effect| effect.lease_id),
+            );
+            Ok(open.len())
+        })
+        .await
     }
 
     /// Record the nonce of an accepted approval proof. False if the ledger already holds it.
