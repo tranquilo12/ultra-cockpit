@@ -299,6 +299,8 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
     let session = provider
         .session(&account, account.verified_subject_id.as_deref())
         .await;
+    // A removal that is confirmed after this time can be newer than the inventory.
+    let read_started_wall_s = daemon.now().wall_s;
     let read = match &session {
         Ok(session) => match provider.observer.check_account(session).await {
             Ok(read) => Ok(read),
@@ -346,6 +348,7 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
                             &subject,
                             id,
                             &runtime.spec.canonical_key(),
+                            read_started_wall_s,
                             wall_s,
                         )?;
                     }

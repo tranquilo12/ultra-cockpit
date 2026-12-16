@@ -1607,6 +1607,88 @@ fn a_release_and_its_teardown_result_commit_together() {
     assert_eq!(rows(&w), ["G1 PASS runtime teardown confirmed in 900s"]);
 }
 
+/// [`deleted`], with the release of it confirmed at T0 + 10.
+fn released() -> LedgerWriter {
+    let (mut w, stop) = deleted();
+    w.ack_stop_outbox_and_confirm_release(stop, ReleaseEvidence::VerifiedAbsent, T0 + 10)
+        .unwrap();
+    w
+}
+
+/// The inventory of `profile` lists the removed runtime `rt-1`.
+fn lists_again(
+    w: &mut LedgerWriter,
+    profile: &str,
+    who: char,
+    read_started_wall_s: i64,
+    wall_s: i64,
+) -> bool {
+    w.record_unowned_runtime(profile, &subject(who), "rt-1", L4, read_started_wall_s, wall_s)
+        .unwrap()
+}
+
+#[test]
+fn each_appearance_of_a_removed_runtime_queues_its_own_delete() {
+    let mut w = released();
+    assert!(lists_again(&mut w, "per", 'a', T0 + 11, T0 + 20));
+    assert!(!lists_again(&mut w, "per", 'a', T0 + 11, T0 + 20), "queued");
+    let first = w.pending_stop_effects().unwrap()[0].outbox_id;
+    w.confirm_reappeared_removal(first, T0 + 20).unwrap();
+
+    // A read that started at or before the removal can hold the old list.
+    assert!(!lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+    // The record of the second appearance has the same second as the first one.
+    assert!(lists_again(&mut w, "per", 'a', T0 + 21, T0 + 20));
+    let second = w.pending_stop_effects().unwrap();
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].outbox_id, first);
+    assert_eq!(second[0].status, "PENDING");
+    let keys: String = scalar(
+        w.raw_connection(),
+        "SELECT group_concat(idempotency_key, ' ') FROM effect_outbox
+         WHERE json_extract(payload_json, '$.reappeared')",
+    );
+    assert_eq!(keys, "reappeared:rt-1:1 reappeared:rt-1:2");
+}
+
+#[test]
+fn a_runtime_id_of_another_profile_or_account_is_not_a_reappearance() {
+    let mut w = released();
+    for (profile, who) in [("lsc", 'b'), ("per", 'b'), ("lsc", 'a')] {
+        assert!(
+            !lists_again(&mut w, profile, who, T0 + 20, T0 + 20),
+            "{profile} {who}"
+        );
+    }
+    assert!(w.pending_stop_effects().unwrap().is_empty());
+    assert!(lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+}
+
+#[test]
+fn a_window_does_not_settle_while_a_removed_runtime_is_there_again() {
+    let mut w = released();
+    assert!(lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+    let settle = |w: &mut LedgerWriter, wall_s| {
+        let mut window = window("w", 'a', &[("l1", 500)], 400);
+        window.wall_s = wall_s;
+        w.settle_window_and_release(&window)
+    };
+    refused(settle(&mut w, T0 + 3_000), "still being removed");
+    let stop = w.pending_stop_effects().unwrap()[0].outbox_id;
+    w.confirm_reappeared_removal(stop, T0 + 3_000).unwrap();
+    assert_eq!(
+        w.subject_removals(&subject('a')).unwrap(),
+        SubjectRemovals {
+            pending: false,
+            latest_reappeared_removal_wall_s: Some(T0 + 3_000),
+        }
+    );
+    refused(settle(&mut w, T0 + 4_199), "cooldown");
+    assert_eq!(lease_state(&w, "l1"), "SETTLING");
+    settle(&mut w, T0 + 4_200).unwrap();
+    assert_eq!(lease_state(&w, "l1"), "RELEASED");
+}
+
 #[test]
 fn an_eligibility_refresh_keeps_the_calibrated_rate() {
     let mut w = simulation();
@@ -1645,6 +1727,7 @@ fn a_runtime_that_no_lease_asked_for_is_noted_as_external() {
                 &subject('a'),
                 runtime_id,
                 "VARIANT_GPU/L4/SHAPE_STANDARD",
+                wall_s,
                 wall_s,
             )
             .unwrap();

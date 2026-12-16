@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use ultra_contract::{
     ApprovalKind, PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
 };
+use ultra_control::collectors::collect_account;
 use ultra_control::orchestrator::observe_profile;
 use ultra_control::shutdown::{DaemonTasks, drain_and_close};
 use ultra_control::stop_worker::run_stop_worker;
@@ -1363,4 +1364,186 @@ async fn a_capacity_failure_of_the_create_operation_costs_nothing() {
     let settlement = harness.snapshot().settlements[0].clone();
     assert_eq!(settlement.estimated_mcu, MilliCu::ZERO);
     assert_eq!(settlement.unresolved_mcu, MilliCu::ZERO);
+}
+
+// ---------------------------------------------------------------------------
+// Runtimes that appear again
+// ---------------------------------------------------------------------------
+
+/// A released, not yet settled L4 lease and the ID of its removed runtime.
+async fn settling_lease(harness: &Harness) -> (String, String) {
+    let lease = harness.active_lease(3_600).await;
+    let runtime = runtime_of(harness, &lease);
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    (lease, runtime)
+}
+
+/// The runtime ID that the first create request named.
+fn created_runtime(harness: &Harness) -> String {
+    harness.sim.requests_for(Route::CreateRuntime)[0]
+        .query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("runtimeId="))
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_settlement_waits_for_a_reappeared_runtime_and_a_new_cooldown() {
+    let harness = Harness::calibrated().await;
+    let (lease, runtime) = settling_lease(&harness).await;
+    harness.clock.advance(600);
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    observe_profile(&harness.daemon, PROFILE).await.unwrap();
+
+    // The first cooldown is over, and the runtime is still there.
+    harness.clock.advance(600);
+    assert_eq!(harness.settle().await, Vec::<String>::new());
+    harness.stop_worker().step().await;
+    assert!(harness.sim.runtime_names().is_empty());
+    // The removal starts the cooldown again.
+    harness.clock.advance(1_199);
+    assert_eq!(harness.settle().await, Vec::<String>::new());
+    harness.clock.advance(1);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+}
+
+#[tokio::test]
+async fn a_read_that_started_before_the_removal_reports_no_reappearance() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    harness.stop(&lease).await;
+    harness.clock.advance(1);
+
+    // The four reads of a check run together. The inventory of this one lists the runtime, and
+    // its removal is confirmed while the usage read is still open.
+    harness
+        .sim
+        .inject_once(Route::CcuInfo, Fault::Delay(Duration::from_millis(600)));
+    let mut worker = harness.stop_worker();
+    let (read, ()) = tokio::join!(observe_profile(&harness.daemon, PROFILE), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        harness.clock.advance(5);
+        worker.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    });
+    read.unwrap();
+    assert!(
+        !harness.alert().contains("appeared again"),
+        "{}",
+        harness.alert()
+    );
+    assert_eq!(
+        harness.daemon.open_lease_count().await.unwrap(),
+        1,
+        "settling"
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_that_appears_for_an_ended_lease_without_a_sighting_is_deleted() {
+    // The create was refused (the lease is voided), or its operation found no capacity.
+    for capacity_failure in [false, true] {
+        let harness = Harness::calibrated().await;
+        harness.reserved_lease(3_600).await;
+        let reply = |status, body: &str| Fault::Reply {
+            status,
+            body: body.into(),
+        };
+        if capacity_failure {
+            harness.sim.inject_once(
+                Route::CreateRuntime,
+                reply(200, r#"{"name":"operations/create-x"}"#),
+            );
+            harness.sim.inject(
+                Route::GetOperation,
+                reply(
+                    200,
+                    r#"{"name":"operations/create-x","done":true,"error":{"code":8}}"#,
+                ),
+            );
+        } else {
+            harness.sim.inject_once(
+                Route::CreateRuntime,
+                reply(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#),
+            );
+        }
+        harness.orchestrator().step().await;
+        harness.stop_worker().step().await;
+        harness.clock.advance(1_200);
+        harness.settle().await;
+        assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+
+        let runtime = created_runtime(&harness);
+        let mut worker = harness.stop_worker();
+        // Two cycles. In the first one, the delete does not take effect at once.
+        for (cycle, ignored) in [(1, true), (2, false)] {
+            harness.clock.advance(100);
+            harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+            observe_profile(&harness.daemon, PROFILE).await.unwrap();
+            assert!(
+                harness.alert().contains("appeared again"),
+                "{capacity_failure} {cycle}: {}",
+                harness.alert()
+            );
+            harness.sim.set_delete_ignored(ignored);
+            worker.step().await;
+            if ignored {
+                harness.sim.set_delete_ignored(false);
+                harness.clock.advance(100);
+                worker.step().await;
+            }
+            assert!(harness.sim.runtime_names().is_empty(), "{cycle}");
+            assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reappeared_runtime_blocks_new_admissions_until_it_is_removed() {
+    let harness = Harness::calibrated().await;
+    let (_, runtime) = settling_lease(&harness).await;
+    harness.clock.advance(1_200);
+    harness.settle().await;
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    observe_profile(&harness.daemon, PROFILE).await.unwrap();
+
+    // The delete is queued, so nothing new can start.
+    harness.clock.advance(1_200);
+    let approval = harness.approve_runtime(600).await;
+    let response = harness.send(Harness::runtime_request(&approval, 600)).await;
+    let PublicIpcPayload::RuntimeRejected { decision } = response.payload else {
+        panic!("{:?}", response.payload);
+    };
+    assert_eq!(
+        decision.reasons,
+        [AdmissionBlockReason::ReconciliationPending]
+    );
+
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    let response = harness.send(Harness::runtime_request(&approval, 600)).await;
+    admitted(response);
+}
+
+#[tokio::test]
+async fn the_scheduled_account_check_finds_a_reappeared_runtime_on_an_idle_account() {
+    let harness = Harness::calibrated().await;
+    let (_, runtime) = settling_lease(&harness).await;
+    harness.clock.advance(1_200);
+    harness.settle().await;
+    // Nothing runs, so no lease asks for a read of the account.
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    let lists = harness.sim.requests_for(Route::ListRuntimes).len();
+    collect_account(&harness.daemon).await;
+    assert!(harness.sim.requests_for(Route::ListRuntimes).len() > lists);
+    assert!(
+        harness.alert().contains("appeared again"),
+        "{}",
+        harness.alert()
+    );
+    harness.stop_worker().step().await;
+    assert!(harness.sim.runtime_names().is_empty());
 }

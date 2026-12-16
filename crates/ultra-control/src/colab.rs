@@ -109,12 +109,30 @@ impl SettlementWatcher {
             .collect();
         let mut released = Vec::new();
         for cluster in clusters(&settling, cooldown) {
-            let end = cluster
+            let mut end = cluster
                 .iter()
                 .filter_map(|l| l.release_confirmed_wall_s)
                 .max()
                 .unwrap_or(i64::MAX)
                 .saturating_add(cooldown);
+            let Some(subject) = cluster[0].verified_subject_id.clone() else {
+                continue;
+            };
+            // A runtime that appeared again shares the balance change too. Wait until it is
+            // removed, and then for its cooldown.
+            let Ok(removals) = daemon
+                .ledger_read(move |writer| writer.subject_removals(&subject))
+                .await
+            else {
+                continue;
+            };
+            if removals.pending {
+                continue;
+            }
+            let reappeared = removals.latest_reappeared_removal_wall_s;
+            if let Some(at) = reappeared {
+                end = end.max(at.saturating_add(cooldown));
+            }
             // A lease that still runs shares the balance change, so wait for it.
             let blocked = leases.iter().any(|other| {
                 other.state != LeaseState::Settling
@@ -124,7 +142,7 @@ impl SettlementWatcher {
             if blocked {
                 continue;
             }
-            if let Some(ids) = self.settle(daemon, &cluster, end).await {
+            if let Some(ids) = self.settle(daemon, &cluster, end, reappeared).await {
                 released.extend(ids);
             }
         }
@@ -136,6 +154,7 @@ impl SettlementWatcher {
         daemon: &DaemonHandle,
         cluster: &[&RuntimeLeaseRecord],
         ready_at: i64,
+        reappeared_removal: Option<i64>,
     ) -> Option<Vec<String>> {
         let now = daemon.now().wall_s;
         if now < ready_at {
@@ -206,6 +225,10 @@ impl SettlementWatcher {
             && let Some(mut sample) = measure_burn(daemon, lease, now).await
         {
             sample.balance_increased |= deposit;
+            // A runtime that appeared again after the release used units of this window too, so
+            // the balance change does not show the rate of the lease.
+            sample.external_activity |= reappeared_removal
+                .is_some_and(|at| lease.release_confirmed_wall_s.is_some_and(|end| at >= end));
             renew_g11(daemon, lease, sample).await;
         }
         Some(ids)

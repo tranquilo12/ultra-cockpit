@@ -657,7 +657,8 @@ async fn apply_billing_view(
     }
 }
 
-pub(crate) async fn collect_account(daemon: &DaemonHandle) {
+/// The scheduled account check.
+pub async fn collect_account(daemon: &DaemonHandle) {
     collect_all_accounts(daemon).await;
 }
 
@@ -677,6 +678,22 @@ pub(crate) async fn collect_all_accounts(daemon: &DaemonHandle) {
         .filter(|a| a.profile.enabled)
         .map(|a| a.profile.clone())
         .collect();
+    // With provider access each check goes through it, and only through it. It pins the Google
+    // account of the profile and finds a removed runtime that appeared again.
+    if daemon.provider().is_some() {
+        let mut set = tokio::task::JoinSet::new();
+        for profile in profiles {
+            let daemon = daemon.clone();
+            set.spawn(async move {
+                let id = profile.profile_id;
+                if let Err(error) = crate::orchestrator::observe_profile(&daemon, &id).await {
+                    tracing::warn!(profile_id = %id, %error, "account check failed");
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+        return;
+    }
     if profiles.is_empty() {
         let check = crate::monitor::collect(now_wall_s()).await;
         if !daemon.record_colab(check).await {

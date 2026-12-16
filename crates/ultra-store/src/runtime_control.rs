@@ -115,6 +115,16 @@ pub struct SettlementOutcome {
     pub attribution: SettlementAttribution,
 }
 
+/// The removals of one verified subject that a settlement must wait for. The release of each
+/// lease of a window starts its own cooldown, which the `leases` table enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubjectRemovals {
+    /// A runtime is being stopped, or one that appeared again is not deleted yet.
+    pub pending: bool,
+    /// The newest confirmed removal of a runtime that had appeared again.
+    pub latest_reappeared_removal_wall_s: Option<i64>,
+}
+
 /// One approval, as the person confirmed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewApproval {
@@ -604,6 +614,32 @@ fn record_teardown_in(
     Ok(())
 }
 
+fn removals_in(
+    conn: &Connection,
+    verified_subject_id: &str,
+) -> Result<SubjectRemovals, StoreError> {
+    Ok(conn.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM runtimes
+                   WHERE verified_subject_id = ?1 AND state = 'STOPPING')
+            OR EXISTS(SELECT 1 FROM effect_outbox e JOIN leases l ON l.lease_id = e.lease_id
+                      WHERE l.verified_subject_id = ?1 AND e.status <> 'ACKED'
+                        AND json_extract(e.payload_json, '$.reappeared')),
+            (SELECT MAX(r.last_absent_check_wall_s) FROM runtimes r
+             WHERE r.verified_subject_id = ?1 AND r.state = 'REMOVAL_CONFIRMED'
+               AND EXISTS(SELECT 1 FROM effect_outbox e
+                          WHERE e.lease_id = r.lease_id
+                            AND json_extract(e.payload_json, '$.reappeared')))",
+        params![verified_subject_id],
+        |r| {
+            Ok(SubjectRemovals {
+                pending: r.get(0)?,
+                latest_reappeared_removal_wall_s: r.get(1)?,
+            })
+        },
+    )?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gate_current_in(
     conn: &Connection,
@@ -777,6 +813,24 @@ impl LedgerWriter {
                 branch,
                 attribution,
             });
+        }
+
+        if release_leases {
+            // A runtime that is there again still uses the balance that this window reads.
+            let removals = removals_in(&tx, &window.verified_subject_id)?;
+            if removals.pending {
+                return Err(StoreError::Domain(
+                    "a runtime of this account is still being removed".into(),
+                ));
+            }
+            if removals
+                .latest_reappeared_removal_wall_s
+                .is_some_and(|at| window.wall_s < at.saturating_add(SETTLEMENT_COOLDOWN_S))
+            {
+                return Err(StoreError::Domain(
+                    "the cooldown of a removed runtime did not end".into(),
+                ));
+            }
         }
 
         let attribution = attribute_monthly_settlement(
@@ -1516,6 +1570,8 @@ pub const G1_VALID_S: i64 = 30 * 86_400;
 const G1_MAX_TEARDOWN_S: i64 = 900;
 
 const RELIABILITY_WINDOW_S: u64 = 3_600;
+/// The shortest cooldown before a release can settle. The `leases` table enforces the same.
+const SETTLEMENT_COOLDOWN_S: i64 = 1_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditSeverity {
@@ -2082,6 +2138,14 @@ impl LedgerWriter {
         approval_in(&self.conn, approval_id)
     }
 
+    /// The removals of one verified subject that a settlement must wait for.
+    pub fn subject_removals(
+        &self,
+        verified_subject_id: &str,
+    ) -> Result<SubjectRemovals, StoreError> {
+        removals_in(&self.conn, verified_subject_id)
+    }
+
     /// True if this lease itself produced a failure of this gate.
     pub fn lease_failed_gate(&self, lease_id: &str, gate_id: &str) -> Result<bool, StoreError> {
         self.lease_has_gate_row(lease_id, gate_id, GateStatus::Fail)
@@ -2417,7 +2481,10 @@ impl LedgerWriter {
             unsettled_delayed_charges_mcu: MilliCu(unsettled),
             active_leases: leases,
             last_release_confirmed_wall_s: last_release,
-            reconciliation_pending: global_reconciliation || account_reconciliation,
+            // A runtime that appeared again burns beside each new one until it is deleted.
+            reconciliation_pending: global_reconciliation
+                || account_reconciliation
+                || stop_effects_in(&tx)?.iter().any(|effect| effect.reappeared),
             cap_scope: if cap_scope == "PER_VERIFIED_SUBJECT" {
                 CapScope::PerVerifiedSubject
             } else {
@@ -3060,39 +3127,74 @@ impl LedgerWriter {
 
     /// Note a runtime of the account inventory. One that no lease asked for is external.
     ///
-    /// A runtime of a lease whose removal was confirmed must not be there. It raises a critical
-    /// audit event and queues an emergency delete. Returns true for that case.
+    /// A runtime that a lease of this profile and Google account asked for, and that lease has
+    /// ended, must not be there. It raises a critical audit event and queues an emergency delete.
+    /// This needs its removal, or the end of the lease, from before the inventory was read at
+    /// `read_started_wall_s`: an older list can still show it. Returns true for that case.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_unowned_runtime(
         &mut self,
         profile_id: &str,
         verified_subject_id: &str,
         runtime_id: &str,
         hardware_key: &str,
+        read_started_wall_s: i64,
         wall_s: i64,
     ) -> Result<bool, StoreError> {
         require_hex64(verified_subject_id, "verified subject")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A voided lease, or one whose create found no capacity, can have no runtime row yet.
         let removed: Option<String> = tx
             .query_row(
-                "SELECT lease_id FROM runtimes
-                 WHERE runtime_id = ?1 AND state = 'REMOVAL_CONFIRMED' AND lease_id IS NOT NULL",
-                params![runtime_id],
+                "SELECT l.lease_id FROM provider_operations c
+                 JOIN leases l ON l.lease_id = c.lease_id
+                 LEFT JOIN runtimes r ON r.runtime_id = c.runtime_id
+                 WHERE c.runtime_id = ?1 AND c.op_kind = 'CREATE'
+                   AND l.profile_id = ?2 AND l.verified_subject_id = ?3
+                   AND l.state IN ('RELEASE_CONFIRMED','SETTLING','RELEASED','VOIDED')
+                   AND COALESCE(r.state, 'REMOVAL_CONFIRMED') = 'REMOVAL_CONFIRMED'
+                   AND COALESCE(r.last_absent_check_wall_s, l.release_confirmed_wall_s,
+                                c.updated_wall_s) < ?4",
+                params![
+                    runtime_id,
+                    profile_id,
+                    verified_subject_id,
+                    read_started_wall_s
+                ],
                 |r| r.get(0),
             )
             .optional()?;
         if let Some(lease_id) = &removed {
             tx.execute(
-                "UPDATE runtimes SET state = 'STOPPING', last_seen_wall_s = ?2,
-                        absent_confirmations = 0, last_absent_check_wall_s = NULL
-                 WHERE runtime_id = ?1",
-                params![runtime_id, wall_s],
+                "INSERT INTO runtimes(
+                    runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
+                    hardware_key, state, first_seen_wall_s, last_seen_wall_s
+                 ) VALUES (?1, ?2, ?3, ?4, 'runtimes/' || ?1, ?5, 'STOPPING', ?6, ?6)
+                 ON CONFLICT(runtime_id) DO UPDATE SET state = 'STOPPING',
+                    last_seen_wall_s = excluded.last_seen_wall_s,
+                    absent_confirmations = 0, last_absent_check_wall_s = NULL",
+                params![
+                    runtime_id,
+                    lease_id,
+                    profile_id,
+                    verified_subject_id,
+                    hardware_key,
+                    wall_s
+                ],
+            )?;
+            // Each appearance needs its own delete, also two in the same second.
+            let appearance: i64 = tx.query_row(
+                "SELECT COUNT(*) + 1 FROM effect_outbox
+                 WHERE lease_id = ?1 AND json_extract(payload_json, '$.reappeared')",
+                params![lease_id],
+                |r| r.get(0),
             )?;
             enqueue_effect(
                 &tx,
                 NewOutboxEffect {
-                    idempotency_key: &format!("reappeared:{runtime_id}:{wall_s}"),
+                    idempotency_key: &format!("reappeared:{runtime_id}:{appearance}"),
                     lease_id,
                     effect_kind: "EMERGENCY_KILL",
                     payload_json: &serde_json::json!({

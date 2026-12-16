@@ -288,7 +288,11 @@ impl Stopper {
         let confirmed_wall_s = self.daemon.now().wall_s;
         let outcome = match absence {
             Absence::Present => {
-                self.note_still_present(&lease, &session, &name).await;
+                // An ended lease keeps its record. A sighting here would also take the runtime
+                // out of the queue of removed ones.
+                if !effect.reappeared {
+                    self.note_still_present(&lease, &session, &name).await;
+                }
                 Attempt::Failed
             }
             Absence::Incomplete => Attempt::Failed,
