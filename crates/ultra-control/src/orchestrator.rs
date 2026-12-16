@@ -903,6 +903,18 @@ impl Orchestrator {
             runtime_id: create.runtime_id.clone(),
             spec,
         };
+        // The send record took time. This is the last look before the request leaves.
+        let now = self.daemon.now();
+        if past_deadline(lease, now.wall_s, now.monotonic_ns) {
+            if first {
+                // Nothing was sent, so no runtime can exist.
+                self.refuse(lease, None).await;
+            } else {
+                // An earlier attempt left the Mac.
+                self.stop(lease, "the lease passed its deadline").await;
+            }
+            return false;
+        }
         let outcome = provider.provisioner.create_runtime(session, &request).await;
         let ambiguous = |http_status| CreateResolution::Ambiguous { http_status };
         match outcome {
@@ -924,24 +936,9 @@ impl Orchestrator {
                     self.resolve(lease, ambiguous(Some(status))).await
                 }
             }
-            Ok(CreateOutcome::Ambiguous {
-                reason,
-                http_status,
-                rpc_status,
-            }) => {
-                // A `429 RESOURCE_EXHAUSTED` is the synchronous capacity answer of the API. It
-                // counts as a refusal if the runtime is also absent by name and from the list.
-                // Each other `429` proves nothing, and a list can lag behind a create, so one
-                // empty list never voids it.
-                let no_capacity = first
-                    && http_status == Some(429)
-                    && rpc_status.as_deref() == Some("RESOURCE_EXHAUSTED");
-                if no_capacity {
-                    let name = format!("runtimes/{}", request.runtime_id);
-                    if sight(&provider, session, &name).await == Sighting::Absent {
-                        return self.refuse(lease, Some(429)).await;
-                    }
-                }
+            Ok(CreateOutcome::Ambiguous { reason, .. }) => {
+                // A `429 RESOURCE_EXHAUSTED` also lands here: a list can lag behind a create,
+                // so the lease keeps its reservation and the duty to remove the runtime.
                 warn!(%reason, "the create result is unknown");
                 self.resolve(lease, ambiguous(None)).await;
                 false

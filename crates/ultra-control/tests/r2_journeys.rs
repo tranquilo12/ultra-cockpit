@@ -1380,7 +1380,7 @@ async fn journey_i_a_confirmed_capacity_refusal_keeps_the_c1_approval() {
     harness.sim.inject_once(
         Route::CreateRuntime,
         Fault::Refuse {
-            status: 429,
+            status: 400,
             rpc_status: "RESOURCE_EXHAUSTED",
         },
     );

@@ -262,7 +262,8 @@ pub(crate) fn create_outcome(
     ambiguous("the success reply names no operation and no runtime".into())
 }
 
-pub(crate) fn operation(body: &[u8]) -> Result<OperationState, ProviderError> {
+/// The reply must be about the operation `expected`.
+pub(crate) fn operation(body: &[u8], expected: &str) -> Result<OperationState, ProviderError> {
     #[derive(Deserialize)]
     struct Operation {
         name: String,
@@ -281,7 +282,10 @@ pub(crate) fn operation(body: &[u8]) -> Result<OperationState, ProviderError> {
     }
 
     let operation: Operation = decode(body, "operation")?;
-    operation_name(&operation.name).map_err(|_| ProviderError::Malformed("operation name"))?;
+    // A failure of another operation proves nothing about this one.
+    if operation.name != expected {
+        return Err(ProviderError::Malformed("operation name mismatch"));
+    }
     if !operation.done {
         return Ok(OperationState::Pending);
     }
@@ -459,22 +463,37 @@ mod tests {
                 runtime_name: format!("runtimes/{ID}"),
             }
         );
-        assert_eq!(operation(CREATE_LRO).unwrap(), OperationState::Pending);
+        let created = "operations/synthetic-create-0001";
+        assert_eq!(
+            operation(CREATE_LRO, created).unwrap(),
+            OperationState::Pending
+        );
     }
 
     #[test]
     fn operation_fixture_succeeds_with_a_runtime() {
-        let OperationState::Succeeded(Some(resource)) = operation(OPERATION_DONE).unwrap() else {
+        let done = "operations/synthetic-create-0001";
+        let OperationState::Succeeded(Some(resource)) = operation(OPERATION_DONE, done).unwrap()
+        else {
             panic!("expected a runtime");
         };
         assert_eq!(resource.name, format!("runtimes/{ID}"));
+        let failed = br#"{"name":"operations/a","done":true,"error":{"code":8,"message":"full"}}"#;
         assert_eq!(
-            operation(
-                br#"{"name":"operations/a","done":true,"error":{"code":8,"message":"full"}}"#
-            ),
+            operation(failed, "operations/a"),
             Ok(OperationState::Failed { code: 8 })
         );
-        assert!(operation(b"{}").is_err());
+        assert!(operation(b"{}", "operations/a").is_err());
+    }
+
+    #[test]
+    fn a_capacity_failure_of_another_operation_is_an_error() {
+        // A valid name, and a failure that would release a lease.
+        let other = br#"{"name":"operations/b","done":true,"error":{"code":8}}"#;
+        assert_eq!(
+            operation(other, "operations/a"),
+            Err(ProviderError::Malformed("operation name mismatch"))
+        );
     }
 
     #[test]

@@ -1437,11 +1437,13 @@ impl DaemonHandle {
                     .await
             }
             R::RefreshColab => {
-                if self.provider.is_none() {
+                let Some(provider) = &self.provider else {
                     return self.forward_v3(key, caller, IpcRequest::RefreshColab).await;
-                }
+                };
                 let accounts = self.ledger_read(|writer| writer.list_accounts()).await?;
                 for account in accounts.into_iter().filter(|a| a.enabled) {
+                    // The person can have signed in again: read the Keychain, not the cache.
+                    provider.invalidate_session(&account.profile_id).await;
                     if let Err(error) = observe_profile(self, &account.profile_id).await {
                         tracing::warn!(profile_id = %account.profile_id, %error, "refresh failed");
                     }

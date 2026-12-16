@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::watch;
+
 use ultra_contract::{
     CalibrationApprovalRequest, CockpitSnapshot, HumanAuthProof, PROTOCOL_VERSION_V4,
     PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest, PublicIpcResponse,
@@ -38,16 +40,26 @@ pub const L4: &str = "VARIANT_GPU/L4/SHAPE_STANDARD";
 pub const START_CU: f64 = 742.5;
 
 /// Time that moves only when a test says so.
-pub struct ManualClock(Mutex<ClockSample>);
+pub struct ManualClock(Mutex<ClockSample>, Mutex<Option<Tripwire>>);
+
+/// Move the clock one time, at the first read after the daemon published an audit event.
+struct Tripwire {
+    snapshots: watch::Receiver<CockpitSnapshot>,
+    event: &'static str,
+    advance_s: u64,
+}
 
 impl ManualClock {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(ClockSample {
-            boot_uuid: "test-boot".into(),
-            uptime_ns: 1_000_000_000_000_000,
-            monotonic_ns: 1_000_000_000_000_000,
-            wall_s: T0,
-        })))
+        Arc::new(Self(
+            Mutex::new(ClockSample {
+                boot_uuid: "test-boot".into(),
+                uptime_ns: 1_000_000_000_000_000,
+                monotonic_ns: 1_000_000_000_000_000,
+                wall_s: T0,
+            }),
+            Mutex::new(None),
+        ))
     }
 
     fn change(&self, wall_s: u64, awake_s: u64, continuous_s: u64) {
@@ -55,6 +67,20 @@ impl ManualClock {
         sample.wall_s += wall_s as i64;
         sample.uptime_ns += awake_s * 1_000_000_000;
         sample.monotonic_ns += continuous_s * 1_000_000_000;
+    }
+
+    fn trip(&self) {
+        let mut tripwire = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = tripwire.as_ref().is_some_and(|wire| {
+            let snapshot = wire.snapshots.borrow();
+            snapshot
+                .recent_events
+                .iter()
+                .any(|event| event.summary.contains(wire.event))
+        });
+        if due && let Some(wire) = tripwire.take() {
+            self.advance(wire.advance_s);
+        }
     }
 
     pub fn advance(&self, seconds: u64) {
@@ -74,6 +100,7 @@ impl ManualClock {
 
 impl SystemClockSource for ManualClock {
     fn sample(&self) -> ClockSample {
+        self.trip();
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -211,6 +238,15 @@ impl Harness {
 
     pub fn now(&self) -> i64 {
         self.clock.sample().wall_s
+    }
+
+    /// Move the clock by `seconds` at the first time read after `event` is committed.
+    pub fn advance_after(&self, event: &'static str, seconds: u64) {
+        *self.clock.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(Tripwire {
+            snapshots: self.daemon.subscribe_snapshots(),
+            event,
+            advance_s: seconds,
+        });
     }
 
     pub fn provider(&self) -> Arc<ProviderRuntime> {

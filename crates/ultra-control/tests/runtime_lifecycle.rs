@@ -200,8 +200,8 @@ async fn a_capacity_refusal_voids_the_lease_and_keeps_the_calibration_approval()
     let harness = Harness::start().await;
     let approval = harness.approve_calibration().await;
 
-    // The provider client calls a 429 ambiguous; the daemon also checks that nothing exists.
-    for status in [429, 403] {
+    // These statuses answer the create itself. A 429 proves nothing and stays ambiguous.
+    for status in [400, 403] {
         harness.sim.inject_once(
             Route::CreateRuntime,
             Fault::Refuse {

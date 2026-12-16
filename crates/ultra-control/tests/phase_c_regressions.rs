@@ -10,7 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use ultra_contract::{
-    ApprovalKind, PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
+    ApprovalKind, ColabIssue, PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest,
+    RuntimeLeaseRequest,
 };
 use ultra_control::collectors::collect_account;
 use ultra_control::orchestrator::observe_profile;
@@ -21,7 +22,7 @@ use ultra_domain::{
     WorkloadProfile,
 };
 use ultra_engine::{SleepDetection, SystemClockSource};
-use ultra_provider::simulator::{Fault, G4_FAIL_REPORT, KernelScript, Route};
+use ultra_provider::simulator::{self, Fault, G4_FAIL_REPORT, KernelScript, REFRESH_TOKEN, Route};
 use ultra_provider::{Terminator, canonical_c1_diagnostic_sha256};
 use ultra_store::{
     LedgerKind, LedgerWriter, NewApproval, ObservedRuntime, OpenMode, ProviderOpKind,
@@ -1546,4 +1547,112 @@ async fn the_scheduled_account_check_finds_a_reappeared_runtime_on_an_idle_accou
     );
     harness.stop_worker().step().await;
     assert!(harness.sim.runtime_names().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Create: the last deadline check, and what counts as a refusal
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_deadline_that_passes_while_the_send_is_saved_sends_nothing() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(600).await;
+    harness.advance_after("create request sent", 600);
+    harness.orchestrator().step().await;
+    assert!(harness.sim.requests_for(Route::CreateRuntime).is_empty());
+    assert_eq!(harness.state(&lease), None, "voided");
+}
+
+#[tokio::test]
+async fn a_deadline_that_passes_while_a_retry_is_saved_stops_the_lease() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(600).await;
+    harness
+        .sim
+        .inject_once(Route::CreateRuntime, Fault::Disconnect);
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    harness.clock.advance(15);
+    harness.advance_after("create request sent again", 600);
+    orchestrator.step().await;
+    assert_eq!(harness.sim.requests_for(Route::CreateRuntime).len(), 1);
+    // The first request left the Mac, so the lease is not voided.
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+}
+
+#[tokio::test]
+async fn a_429_keeps_the_reservation_and_the_removal_until_the_runtime_shows() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    harness.sim.inject_once(
+        Route::CreateRuntime,
+        Fault::Refuse {
+            status: 429,
+            rpc_status: "RESOURCE_EXHAUSTED",
+        },
+    );
+    harness.orchestrator().step().await;
+    // Nothing shows yet: the runtime and the list can lag behind the create.
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+    assert!(harness.snapshot().runtime_leases[0].reserved_mcu.0 > 0);
+
+    harness.stop(&lease).await;
+    let mut worker = harness.stop_worker();
+    worker.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+
+    let runtime = created_runtime(&harness);
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    harness.clock.advance(100);
+    worker.step().await;
+    assert!(harness.sim.runtime_names().is_empty());
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+}
+
+#[tokio::test]
+async fn an_operation_reply_with_another_name_proves_no_capacity_failure() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    let reply = |body: &str| Fault::Reply {
+        status: 200,
+        body: body.into(),
+    };
+    harness.sim.inject_once(
+        Route::CreateRuntime,
+        reply(r#"{"name":"operations/create-x"}"#),
+    );
+    harness.sim.inject(
+        Route::GetOperation,
+        reply(r#"{"name":"operations/create-y","done":true,"error":{"code":8}}"#),
+    );
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+}
+
+// ---------------------------------------------------------------------------
+// An explicit refresh reads each credential again
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_refresh_after_a_new_sign_in_uses_the_new_credential() {
+    for request in [
+        PublicIpcRequest::RefreshColab,
+        PublicIpcRequest::RefreshColabAccount {
+            profile_id: PROFILE.into(),
+        },
+    ] {
+        let harness = Harness::start().await;
+        let other = simulator::oauth_credential_json().replace(REFRESH_TOKEN, "another-token");
+        harness
+            .keychain
+            .insert("google-colab-cli", "oauth_token", other);
+        let label = format!("{request:?}");
+        harness.send(request).await;
+        let issue = harness.snapshot().accounts[0]
+            .monitor
+            .as_ref()
+            .and_then(|monitor| monitor.check.as_ref())
+            .and_then(|check| check.issue);
+        assert_eq!(issue, Some(ColabIssue::Rejected), "{label}");
+    }
 }

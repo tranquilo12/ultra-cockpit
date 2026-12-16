@@ -138,7 +138,7 @@ impl Provisioner for ColabProvisioner {
                 .await
                 .map_err(|_| error);
         }
-        wire::operation(&reply.success_body()?)
+        wire::operation(&reply.success_body()?, name)
     }
 
     async fn wait_operation(
@@ -153,6 +153,6 @@ impl Provisioner for ColabProvisioner {
         let request = public_request(&self.http, &self.config, session, Method::POST, &path)?.json(
             &json!({ "timeout": format!("{}.{:03}s", held.as_secs(), held.subsec_millis()) }),
         );
-        wire::operation(&send(request).await?.success_body()?)
+        wire::operation(&send(request).await?.success_body()?, name)
     }
 }
