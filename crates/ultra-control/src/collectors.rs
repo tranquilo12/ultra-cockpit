@@ -454,46 +454,46 @@ pub struct ColabUsageReading {
 
 /// Pure parser for official `google-colab-cli` `colab usage` output.
 pub fn parse_colab_usage_output(raw: &str) -> Result<ColabUsageReading, String> {
-    let mut balance_cu: Option<f64> = None;
-    let mut rate_cu_h: Option<f64> = None;
-    let mut assignments: Option<u32> = None;
-
-    for line in raw.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("Current balance:") {
-            let num_str = rest.split_whitespace().next().unwrap_or("");
-            let cu = num_str
-                .parse::<f64>()
-                .map_err(|e| format!("invalid compute units '{num_str}': {e}"))?;
-            if !cu.is_finite() || cu < 0.0 {
-                return Err(format!("invalid compute-unit balance {cu}"));
-            }
-            balance_cu = Some(cu);
-        } else if let Some(rest) = line.strip_prefix("Usage rate:") {
-            let num_str = rest
-                .trim()
-                .trim_end_matches("/hr")
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if let Ok(r) = num_str.parse::<f64>()
-                && r.is_finite()
-                && r >= 0.0
-            {
-                rate_cu_h = Some(r);
-            }
-        } else if let Some(rest) = line.strip_prefix("Active assignments:")
-            && let Ok(n) = rest.trim().parse::<u32>()
-        {
-            assignments = Some(n);
+    fn field<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
+        let mut fields = raw.lines().filter_map(|s| s.trim().strip_prefix(label));
+        let value = fields.next().ok_or_else(|| format!("missing {label}"))?;
+        if fields.next().is_some() {
+            return Err(format!("duplicate {label}"));
         }
+        Ok(value.trim())
+    }
+    fn amount(text: &str, unit: &str) -> Option<MilliCu> {
+        let number = text.strip_suffix(unit)?;
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if whole.is_empty()
+            || number.ends_with('.')
+            || fraction.len() > 3
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let milli = format!("{fraction:0<3}").parse::<i64>().ok()?;
+        Some(MilliCu(
+            whole
+                .parse::<i64>()
+                .ok()?
+                .checked_mul(1000)?
+                .checked_add(milli)?,
+        ))
     }
 
-    let cu = balance_cu
-        .ok_or_else(|| "missing 'Current balance:' line in colab usage output".to_string())?;
+    let count = field(raw, "Active assignments:")?;
+    if !count.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid assignments".into());
+    }
     Ok(ColabUsageReading {
-        balance_mcu: MilliCu((cu * 1_000.0).round() as i64),
-        rate_mcu_h: MilliCu((rate_cu_h.unwrap_or(0.0) * 1_000.0).round() as i64),
-        active_assignments: assignments.unwrap_or(0),
+        balance_mcu: amount(field(raw, "Current balance:")?, " compute units")
+            .ok_or("invalid balance")?,
+        rate_mcu_h: amount(field(raw, "Usage rate:")?, "/hr").ok_or("invalid rate")?,
+        active_assignments: count.parse().map_err(|_| "invalid assignments")?,
     })
 }
 
@@ -1149,5 +1149,28 @@ Active assignments: 1
         assert!(parse_colab_usage_output("Usage rate: 0.00/hr").is_err());
         assert!(parse_colab_usage_output("Current balance: -5.0 compute units").is_err());
         assert!(parse_colab_usage_output("Current balance: NaN compute units").is_err());
+    }
+    #[test]
+    fn usage_cannot_invent_zero_or_accept_conflicting_fields() {
+        let balance = "Current balance: 1.00 compute units";
+        let valid = format!("{balance}\nUsage rate: 0.00/hr\nActive assignments: 0");
+        assert_eq!(
+            parse_colab_usage_output(&valid).unwrap().active_assignments,
+            0
+        );
+        for raw in [
+            balance.to_string(),
+            format!("{balance}\nUsage rate: 1.00/hr"),
+            format!("{balance}\nActive assignments: 0"),
+            format!("{valid}\nActive assignments: 1"),
+            format!("{valid}\n{balance}"),
+            valid.replace("0.00/hr", "NaN/hr"),
+            valid.replace("0.00/hr", "-1.00/hr"),
+            valid.replace("0.00/hr", "1.5/sec"),
+            valid.replace("1.00", "1000000000000000000.00"),
+            valid.replace("assignments: 0", "assignments: -1"),
+        ] {
+            assert!(parse_colab_usage_output(&raw).is_err(), "{raw}");
+        }
     }
 }
