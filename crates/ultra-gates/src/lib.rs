@@ -6,9 +6,11 @@ pub mod probes;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +50,11 @@ struct CachedSocketCheck {
     summary: String,
     detail: String,
 }
+
+/// The longest that a tool can take to print its version.
+const BIN_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of an answer that is kept. Only its first line is used.
+const BIN_VERSION_OUTPUT_MAX: usize = 4_096;
 
 type CredDirsEntry = (&'static str, PathBuf, String);
 type CredDirsCache = (PathBuf, Vec<CredDirsEntry>);
@@ -564,7 +571,8 @@ fn check_binary_version_cached(bin: &str, args: &[&str]) -> (bool, String) {
         return (false, format!("{bin} not on PATH"));
     };
     let Some(fp) = fingerprint_file(&resolved) else {
-        return check_binary_version_uncached(bin, &resolved, args);
+        return check_binary_version_uncached(bin, &resolved, args, BIN_VERSION_TIMEOUT)
+            .unwrap_or_else(|| no_answer(bin));
     };
 
     let cache = bin_cache();
@@ -576,14 +584,16 @@ fn check_binary_version_cached(bin: &str, args: &[&str]) -> (bool, String) {
     }
 
     // Zero-spawn fast path for Google Cloud SDK: read <sdk_root>/VERSION directly (~10 us vs 2.8 s Python boot).
-    let (ok, summary) = if bin == "gcloud" {
-        if let Some(sdk_ver) = read_gcloud_sdk_version(&fp.resolved_path) {
-            (true, format!("Google Cloud SDK {sdk_ver}"))
-        } else {
-            check_binary_version_uncached(bin, &fp.resolved_path, args)
-        }
-    } else {
-        check_binary_version_uncached(bin, &fp.resolved_path, args)
+    let sdk_version = (bin == "gcloud")
+        .then(|| read_gcloud_sdk_version(&fp.resolved_path))
+        .flatten();
+    let checked = match sdk_version {
+        Some(version) => Some((true, format!("Google Cloud SDK {version}"))),
+        None => check_binary_version_uncached(bin, &fp.resolved_path, args, BIN_VERSION_TIMEOUT),
+    };
+    // A late answer is not cached: one slow start must not mark the binary as broken.
+    let Some((ok, summary)) = checked else {
+        return no_answer(bin);
     };
 
     if let Ok(mut guard) = cache.write() {
@@ -613,10 +623,18 @@ pub fn read_gcloud_sdk_version(gcloud_bin_path: &Path) -> Option<String> {
     }
 }
 
-fn check_binary_version_uncached(bin: &str, path: &Path, args: &[&str]) -> (bool, String) {
-    match Command::new(path).args(args).output() {
-        Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout)
+/// `None` if the tool did not answer within `timeout`. That says nothing lasting about the
+/// binary.
+fn check_binary_version_uncached(
+    bin: &str,
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, String)> {
+    let ran = output_within(Command::new(path).args(args), timeout);
+    Some(match ran {
+        Ok(Some((status, stdout))) if status.success() => {
+            let line = String::from_utf8_lossy(&stdout)
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -629,9 +647,79 @@ fn check_binary_version_uncached(bin: &str, path: &Path, args: &[&str]) -> (bool
             };
             (true, clean)
         }
-        Ok(out) => (false, format!("{bin} exited {}", out.status)),
+        Ok(Some((status, _))) => (false, format!("{bin} exited {status}")),
+        Ok(None) => return None,
         Err(_) => (false, format!("{bin} not on PATH")),
+    })
+}
+
+fn no_answer(bin: &str) -> (bool, String) {
+    let seconds = BIN_VERSION_TIMEOUT.as_secs();
+    (false, format!("{bin} did not answer within {seconds} s"))
+}
+
+/// The exit status of `command` and the start of its standard output. `None` if it did not exit
+/// within `timeout`; it is then killed and reaped.
+///
+/// The read never blocks, so a grandchild that keeps the pipe open cannot hold the caller.
+fn output_within(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<(ExitStatus, Vec<u8>)>> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take();
+    if let Some(pipe) = &stdout
+        && set_nonblocking(pipe.as_raw_fd()).is_err()
+    {
+        // A read could then block without a limit: end the child, and give no answer.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
     }
+    let mut output = Vec::new();
+    let mut chunk = [0_u8; 1_024];
+    loop {
+        // Ask for the exit first: what the child wrote before it is in the pipe by then.
+        let status = child.try_wait();
+        if let Some(pipe) = stdout.as_mut() {
+            // A bounded number of reads, so that a child that never stops writing cannot hide
+            // the deadline.
+            for _ in 0..64 {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let room = BIN_VERSION_OUTPUT_MAX.saturating_sub(output.len());
+                        output.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                }
+            }
+        }
+        match status {
+            Ok(Some(status)) => return Ok(Some((status, output))),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            ended => {
+                // Both calls fail only if the child is gone already.
+                let _ = child.kill();
+                let _ = child.wait();
+                return ended.map(|_| None);
+            }
+        }
+    }
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` stays open for both calls, and neither command takes a pointer.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn abbreviate_home(home: &Path, path: &Path) -> String {
@@ -1561,6 +1649,52 @@ mod tests {
         assert_ne!(fp1, fp2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hung_version_check_is_killed_and_reaped_at_its_deadline() {
+        let pid_file = std::env::temp_dir().join(format!("ultra-gate-hung-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let started = Instant::now();
+        // `exec` keeps the process ID, so the file names the process that must be ended.
+        let answer = check_binary_version_uncached(
+            "hung",
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "echo $$ > \"$0\"; exec /bin/sleep 30",
+                pid_file.to_str().unwrap(),
+            ],
+            Duration::from_secs(1),
+        );
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A process that is not reaped still takes a signal, so this shows the reap.
+        // SAFETY: signal 0 sends nothing.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[test]
+    fn a_grandchild_that_keeps_the_pipe_does_not_hold_the_version_check() {
+        let started = Instant::now();
+        let answer = check_binary_version_uncached(
+            "wrapper",
+            Path::new("/bin/sh"),
+            &["-c", "/bin/sleep 8 & echo v1"],
+            Duration::from_secs(30),
+        );
+        assert_eq!(answer, Some((true, "v1".to_string())));
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     #[cfg(target_os = "macos")]
