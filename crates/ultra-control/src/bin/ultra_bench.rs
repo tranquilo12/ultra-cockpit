@@ -19,8 +19,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::watch;
 use ultra_contract::{
-    CockpitSnapshot, DoctorReport, GateStatus, IPC_MAGIC, IpcEnvelope, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, decode_postcard_payload,
-    encode_postcard_frame,
+    CockpitSnapshot, DoctorReport, GateStatus, HumanAuthProof, IPC_MAGIC, IpcEnvelope, IpcRequest,
+    IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
+    decode_postcard_payload, encode_postcard_frame,
     shm::{StatusShmReader, StatusShmWriter},
 };
 use ultra_control::colab::{
@@ -33,11 +35,21 @@ use ultra_control::collectors::{
 };
 use ultra_control::gcp_http::GcpHttpClient;
 use ultra_control::ipc::serve_unix_ipc;
-use ultra_control::runtime::DaemonHandle;
-use ultra_domain::{AdmissionPolicy, BenchReceipt, MilliCu};
-use ultra_engine::{CockpitEngine, read_host_clock};
+use ultra_control::orchestrator::{Orchestrator, ProviderRuntime, observe_profile};
+use ultra_control::runtime::{DaemonHandle, RuntimeServices};
+use ultra_control::stop_worker::{StopWorker, run_stop_worker};
+use ultra_domain::{
+    Accelerator, AdmissionPolicy, BenchReceipt, HardwareCatalogEntry, HardwareSpecKey, LeaseState,
+    MilliCu, Seconds, SleepPolicy, WorkloadProfile,
+};
+use ultra_engine::{CockpitEngine, HostMacClock, read_host_clock};
 use ultra_gates::{run_host_doctor, synthetic_doctor_report};
-use ultra_store::{LedgerWriter, OpenMode, snapshot::read_snapshot_from_conn};
+use ultra_provider::MockKeychainReader;
+use ultra_provider::simulator::{self, Route, Simulator};
+use ultra_store::{
+    GATE_POLICY_REV, GateEvidenceRecord, LedgerKind, LedgerWriter, OpenMode, TrustedGateSource,
+    snapshot::read_snapshot_from_conn,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct DistStats {
@@ -67,11 +79,16 @@ struct CloudStageReport {
     local_up_count: usize,
 }
 
-/// Reserved for the WU-6 HTTP dispatch measurements.
+/// One IPC v4 `StopSelected` against the loopback provider simulator. Each time is the median of
+/// `iters` runs and starts when the request enters the daemon.
 #[derive(Debug, Clone, Serialize)]
 struct HttpDispatchBenchReport {
+    iters: usize,
+    /// The reply arrives: the stop is committed to the ledger file.
     durable_commit_ms: f64,
+    /// The simulator has received the runtime delete request.
     first_outbound_bytes_ms: f64,
+    /// The ledger records the removal that the replies of the simulator prove.
     provider_response_ms: f64,
 }
 
@@ -779,6 +796,220 @@ async fn bench_m8_stop_outbox() -> Result<f64, Box<dyn std::error::Error>> {
     Ok(dt_ms)
 }
 
+/// Times of one stop, in milliseconds.
+struct StopDispatch {
+    durable_commit: f64,
+    first_outbound: f64,
+    provider_response: f64,
+}
+
+/// One calibrated account with an active lease, then one stop through the real stop worker.
+async fn stop_through_simulator(dir: &Path) -> Result<StopDispatch, Box<dyn std::error::Error>> {
+    const PROFILE: &str = "per";
+    const HARDWARE: &str = "VARIANT_GPU/L4/SHAPE_STANDARD";
+
+    let sim = Simulator::start().await?;
+    sim.set_usage(742.5, 0.0, 0);
+    let keychain = Arc::new(MockKeychainReader::default());
+    keychain.insert(
+        "google-colab-cli",
+        "oauth_token",
+        simulator::oauth_credential_json(),
+    );
+    std::fs::create_dir_all(dir)?;
+    let db = dir.join("cockpit.db");
+    let open = || {
+        LedgerWriter::open_file_with_kind(
+            &db,
+            OpenMode::CreateOrOpen,
+            LedgerKind::Simulation,
+            now_wall_s(),
+        )
+    };
+    let spawn = |writer: LedgerWriter| -> Result<DaemonHandle, Box<dyn std::error::Error>> {
+        let provider = Arc::new(ProviderRuntime::new(sim.config(), keychain.clone())?);
+        Ok(DaemonHandle::spawn_runtime(
+            CockpitEngine::new(writer, AdmissionPolicy::default()),
+            RuntimeServices {
+                clock: Arc::new(HostMacClock),
+                provider: Some(provider),
+            },
+            None,
+        )?)
+    };
+
+    let mut writer = open()?;
+    let mut account = writer
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .ok_or("no per account")?;
+    account.gcp_project_id = Some(simulator::QUOTA_PROJECT.into());
+    writer.upsert_account(&account, now_wall_s())?;
+    let daemon = spawn(writer)?;
+    observe_profile(&daemon, PROFILE).await?;
+    daemon.shutdown().await;
+
+    // A measured L4 rate and current G1 and G11 evidence, which calibration C1 would give.
+    let mut writer = open()?;
+    let now = now_wall_s();
+    let subject = writer
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .ok_or("the account has no verified subject")?;
+    writer.upsert_hardware_catalog(
+        &HardwareCatalogEntry::new(
+            HardwareSpecKey::from_accelerator(Accelerator::L4Ada),
+            true,
+            Some((MilliCu(2_977), now)),
+            Some(23_034),
+        ),
+        now,
+    )?;
+    for gate_id in ["G1", "G11"] {
+        writer.record_gate_evidence_v6(&GateEvidenceRecord {
+            profile_id: PROFILE,
+            gate_id,
+            status: GateStatus::Pass,
+            tail_s_unlocked: None,
+            evidence_summary: "seeded",
+            detail: "bench",
+            verified_wall_s: now,
+            verified_subject_id: &subject,
+            hardware_key: Some(HARDWARE),
+            image_version: None,
+            policy_rev: GATE_POLICY_REV,
+            expires_wall_s: Some(now + 86_400),
+            evidence_hash: "seeded",
+            source: TrustedGateSource::DaemonInternal,
+        })?;
+    }
+    let daemon = spawn(writer)?;
+
+    let send = |request: PublicIpcRequest| -> Result<_, Box<dyn std::error::Error>> {
+        let proof = HumanAuthProof {
+            policy_nonce: format!("bench-{}", now_wall_s()),
+            canonical_request_sha256: request.canonical_request_hash()?,
+            authenticated_wall_s: now_wall_s(),
+            biometry_or_passcode: "bench".into(),
+        };
+        let envelope = PublicIpcEnvelope {
+            protocol_version: PROTOCOL_VERSION_V4,
+            idempotency_key: format!("bench-{}", proof.canonical_request_sha256),
+            caller: "bench".into(),
+            human_auth: Some(proof),
+            request,
+        };
+        let daemon = daemon.clone();
+        Ok(async move { daemon.dispatch_v4(envelope).await })
+    };
+
+    let approval = send(PublicIpcRequest::ApproveRuntime(RuntimeApprovalRequest {
+        profile_id: PROFILE.into(),
+        owner_id: "ultra-cockpit".into(),
+        hardware_key: HARDWARE.into(),
+        workload: WorkloadProfile::InteractiveCompute,
+        sleep_policy: SleepPolicy::StopOnSleep,
+        max_ttl_s: Seconds(3_600),
+        max_reservation_mcu: MilliCu(30_000),
+        expires_wall_s: now_wall_s() + 3_600,
+    }))?
+    .await;
+    let PublicIpcPayload::ApprovalIssued(approval) = approval.payload else {
+        return Err(format!("no approval: {:?}", approval.payload).into());
+    };
+    let admitted = send(PublicIpcRequest::RequestRuntime(RuntimeLeaseRequest {
+        profile_id: PROFILE.into(),
+        owner_id: "ultra-cockpit".into(),
+        hardware_key: HARDWARE.into(),
+        workload: WorkloadProfile::InteractiveCompute,
+        sleep_policy: SleepPolicy::StopOnSleep,
+        ttl_s: Seconds(3_600),
+        tail_s: None,
+        job_label: "bench".into(),
+        approval_id: Some(approval.approval_id),
+        replacing_lease_id: None,
+    }))?
+    .await;
+    let PublicIpcPayload::RuntimeAdmitted { lease_id, .. } = admitted.payload else {
+        return Err(format!("not admitted: {:?}", admitted.payload).into());
+    };
+    let state = |daemon: &DaemonHandle| {
+        daemon
+            .latest_snapshot_arc()
+            .runtime_leases
+            .iter()
+            .find(|l| l.lease_id == lease_id)
+            .map(|l| l.state)
+    };
+    Orchestrator::new(daemon.clone()).step().await;
+    if state(&daemon) != Some(LeaseState::Active) {
+        return Err(format!("the lease did not start: {:?}", state(&daemon)).into());
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = StopWorker::new(daemon.clone())?.ok_or("provider access is off")?;
+    let worker = tokio::spawn(run_stop_worker(worker, shutdown_rx));
+    // The worker is idle before the stop arrives, as in the running daemon.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut published = daemon.subscribe_seq();
+    let request = send(PublicIpcRequest::StopSelected {
+        lease_ids: vec![lease_id.clone()],
+        reason: "m8 http benchmark".into(),
+    })?;
+
+    let start = Instant::now();
+    let response = request.await;
+    let durable_commit = start.elapsed();
+    if !response.ok {
+        return Err(format!("the stop was refused: {:?}", response.payload).into());
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state(&daemon) != Some(LeaseState::Settling) {
+            if published.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await?;
+    let provider_response = start.elapsed();
+    let delete = sim
+        .requests_for(Route::DeleteRuntime)
+        .into_iter()
+        .next()
+        .ok_or("no delete request reached the simulator")?;
+    let first_outbound = delete.received_at.saturating_duration_since(start);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    daemon.shutdown().await;
+    let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
+    Ok(StopDispatch {
+        durable_commit: ms(durable_commit),
+        first_outbound: ms(first_outbound),
+        provider_response: ms(provider_response),
+    })
+}
+
+async fn bench_m8_http_dispatch(
+    rt_dir: &Path,
+) -> Result<HttpDispatchBenchReport, Box<dyn std::error::Error>> {
+    const ITERS: usize = 15;
+    let mut runs = Vec::with_capacity(ITERS);
+    for run in 0..ITERS {
+        runs.push(stop_through_simulator(&rt_dir.join(format!("m8-{run}"))).await?);
+    }
+    let median = |value: fn(&StopDispatch) -> f64| summarize(runs.iter().map(value).collect()).p50;
+    Ok(HttpDispatchBenchReport {
+        iters: ITERS,
+        durable_commit_ms: median(|r| r.durable_commit),
+        first_outbound_bytes_ms: median(|r| r.first_outbound),
+        provider_response_ms: median(|r| r.provider_response),
+    })
+}
+
 async fn bench_m9_settlement_unlock() -> Result<f64, Box<dyn std::error::Error>> {
     // Avoid racing across an integer-second boundary during setup.
     if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH)
@@ -1009,7 +1240,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let m8 = bench_m8_stop_outbox().await?;
-    eprintln!("  M8 stop_simulation_ms       {:.2} ms [pending WU-6 HTTP dispatch]", m8);
+    eprintln!("  M8 stop_simulation_ms       {:.2} ms", m8);
+    let m8_http = bench_m8_http_dispatch(rt_dir.path()).await?;
+    eprintln!(
+        "  M8 http_dispatch            commit p50={:.2} ms | first bytes p50={:.2} ms | removal recorded p50={:.2} ms",
+        m8_http.durable_commit_ms, m8_http.first_outbound_bytes_ms, m8_http.provider_response_ms
+    );
 
     let m9_lag = bench_m9_settlement_unlock().await?;
     eprintln!("  M9 settlement_unlock_lag_ms {:.2} ms", m9_lag);
@@ -1057,7 +1293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m7b_local_service_offline_ms: m7_off,
         m8_stop_outbox_dispatch_ms: Some(m8),
         m8_stop_simulation_ms: Some(m8),
-        m8_http_dispatch: None,
+        m8_http_dispatch: Some(m8_http),
         m9_settlement_unlock_lag_ms: m9_lag_ms,
         m9_implemented,
         m10_cloud_cold: m10_cold,
