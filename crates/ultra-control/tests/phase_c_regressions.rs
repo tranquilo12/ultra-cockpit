@@ -1,0 +1,992 @@
+//! Regressions for the Phase C council findings. Everything runs offline against the loopback
+//! simulator, an in-memory Keychain and a manual clock.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Harness, L4, OWNER, PROFILE, T0, admitted};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use ultra_contract::{
+    ApprovalKind, PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
+};
+use ultra_control::orchestrator::observe_profile;
+use ultra_control::shutdown::{DaemonTasks, drain_and_close};
+use ultra_control::stop_worker::run_stop_worker;
+use ultra_domain::{
+    AdmissionBlockReason, AdmissionPolicy, LeaseState, MilliCu, Seconds, SleepPolicy,
+    WorkloadProfile,
+};
+use ultra_engine::{SleepDetection, SystemClockSource};
+use ultra_provider::simulator::{Fault, G4_FAIL_REPORT, KernelScript, Route};
+use ultra_provider::{Terminator, canonical_c1_diagnostic_sha256};
+use ultra_store::{
+    LedgerKind, LedgerWriter, NewApproval, ObservedRuntime, OpenMode, ProviderOpKind,
+    ProviderOpState, ProviderOperationRecord, RuntimeAdmissionRequest,
+};
+
+/// Status and summary of each row of one gate that one lease produced, oldest first.
+async fn gate_rows(harness: &mut Harness, gate: &str, lease: &str) -> Vec<(String, String)> {
+    let (gate, detail) = (gate.to_string(), format!("lease {lease}"));
+    harness
+        .with_ledger(move |writer| {
+            let mut statement = writer
+                .raw_connection()
+                .prepare(
+                    "SELECT status, evidence_summary FROM account_gate_audit_seq
+                     WHERE gate_id = ?1 AND detail = ?2 ORDER BY seq",
+                )
+                .unwrap();
+            statement
+                .query_map([&gate, &detail], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        })
+        .await
+}
+
+fn runtime_of(harness: &Harness, lease: &str) -> String {
+    harness.lease(lease).unwrap().runtime_id.unwrap()
+}
+
+fn deletes_of(harness: &Harness, runtime: &str) -> usize {
+    harness
+        .sim
+        .requests_for(Route::DeleteRuntime)
+        .iter()
+        .filter(|r| r.path.ends_with(runtime))
+        .count()
+}
+
+/// Wait until `ready` is true, at most 5 s.
+async fn until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the condition did not become true");
+}
+
+// ---------------------------------------------------------------------------
+// G1: teardown time and its evidence
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn g1_passes_up_to_900_s_from_stop_to_confirmed_removal() {
+    for (teardown_s, status) in [(899, "PASS"), (900, "PASS"), (901, "FAIL")] {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        harness.stop(&lease).await;
+        harness.clock.advance(teardown_s);
+        harness.stop_worker().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+        assert_eq!(
+            gate_rows(&mut harness, "G1", &lease).await,
+            [(
+                status.to_string(),
+                format!("runtime teardown confirmed in {teardown_s}s")
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_the_provider_did_not_accept_gives_no_g1_result() {
+    for teardown_s in [10, 1_000] {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        // The runtime goes away without a delete of the daemon, so its delete gets a 404.
+        let provider = harness.provider();
+        let account = harness.snapshot().accounts[0].profile.clone();
+        let session = provider.session(&account, None).await.unwrap();
+        let name = format!("runtimes/{}", runtime_of(&harness, &lease));
+        provider
+            .new_terminator()
+            .unwrap()
+            .delete_runtime(&session, &name)
+            .await
+            .unwrap();
+
+        harness.stop(&lease).await;
+        harness.clock.advance(teardown_s);
+        harness.stop_worker().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+        assert!(harness.timeline(&lease).provider_acceptance_not_observed);
+        assert_eq!(gate_rows(&mut harness, "G1", &lease).await, []);
+    }
+}
+
+#[tokio::test]
+async fn a_sleep_during_the_delete_counts_in_the_teardown_and_settlement_keeps_the_failure() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    harness.clock.advance(700);
+    harness.sim.set_usage(742.3, 2.0, 1);
+    harness.orchestrator().step().await;
+    harness.stop(&lease).await;
+
+    harness.sim.inject_once(
+        Route::DeleteRuntime,
+        Fault::Delay(Duration::from_millis(600)),
+    );
+    let clock = harness.clock.clone();
+    let mut worker = harness.stop_worker();
+    tokio::join!(worker.step(), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        clock.sleep(7_200);
+    });
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    // The cooldown starts at the confirmation, not at the start of the attempt.
+    assert_eq!(harness.timeline(&lease).cooldown_remaining_s, Some(1_200));
+    assert!(!harness.snapshot().accounts[0].g1_passed);
+
+    harness.clock.advance(1_200);
+    harness.sim.set_usage(742.2, 0.0, 0);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+    assert!(!harness.snapshot().accounts[0].g1_passed);
+    assert_eq!(
+        gate_rows(&mut harness, "G1", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "runtime teardown confirmed in 7200s".to_string()
+        )]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// G11: burn validation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_production_runtime_that_burns_faster_than_its_plan_is_stopped() {
+    // The plan is 2,977 mCU/h: first a live rate, then a balance change over 700 s.
+    for (advance_s, balance, rate, burned) in
+        [(20, 742.4, 3.0, 3_000), (700, 741.9, 2.0, 3_086)]
+    {
+        let mut harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        harness.clock.advance(advance_s);
+        harness.sim.set_usage(balance, rate, 1);
+        harness.orchestrator().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+        assert!(!harness.snapshot().accounts[0].g11_passed);
+        assert_eq!(
+            gate_rows(&mut harness, "G11", &lease).await,
+            [(
+                "FAIL".to_string(),
+                format!("burned {burned} mCU/h, above the planned 2977 mCU/h")
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_time_to_create_a_runtime_does_not_count_for_g11() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    harness
+        .sim
+        .inject_once(Route::CreateRuntime, Fault::LoseReply);
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    // The runtime is seen 500 s after the lease, and then runs for 200 s.
+    harness.clock.advance(500);
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    harness.clock.advance(200);
+    harness.sim.set_usage(742.3, 2.0, 1);
+    orchestrator.step().await;
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    harness.sim.set_usage(742.2, 0.0, 0);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+    assert_eq!(gate_rows(&mut harness, "G11", &lease).await, []);
+}
+
+#[tokio::test]
+async fn a_deposit_in_the_settlement_window_holds_the_estimate_and_g11_is_inconclusive() {
+    let mut harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    harness.clock.advance(700);
+    harness.sim.set_usage(742.3, 2.0, 1);
+    harness.orchestrator().step().await;
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    // A grant arrives: the balance is above the start.
+    harness.sim.set_usage(743.0, 0.0, 0);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+    let settlement = harness.snapshot().settlements[0].clone();
+    assert_eq!(settlement.observed_delta_mcu, Some(MilliCu::ZERO));
+    assert_eq!(settlement.settled_mcu, MilliCu::ZERO);
+    assert_eq!(settlement.unresolved_mcu, settlement.estimated_mcu);
+    assert!(!harness.snapshot().accounts[0].g11_passed);
+    assert_eq!(
+        gate_rows(&mut harness, "G11", &lease).await,
+        [(
+            "PENDING".to_string(),
+            "INCONCLUSIVE: the balance rose during the sample".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_calibration_that_runs_away_is_stopped_at_once() {
+    for (rate, assignments, stopped) in [(18.0, 1, false), (18.001, 1, true), (2.0, 2, true)] {
+        let harness = Harness::start().await;
+        let approval = harness.approve_calibration().await;
+        let lease = admitted(harness.start_calibration(&approval).await);
+        let mut orchestrator = harness.orchestrator();
+        orchestrator.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+        harness.clock.advance(30);
+        harness.sim.set_usage(742.4, rate, assignments);
+        orchestrator.step().await;
+        let expected = if stopped {
+            LeaseState::StopRequested
+        } else {
+            LeaseState::Active
+        };
+        assert_eq!(harness.state(&lease), Some(expected), "{rate} {assignments}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calibration approval: the stored program hash
+// ---------------------------------------------------------------------------
+
+/// A calibration lease as a build with another diagnostic program left it. With
+/// `runtime`, its create was sent and the runtime was seen.
+fn seed_other_build_calibration(writer: &mut LedgerWriter, runtime: Option<&str>) -> String {
+    let subject = writer
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .unwrap();
+    let other = "a".repeat(64);
+    assert_ne!(other, canonical_c1_diagnostic_sha256());
+    writer
+        .issue_approval(&NewApproval {
+            approval_id: "appr-other-build".into(),
+            kind: ApprovalKind::Calibration,
+            profile_id: PROFILE.into(),
+            verified_subject_id: subject,
+            owner_id: OWNER.into(),
+            hardware_key: L4.into(),
+            workload: WorkloadProfile::Calibration,
+            sleep_policy: SleepPolicy::StopOnSleep,
+            diagnostic_sha256: Some(other.clone()),
+            max_ttl_s: Seconds(1_200),
+            max_reservation_mcu: MilliCu(33_000),
+            created_wall_s: T0,
+            expires_wall_s: T0 + 3_600,
+            human_auth_nonce: "nonce-other-build".into(),
+            canonical_request_sha256: "c".repeat(64),
+        })
+        .unwrap();
+    let outcome = writer
+        .admit_runtime_lease(
+            &AdmissionPolicy::default(),
+            &RuntimeAdmissionRequest {
+                idempotency_key: "other-build".into(),
+                lease_id: "lease-other-build".into(),
+                profile_id: PROFILE.into(),
+                owner_id: OWNER.into(),
+                hardware_key: L4.into(),
+                workload: WorkloadProfile::Calibration,
+                sleep_policy: SleepPolicy::StopOnSleep,
+                ttl_s: Seconds(1_200),
+                tail_s: None,
+                job_label: "calibration C1".into(),
+                approval_id: Some("appr-other-build".into()),
+                diagnostic_sha256: Some(other),
+                replacing_lease_id: None,
+                now_wall_s: T0,
+                now_monotonic_ns: common::ManualClock::new().sample().monotonic_ns,
+            },
+        )
+        .unwrap();
+    let lease = outcome.lease_id.expect("admitted");
+    if let Some(runtime) = runtime {
+        writer
+            .record_provider_operation(&ProviderOperationRecord {
+                lease_id: &lease,
+                op_kind: ProviderOpKind::Create,
+                request_id: "00000000-0000-4000-8000-000000000000",
+                runtime_id: runtime,
+                operation_name: None,
+                state: ProviderOpState::Intent,
+                http_status: None,
+                wall_s: T0,
+            })
+            .unwrap();
+        writer.begin_create_send(&lease, T0, 0).unwrap();
+        writer
+            .record_runtime_observed(
+                &lease,
+                &ObservedRuntime {
+                    runtime_id: runtime.into(),
+                    hardware_key: L4.into(),
+                    image_version: Some("sim-image-1".into()),
+                    wall_s: T0,
+                },
+            )
+            .unwrap();
+    }
+    lease
+}
+
+#[tokio::test]
+async fn after_a_restart_another_stored_program_hash_runs_nothing() {
+    // The runtime exists and waits for its diagnostic.
+    let runtime = "uc-0123456789abcdef0123456789abcdef";
+    let mut harness = Harness::start().await;
+    let lease = harness
+        .with_ledger(|w| seed_other_build_calibration(w, Some(runtime)))
+        .await;
+    harness.sim.add_runtime(runtime, "VARIANT_GPU", "L4");
+    harness.orchestrator().step().await;
+    assert!(harness.sim.executed_code().is_empty());
+    assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+
+    // Nothing was sent yet: nothing is sent.
+    let mut harness = Harness::start().await;
+    let lease = harness
+        .with_ledger(|w| seed_other_build_calibration(w, None))
+        .await;
+    harness.orchestrator().step().await;
+    assert!(harness.sim.requests_for(Route::CreateRuntime).is_empty());
+    assert!(harness.sim.executed_code().is_empty());
+    assert_eq!(harness.state(&lease), None, "voided");
+}
+
+// ---------------------------------------------------------------------------
+// Wake recovery: G4 and the image version
+// ---------------------------------------------------------------------------
+
+async fn keep_running_lease(harness: &Harness) -> String {
+    let approval = harness
+        .send(PublicIpcRequest::ApproveRuntime(RuntimeApprovalRequest {
+            profile_id: PROFILE.into(),
+            owner_id: OWNER.into(),
+            hardware_key: L4.into(),
+            workload: WorkloadProfile::InteractiveCompute,
+            sleep_policy: SleepPolicy::KeepRunning,
+            max_ttl_s: Seconds(3_600),
+            max_reservation_mcu: MilliCu(30_000),
+            expires_wall_s: harness.now() + 3_600,
+        }))
+        .await;
+    let PublicIpcPayload::ApprovalIssued(view) = approval.payload else {
+        panic!("no approval: {approval:?}");
+    };
+    admitted(
+        harness
+            .send(PublicIpcRequest::RequestRuntime(RuntimeLeaseRequest {
+                profile_id: PROFILE.into(),
+                owner_id: OWNER.into(),
+                hardware_key: L4.into(),
+                workload: WorkloadProfile::InteractiveCompute,
+                sleep_policy: SleepPolicy::KeepRunning,
+                ttl_s: Seconds(3_600),
+                tail_s: None,
+                job_label: "keep running".into(),
+                approval_id: Some(view.approval_id),
+                replacing_lease_id: None,
+            }))
+            .await,
+    )
+}
+
+async fn sleep_and_wake(harness: &Harness) {
+    harness.clock.sleep(300);
+    harness.reaper().step(&harness.daemon).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_runtime_that_slept_before_its_g4_is_probed_before_it_is_active() {
+    for report_passes in [true, false] {
+        let harness = Harness::calibrated().await;
+        let lease = keep_running_lease(&harness).await;
+        harness
+            .sim
+            .inject_once(Route::CreateKernel, Fault::Unavailable);
+        let mut orchestrator = harness.orchestrator();
+        orchestrator.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+        assert!(harness.sim.executed_code().is_empty());
+
+        sleep_and_wake(&harness).await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Unknown));
+        if !report_passes {
+            harness
+                .sim
+                .set_kernel_script(KernelScript::Report(G4_FAIL_REPORT.into()));
+        }
+        orchestrator.step().await;
+        assert_eq!(harness.sim.executed_code().len(), 1);
+        let expected = if report_passes {
+            LeaseState::Active
+        } else {
+            LeaseState::StopRequested
+        };
+        assert_eq!(harness.state(&lease), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_wake_probes_again_only_for_a_new_image() {
+    for (image, probes) in [("sim-image-1", 1), ("sim-image-2", 2)] {
+        let harness = Harness::calibrated().await;
+        let lease = keep_running_lease(&harness).await;
+        let mut orchestrator = harness.orchestrator();
+        orchestrator.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+
+        harness.sim.set_image_version(image);
+        sleep_and_wake(&harness).await;
+        orchestrator.step().await;
+        assert_eq!(harness.sim.executed_code().len(), probes, "{image}");
+        let view = harness.lease(&lease).unwrap();
+        assert_eq!(view.state, LeaseState::Active);
+        assert_eq!(view.image_version.as_deref(), Some(image));
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    harness.sim.set_image_version("sim-image-2");
+    let response = harness
+        .send(PublicIpcRequest::ConnectRuntime {
+            lease_id: lease.clone(),
+        })
+        .await;
+    assert!(!response.ok, "{:?}", response.payload);
+
+    // Each request of a token with 60 s left refreshes the connection data first.
+    harness.sim.set_image_version("sim-image-1");
+    harness.sim.set_proxy_expire_wall_s(harness.now() + 60);
+    let response = harness
+        .send(PublicIpcRequest::ConnectRuntime {
+            lease_id: lease.clone(),
+        })
+        .await;
+    let PublicIpcPayload::ConnectionReady(view) = response.payload else {
+        panic!("no connection: {response:?}");
+    };
+    let kernels = || harness.sim.requests_for(Route::CreateKernel).len();
+    let post = || async {
+        reqwest::Client::new()
+            .post(format!("{}/api/kernels", view.loopback_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let before = kernels();
+    assert_eq!(post().await, 201);
+
+    harness.sim.set_image_version("sim-image-2");
+    assert_eq!(post().await, 403, "the runtime has another image");
+
+    // The old token ends, and the new connection data is already expired.
+    harness.sim.set_image_version("sim-image-1");
+    harness.sim.set_proxy_expire_wall_s(harness.now());
+    harness.clock.advance(61);
+    assert_eq!(post().await, 502);
+    assert_eq!(kernels(), before + 1);
+}
+
+#[tokio::test]
+async fn an_unfinished_upload_ends_with_its_session() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let response = harness
+        .send(PublicIpcRequest::ConnectRuntime {
+            lease_id: lease.clone(),
+        })
+        .await;
+    let PublicIpcPayload::ConnectionReady(view) = response.payload else {
+        panic!("no connection: {response:?}");
+    };
+    let rest = view.loopback_url.strip_prefix("http://").unwrap();
+    let (address, path) = rest.split_once('/').unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST /{path}/api/kernels HTTP/1.1\r\nHost: {address}\r\nContent-Length: 100\r\n\r\n{{"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    harness
+        .send(PublicIpcRequest::Disconnect {
+            lease_id: lease,
+            connection_id: None,
+        })
+        .await;
+    let mut reply = [0_u8; 32];
+    let read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut reply))
+        .await
+        .expect("the request stayed open");
+    // A status or a close: each ends the upload.
+    let text = String::from_utf8_lossy(&reply[..read.unwrap_or(0)]).into_owned();
+    assert!(text.is_empty() || text.starts_with("HTTP/1.1 403"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Admission and create transitions
+// ---------------------------------------------------------------------------
+
+/// A released lease with 13,000 mCU that no balance reading showed.
+fn seed_open_hold(writer: &mut LedgerWriter) {
+    let subject = writer
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .unwrap();
+    let conn = writer.raw_connection();
+    conn.execute(
+        &format!(
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
+                release_confirmed_wall_s, settled_wall_s, job_label, profile_id,
+                verified_subject_id, hardware_key)
+             VALUES ('old', 'old', '{OWNER}', 'GPU', 'L4', 'RELEASED', 2977, 3600, 960, 13000,
+                {}, {}, {}, 'old', '{PROFILE}', '{subject}', '{L4}')",
+            T0 - 10_000,
+            T0 - 9_000,
+            T0 - 7_000
+        ),
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        &format!(
+            "INSERT INTO settlements(settlement_id, lease_id, profile_id, verified_subject_id,
+                owner_id, budget_period, reserved_mcu, estimated_mcu, settled_mcu,
+                unresolved_mcu, resolution_branch, created_wall_s)
+             VALUES ('settle:old', 'old', '{PROFILE}', '{subject}', '{OWNER}', '2026-12',
+                13000, 13000, 0, 13000, 'UNRESOLVED_HOLD', {})",
+            T0 - 7_000
+        ),
+        [],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_open_hold_lowers_the_projected_balance_below_the_floor() {
+    for hold in [false, true] {
+        let mut harness = Harness::calibrated().await;
+        if hold {
+            harness.with_ledger(seed_open_hold).await;
+        }
+        // 100 CU less the 7,443 mCU reservation is 92,557 mCU, above the 80,000 mCU floor.
+        harness.sim.set_usage(100.0, 0.0, 0);
+        let approval = harness.approve_runtime(3_600).await;
+        let response = harness
+            .send(Harness::runtime_request(&approval, 3_600))
+            .await;
+        match response.payload {
+            PublicIpcPayload::RuntimeAdmitted { .. } => assert!(!hold),
+            PublicIpcPayload::RuntimeRejected { decision } => {
+                assert!(hold, "{:?}", decision.reasons);
+                assert!(matches!(
+                    decision.reasons[..],
+                    [AdmissionBlockReason::ReserveFloorBreached {
+                        post_admission_mcu: MilliCu(79_557),
+                        ..
+                    }]
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_request_is_refused() {
+    let harness = Harness::calibrated().await;
+    let approval = harness.approve_runtime(600).await;
+    let PublicIpcRequest::RequestRuntime(mut request) = Harness::runtime_request(&approval, 600)
+    else {
+        unreachable!();
+    };
+    request.replacing_lease_id = Some("lease-old".into());
+    let response = harness
+        .send(PublicIpcRequest::RequestRuntime(request))
+        .await;
+    let PublicIpcPayload::RuntimeRejected { decision } = response.payload else {
+        panic!("{response:?}");
+    };
+    assert_eq!(
+        decision.reasons,
+        [AdmissionBlockReason::FailoverReplacementUnsupported]
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_that_passes_during_the_sign_in_sends_nothing() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(600).await;
+    harness.provider().invalidate_session(PROFILE).await;
+    harness
+        .sim
+        .inject_once(Route::Token, Fault::Delay(Duration::from_millis(600)));
+    let clock = harness.clock.clone();
+    let mut orchestrator = harness.orchestrator();
+    tokio::join!(orchestrator.step(), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        clock.advance(600);
+    });
+    assert!(harness.sim.requests_for(Route::CreateRuntime).is_empty());
+    assert_eq!(harness.state(&lease), None, "voided");
+}
+
+#[tokio::test]
+async fn a_429_without_the_capacity_status_is_not_voided_on_one_empty_list() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    harness.sim.inject_once(
+        Route::CreateRuntime,
+        Fault::Reply {
+            status: 429,
+            body: String::new(),
+        },
+    );
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+    assert_eq!(harness.sim.requests_for(Route::CreateRuntime).len(), 1);
+}
+
+#[tokio::test]
+async fn a_create_operation_without_capacity_keeps_the_approval_and_sends_nothing_again() {
+    let harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    harness.sim.inject_once(
+        Route::CreateRuntime,
+        Fault::Reply {
+            status: 200,
+            body: r#"{"name":"operations/create-x"}"#.into(),
+        },
+    );
+    harness.sim.inject(
+        Route::GetOperation,
+        Fault::Reply {
+            status: 200,
+            body: r#"{"name":"operations/create-x","done":true,"error":{"code":8}}"#.into(),
+        },
+    );
+    let lease = admitted(harness.start_calibration(&approval).await);
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(harness.snapshot().pending_approvals.len(), 1);
+
+    harness.stop_worker().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert_eq!(harness.snapshot().pending_approvals.len(), 1);
+    assert_eq!(harness.sim.requests_for(Route::CreateRuntime).len(), 1);
+
+    harness.clock.advance(1_200);
+    assert_eq!(harness.settle().await, [lease]);
+    // The same approval serves a new run.
+    harness.sim.clear_faults();
+    admitted(harness.start_calibration(&approval).await);
+}
+
+#[tokio::test]
+async fn a_runtime_that_nobody_saw_holds_no_more_than_its_reservation() {
+    let harness = Harness::start().await;
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    harness
+        .sim
+        .inject_once(Route::CreateRuntime, Fault::Disconnect);
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    for seconds in [181, 20] {
+        harness.clock.advance(seconds);
+        orchestrator.step().await;
+    }
+    // The person confirms four hours later.
+    harness.clock.advance(4 * 3_600);
+    let response = harness
+        .send(PublicIpcRequest::ConfirmAmbiguousAbsent {
+            lease_id: lease.clone(),
+            note: "checked".into(),
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.payload);
+    harness.clock.advance(1_200);
+    assert_eq!(harness.settle().await, [lease]);
+    let settlement = harness.snapshot().settlements[0].clone();
+    assert_eq!(settlement.estimated_mcu, MilliCu(33_000));
+}
+
+#[tokio::test]
+async fn a_removed_runtime_that_appears_again_raises_an_alert_and_is_deleted() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let runtime = runtime_of(&harness, &lease);
+    harness.stop(&lease).await;
+    let mut worker = harness.stop_worker();
+    worker.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    observe_profile(&harness.daemon, PROFILE).await.unwrap();
+    assert!(harness.alert().contains("appeared again"), "{}", harness.alert());
+    worker.step().await;
+    assert!(harness.sim.runtime_names().is_empty());
+    assert_eq!(deletes_of(&harness, &runtime), 2);
+    assert!(!harness.alert().contains("appeared again"), "{}", harness.alert());
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+}
+
+#[tokio::test]
+async fn an_account_refresh_reads_the_credential_again() {
+    let harness = Harness::start().await;
+    let reads = harness.keychain.read_count();
+    let response = harness
+        .send(PublicIpcRequest::RefreshColabAccount {
+            profile_id: PROFILE.into(),
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.payload);
+    assert!(harness.keychain.read_count() > reads);
+}
+
+// ---------------------------------------------------------------------------
+// Wake handling in the reaper
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_reaper_acts_on_a_wake_that_the_power_handler_found_first() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let mut reaper = harness.reaper();
+    reaper.step(&harness.daemon).await.unwrap();
+
+    harness.clock.sleep(1_000);
+    harness.sim.inject(Route::CcuInfo, Fault::Unavailable);
+    // The power handler ticks the clock at the wake.
+    harness.daemon.trigger_clock_tick().await.unwrap();
+    let detection = reaper.step(&harness.daemon).await.unwrap();
+    assert!(matches!(detection, SleepDetection::SleepGapDetected { .. }));
+    // 1,000 s without a reading is over the blind limit, but the Mac could not read in them.
+    assert!(harness.lease(&lease).unwrap().stop_requested_wall_s.is_none());
+    // One interruption counts one time.
+    let detection = reaper.step(&harness.daemon).await.unwrap();
+    assert!(matches!(detection, SleepDetection::Normal { .. }));
+}
+
+#[tokio::test]
+async fn an_overdue_lease_is_stopped_before_a_slow_account_read() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(600).await;
+    harness.clock.sleep(700);
+    harness
+        .sim
+        .inject_once(Route::CcuInfo, Fault::Delay(Duration::from_secs(30)));
+    let mut reaper = harness.reaper();
+    let cut = tokio::time::timeout(Duration::from_secs(1), reaper.step(&harness.daemon)).await;
+    assert!(cut.is_err(), "the account read is still open");
+    assert!(harness.lease(&lease).unwrap().stop_requested_wall_s.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Stop worker: no head-of-line delay
+// ---------------------------------------------------------------------------
+
+/// An `ACTIVE` TPU lease with a seen runtime, beside the GPU lease of the test.
+fn seed_tpu_lease(writer: &mut LedgerWriter, runtime: &str) {
+    let subject = writer
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .unwrap();
+    writer
+        .raw_connection()
+        .execute(
+            &format!(
+                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator,
+                    state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
+                    job_label, profile_id, verified_subject_id, hardware_key, deadline_wall_s)
+                 VALUES ('tpu', 'tpu', '{OWNER}', 'TPU', 'TPU v5e-1', 'RESERVED', 3554, 3600,
+                    960, 7000, {T0}, 'test', '{PROFILE}', '{subject}',
+                    'VARIANT_TPU/V5E1/SHAPE_STANDARD', {})",
+                T0 + 3_600
+            ),
+            [],
+        )
+        .unwrap();
+    writer
+        .record_provider_operation(&ProviderOperationRecord {
+            lease_id: "tpu",
+            op_kind: ProviderOpKind::Create,
+            request_id: "00000000-0000-4000-8000-000000000001",
+            runtime_id: runtime,
+            operation_name: None,
+            state: ProviderOpState::Intent,
+            http_status: None,
+            wall_s: T0,
+        })
+        .unwrap();
+    writer.begin_create_send("tpu", T0, 0).unwrap();
+    writer
+        .record_runtime_observed(
+            "tpu",
+            &ObservedRuntime {
+                runtime_id: runtime.into(),
+                hardware_key: "VARIANT_TPU/V5E1/SHAPE_STANDARD".into(),
+                image_version: Some("sim-image-1".into()),
+                wall_s: T0,
+            },
+        )
+        .unwrap();
+}
+
+const TPU_RUNTIME: &str = "uc-fedcba9876543210fedcba9876543210";
+
+/// A GPU lease and a TPU lease, both with a runtime in the simulator.
+async fn two_runtimes() -> (Harness, String, String) {
+    let mut harness = Harness::calibrated().await;
+    let gpu = harness.active_lease(3_600).await;
+    harness
+        .with_ledger(|w| seed_tpu_lease(w, TPU_RUNTIME))
+        .await;
+    harness.sim.add_runtime(TPU_RUNTIME, "VARIANT_TPU", "V5E1");
+    let runtime = runtime_of(&harness, &gpu);
+    (harness, gpu, runtime)
+}
+
+#[tokio::test]
+async fn a_slow_absence_check_does_not_delay_another_delete() {
+    let (harness, gpu, gpu_runtime) = two_runtimes().await;
+    harness
+        .send(PublicIpcRequest::StopSelected {
+            lease_ids: vec![gpu, "tpu".into()],
+            reason: "test".into(),
+        })
+        .await;
+    harness
+        .sim
+        .inject_once(Route::ListRuntimes, Fault::Delay(Duration::from_secs(30)));
+    let mut worker = harness.stop_worker();
+    let cut = tokio::time::timeout(Duration::from_secs(2), worker.step()).await;
+    assert!(cut.is_err(), "one inventory is still open");
+    assert_eq!(deletes_of(&harness, &gpu_runtime), 1);
+    assert_eq!(deletes_of(&harness, TPU_RUNTIME), 1);
+}
+
+#[tokio::test]
+async fn a_new_stop_keeps_the_backoff_of_each_other_lease() {
+    let (harness, gpu, gpu_runtime) = two_runtimes().await;
+    // The runtimes stay, so each attempt fails. The manual clock holds each backoff.
+    harness.sim.set_delete_ignored(true);
+    let (shutdown, receiver) = watch::channel(false);
+    let worker = tokio::spawn(run_stop_worker(harness.stop_worker(), receiver));
+
+    harness.stop(&gpu).await;
+    until(|| deletes_of(&harness, &gpu_runtime) == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    harness.stop("tpu").await;
+    until(|| deletes_of(&harness, TPU_RUNTIME) == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(deletes_of(&harness, &gpu_runtime), 1, "GPU waits out its backoff");
+
+    // A new stop of the same lease does not wait.
+    harness.stop(&gpu).await;
+    until(|| deletes_of(&harness, &gpu_runtime) == 2).await;
+    shutdown.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown barrier
+// ---------------------------------------------------------------------------
+
+/// Tasks that have nothing to end, for a daemon that only a test calls.
+fn idle_tasks() -> DaemonTasks {
+    DaemonTasks {
+        ipc_shutdown: watch::channel(false).0,
+        ipc: tokio::spawn(async {}),
+        listeners: Vec::new(),
+        worker_shutdown: watch::channel(false).0,
+        workers: Vec::new(),
+    }
+}
+
+fn open_leases(harness: &Harness) -> usize {
+    LedgerWriter::open_file_with_kind(
+        &harness.db,
+        OpenMode::ExistingOnly,
+        LedgerKind::Simulation,
+        T0,
+    )
+    .unwrap()
+    .runtime_leases()
+    .unwrap()
+    .len()
+}
+
+#[tokio::test]
+async fn an_admission_that_meets_the_shutdown_is_counted_or_refused() {
+    for delay_ms in [0, 2, 10, 50] {
+        let harness = Harness::calibrated().await;
+        let approval = harness.approve_runtime(600).await;
+        let daemon = harness.daemon.clone();
+        let (response, reported) = tokio::join!(
+            harness.send(Harness::runtime_request(&approval, 600)),
+            async {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                drain_and_close(daemon, idle_tasks()).await
+            }
+        );
+        let left = open_leases(&harness);
+        // What the exit code rests on is what the ledger holds.
+        assert_eq!(reported, Some(left), "{delay_ms} ms");
+        if matches!(response.payload, PublicIpcPayload::RuntimeAdmitted { .. }) {
+            assert_eq!(left, 1, "{delay_ms} ms: an admitted lease was not counted");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admission_that_is_on_its_way_when_the_doors_close_adds_no_lease() {
+    let harness = Harness::calibrated().await;
+    let approval = harness.approve_runtime(600).await;
+    // The admission reads the account first, and admissions close during that read.
+    harness
+        .sim
+        .inject_once(Route::CcuInfo, Fault::Delay(Duration::from_millis(600)));
+    let (response, ()) = tokio::join!(
+        harness.send(Harness::runtime_request(&approval, 600)),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            harness.daemon.close_admissions();
+        }
+    );
+    assert!(!response.ok);
+    let PublicIpcPayload::Error { message, .. } = response.payload else {
+        panic!("{:?}", response.payload);
+    };
+    assert!(message.contains("shutting down"), "{message}");
+    assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+}

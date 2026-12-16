@@ -165,6 +165,8 @@ struct SimState {
     proxy_token_expired: bool,
     /// Fixed `expireTime` of the connection data. `None` is one hour after the host clock.
     proxy_expire_wall_s: Option<i64>,
+    /// Image version that a runtime read reports. `None` is `sim-image-1`.
+    image_version: Option<String>,
     kernels: BTreeSet<String>,
     kernel_serial: u64,
     kernel_script: KernelScript,
@@ -190,6 +192,7 @@ impl Default for SimState {
             rate_drift: 0.0,
             proxy_token_expired: false,
             proxy_expire_wall_s: None,
+            image_version: None,
             kernels: BTreeSet::new(),
             kernel_serial: 0,
             kernel_script: KernelScript::Report(G4_PASS_REPORT.into()),
@@ -422,6 +425,11 @@ impl Simulator {
     /// a time on that clock.
     pub fn set_proxy_expire_wall_s(&self, wall_s: i64) {
         self.shared.state().proxy_expire_wall_s = Some(wall_s);
+    }
+
+    /// Change the image version that a read of a runtime reports.
+    pub fn set_image_version(&self, version: &str) {
+        self.shared.state().image_version = Some(version.into());
     }
 
     pub fn set_kernel_script(&self, script: KernelScript) {
@@ -836,6 +844,9 @@ fn handle(
                 && let Some(connection) = reply.get_mut("connectionInfo")
             {
                 connection["expireTime"] = json!(rfc3339::format(at));
+            }
+            if let Some(version) = &state.image_version {
+                reply["version"] = json!(version);
             }
             ok(reply)
         }

@@ -138,6 +138,8 @@ impl Harness {
     pub async fn start() -> Self {
         let sim = Simulator::start().await.unwrap();
         sim.set_usage(START_CU, 0.0, 0);
+        // On the manual clock, so that no test depends on the date of its run.
+        sim.set_proxy_expire_wall_s(T0 + 1_000_000);
         let keychain = Arc::new(MockKeychainReader::default());
         keychain.insert(
             "google-colab-cli",
