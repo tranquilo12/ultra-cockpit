@@ -26,6 +26,19 @@ final class ContractDecodingTests: XCTestCase {
         _ = try load("v4_stop_timeline.json", as: StopTimelineView.self)
         let envelope = try load("v4_ipc_envelope.json", as: PublicIpcEnvelope.self)
         XCTAssertEqual(try envelope.request.canonicalRequestHash(), envelope.human_auth?.canonical_request_sha256)
+
+        // Encodable omits nil optional fields on AccountUpsertRequest, so verify typed round-trip and hash directly.
+        let upsertData = try Data(
+            contentsOf: root.appendingPathComponent("crates/ultra-contract/fixtures/v4_upsert_account_envelope.json"))
+        let upsertEnvelope = try JSONDecoder().decode(PublicIpcEnvelope.self, from: upsertData)
+        let encodedUpsert = try JSONEncoder().encode(upsertEnvelope)
+        let decodedRoundTrip = try JSONDecoder().decode(PublicIpcEnvelope.self, from: encodedUpsert)
+        XCTAssertEqual(decodedRoundTrip, upsertEnvelope)
+        XCTAssertEqual(
+            try upsertEnvelope.request.canonicalRequestHash(), upsertEnvelope.human_auth?.canonical_request_sha256)
+        XCTAssertEqual(
+            try upsertEnvelope.request.canonicalRequestHash(),
+            "828a7b7c3e3b4b4c5dcdb865dfe6a4e2e72c77f650c3eed68f29f8341e5f73c6")
     }
 
     func testSurfaceAndDaemonInstanceState() {

@@ -107,6 +107,10 @@ final class IpcV4ClientTests: XCTestCase {
         let sync = try client.sendCommandV4(.syncTelemetryWait)
         XCTAssertFalse(sync.ok)
         XCTAssertEqual(errorCode(sync), "peer_not_trusted")
+
+        let probes = try client.sendCommandV4(.runLocalProbes)
+        XCTAssertFalse(probes.ok)
+        XCTAssertEqual(errorCode(probes), "peer_not_trusted")
     }
 
     func testStopAllRefusesASetThatDiffersFromTheLedger() throws {

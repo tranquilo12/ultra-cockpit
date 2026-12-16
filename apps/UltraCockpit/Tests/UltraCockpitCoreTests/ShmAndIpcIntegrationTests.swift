@@ -258,6 +258,7 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             ),
             .setActiveAgyAccount(profileId: "lsc"),
             .refreshColab,
+            .runLocalProbes,
             .requestStop(leaseId: nil, reason: "test"),
             .confirmRelease(leaseId: "external", confirmedWallS: 1),
             .finalizeSettlement(leaseId: "external"),
