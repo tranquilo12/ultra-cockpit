@@ -5,16 +5,18 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use ultra_contract::{ApprovalKind, ColabCheck, GateStatus, ProviderOperationState};
 use ultra_domain::{
-    HardwareCatalogEntry, HardwareSpecKey, LeaseBurnEstimate, LeaseState, MilliCu, Seconds,
-    SettlementAttribution, SleepPolicy, WorkloadProfile, attribute_monthly_settlement,
-    can_transition_to_voided, verified_rev21_plan,
+    AdmissionBlockReason, AdmissionPolicy, CalibrationApprovalSpec, CapScope, HardwareCatalogEntry,
+    HardwareSpecKey, LaneKind, LeaseBurnEstimate, LeaseState, MilliCu, RuntimeAdmissionDecision,
+    RuntimeAdmissionInput, RuntimeLeaseSummary, Seconds, SettlementAttribution, SleepPolicy,
+    WorkloadProfile, attribute_monthly_settlement, can_transition_to_voided, evaluate_calibration,
+    evaluate_runtime_admission, verified_rev21_plan,
 };
 
-use crate::{LedgerWriter, StoreError, append_audit_event};
+use crate::{LedgerWriter, NewOutboxEffect, StoreError, append_audit_event, enqueue_effect};
 
 /// UTC calendar month of a Unix time, as `YYYY-MM`.
 pub fn budget_period_utc(wall_s: i64) -> String {
@@ -34,6 +36,17 @@ pub fn budget_period_utc(wall_s: i64) -> String {
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}")
+}
+
+/// SHA-256 over the parts of one piece of gate evidence. Each part is length-prefixed, so that
+/// two different lists cannot give the same hash.
+pub fn evidence_hash(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.len().to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// A successful account reading that passed every check of
@@ -303,6 +316,209 @@ struct PriorSettlement {
     budget_period: String,
 }
 
+fn verified_reading_in(
+    conn: &Connection,
+    profile_id: &str,
+    expected_subject_id: &str,
+    now_wall_s: i64,
+    max_age_s: u64,
+) -> Result<Option<VerifiedColabReading>, StoreError> {
+    // Take the newest row first, then judge it. A filter on `success` would bring back an older
+    // reading.
+    let row = conn
+        .prepare_cached(
+            "SELECT success, account_id, checked_wall_s, payload FROM colab_checks
+             WHERE profile_id = ?1 ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(params![profile_id], |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .optional()?;
+    let Some((success, account_id, checked_wall_s, payload)) = row else {
+        return Ok(None);
+    };
+    let age = now_wall_s.saturating_sub(checked_wall_s);
+    if !success
+        || expected_subject_id.is_empty()
+        || account_id.as_deref() != Some(expected_subject_id)
+        || age < 0
+        || age.unsigned_abs() > max_age_s
+    {
+        return Ok(None);
+    }
+    verified_reading_from(&payload, expected_subject_id, checked_wall_s)
+}
+
+/// The reading of one stored check, if the check itself has no issue and names the subject.
+pub(crate) fn verified_reading_from(
+    payload: &str,
+    expected_subject_id: &str,
+    checked_wall_s: i64,
+) -> Result<Option<VerifiedColabReading>, StoreError> {
+    let check: ColabCheck = serde_json::from_str(payload)?;
+    if check.issue.is_some() || check.account_id.as_deref() != Some(expected_subject_id) {
+        return Ok(None);
+    }
+    let runtimes_listed_count = check
+        .inventory
+        .runtimes
+        .as_ref()
+        .map(|list| u32::try_from(list.len()).unwrap_or(u32::MAX));
+    Ok(check.reading.map(|reading| VerifiedColabReading {
+        balance_mcu: reading.balance_mcu,
+        rate_mcu_h: reading.rate_mcu_h,
+        active_assignments: reading.active_assignments,
+        checked_wall_s,
+        runtimes_listed_count,
+    }))
+}
+
+fn reliability_in(
+    conn: &Connection,
+    profile_id: &str,
+    expected_subject_id: &str,
+    now_wall_s: i64,
+    window_s: u64,
+) -> Result<CheckReliability, StoreError> {
+    let since = now_wall_s.saturating_sub(i64::try_from(window_s).unwrap_or(i64::MAX));
+    let (checks, successes): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(success), 0) FROM colab_checks
+         WHERE profile_id = ?1 AND (account_id = ?2 OR account_id IS NULL)
+           AND checked_wall_s >= ?3 AND checked_wall_s <= ?4",
+        params![profile_id, expected_subject_id, since, now_wall_s],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(CheckReliability {
+        checks: u32::try_from(checks).unwrap_or(u32::MAX),
+        successes: u32::try_from(successes).unwrap_or(u32::MAX),
+    })
+}
+
+fn owner_remaining_in(
+    conn: &Connection,
+    owner_id: &str,
+    budget_period: &str,
+) -> Result<MilliCu, StoreError> {
+    require_period(budget_period)?;
+    let limit: i64 = conn
+        .query_row(
+            "SELECT colab_limit_mcu FROM owner_budgets WHERE owner_id = ?1",
+            params![owner_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::OwnerNotFound(owner_id.to_string()))?;
+    let booked: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(settled_mcu + unresolved_mcu), 0) FROM owner_monthly_usage
+         WHERE owner_id = ?1 AND budget_period = ?2",
+        params![owner_id, budget_period],
+        |r| r.get(0),
+    )?;
+    let open = open_reserved_mcu_in(conn, owner_id)?;
+    Ok(MilliCu(
+        limit.saturating_sub(booked).saturating_sub(open).max(0),
+    ))
+}
+
+/// The part of each open reservation of a project that no settlement row books yet.
+fn open_reserved_mcu_in(conn: &Connection, owner_id: &str) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(MAX(
+                l.reserved_mcu - COALESCE(s.settled_mcu + s.unresolved_mcu, 0), 0)), 0)
+         FROM leases l LEFT JOIN settlements s ON s.lease_id = l.lease_id
+         WHERE l.owner_id = ?1 AND l.state NOT IN ('RELEASED','VOIDED')",
+        params![owner_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn subject_early_remaining_in(
+    conn: &Connection,
+    verified_subject_id: &str,
+    budget_period: &str,
+) -> Result<MilliCu, StoreError> {
+    require_hex64(verified_subject_id, "verified subject")?;
+    require_period(budget_period)?;
+    let used: i64 = conn.query_row(
+        "SELECT
+            (SELECT COALESCE(SUM(settled_mcu + unresolved_mcu), 0) FROM settlements
+              WHERE verified_subject_id = ?1 AND budget_period = ?2)
+          + (SELECT COALESCE(SUM(unattributed_mcu), 0) FROM subject_monthly_unattributed
+              WHERE verified_subject_id = ?1 AND budget_period = ?2)
+          + (SELECT COALESCE(SUM(MAX(
+                    l.reserved_mcu - COALESCE(s.settled_mcu + s.unresolved_mcu, 0), 0)), 0)
+               FROM leases l LEFT JOIN settlements s ON s.lease_id = l.lease_id
+              WHERE (l.verified_subject_id = ?1 OR l.verified_subject_id IS NULL)
+                AND l.state NOT IN ('RELEASED','VOIDED'))",
+        params![verified_subject_id, budget_period],
+        |r| r.get(0),
+    )?;
+    let cap = verified_rev21_plan().colab_early_active_mcu.0;
+    Ok(MilliCu(cap.saturating_sub(used).max(0)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_current_in(
+    conn: &Connection,
+    profile_id: &str,
+    gate_id: &str,
+    expected_subject_id: &str,
+    expected_hardware_key: Option<&str>,
+    expected_image_version: Option<&str>,
+    current_policy_rev: u32,
+    now_wall_s: i64,
+) -> Result<bool, StoreError> {
+    let required = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_string);
+    let (hardware, image) = match gate_id {
+        "G1" | "G11" => match required(expected_hardware_key) {
+            Some(key) => (Some(key), None),
+            None => return Ok(false),
+        },
+        "G4" => match required(expected_image_version) {
+            Some(version) => (None, Some(version)),
+            None => return Ok(false),
+        },
+        "G2" | "G3" | "G5" | "G6" | "G7" | "G8" | "G9" | "G10" | "G12" => (None, None),
+        _ => return Ok(false),
+    };
+    if expected_subject_id.is_empty() {
+        return Ok(false);
+    }
+    let latest = conn
+        .prepare_cached(
+            "SELECT status, policy_rev, expires_wall_s, COALESCE(evidence_hash, '')
+             FROM account_gate_audit_seq
+             WHERE profile_id = ?1 AND gate_id = ?2 AND verified_subject_id = ?3
+               AND source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
+               AND (?4 IS NULL OR hardware_key = ?4)
+               AND (?5 IS NULL OR image_version = ?5)
+             ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(
+            params![profile_id, gate_id, expected_subject_id, hardware, image],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(latest.is_some_and(|(status, policy_rev, expires, hash)| {
+        status == GateStatus::Pass.as_str()
+            && policy_rev == i64::from(current_policy_rev)
+            && !expires.is_some_and(|at| now_wall_s >= at)
+            && !hash.is_empty()
+    }))
+}
+
 impl LedgerWriter {
     /// The reading of the newest check of a profile, or `None` if that check does not qualify.
     ///
@@ -316,51 +532,13 @@ impl LedgerWriter {
         now_wall_s: i64,
         max_age_s: u64,
     ) -> Result<Option<VerifiedColabReading>, StoreError> {
-        // Take the newest row first, then judge it. A filter on `success` would bring back an
-        // older reading.
-        let row = self
-            .conn
-            .prepare_cached(
-                "SELECT success, account_id, checked_wall_s, payload FROM colab_checks
-                 WHERE profile_id = ?1 ORDER BY seq DESC LIMIT 1",
-            )?
-            .query_row(params![profile_id], |r| {
-                Ok((
-                    r.get::<_, bool>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .optional()?;
-        let Some((success, account_id, checked_wall_s, payload)) = row else {
-            return Ok(None);
-        };
-        let age = now_wall_s.saturating_sub(checked_wall_s);
-        if !success
-            || expected_subject_id.is_empty()
-            || account_id.as_deref() != Some(expected_subject_id)
-            || age < 0
-            || age.unsigned_abs() > max_age_s
-        {
-            return Ok(None);
-        }
-        let check: ColabCheck = serde_json::from_str(&payload)?;
-        if check.issue.is_some() || check.account_id.as_deref() != Some(expected_subject_id) {
-            return Ok(None);
-        }
-        let runtimes_listed_count = check
-            .inventory
-            .runtimes
-            .as_ref()
-            .map(|list| u32::try_from(list.len()).unwrap_or(u32::MAX));
-        Ok(check.reading.map(|reading| VerifiedColabReading {
-            balance_mcu: reading.balance_mcu,
-            rate_mcu_h: reading.rate_mcu_h,
-            active_assignments: reading.active_assignments,
-            checked_wall_s,
-            runtimes_listed_count,
-        }))
+        verified_reading_in(
+            &self.conn,
+            profile_id,
+            expected_subject_id,
+            now_wall_s,
+            max_age_s,
+        )
     }
 
     /// Count the checks of a profile in the last `window_s`. A check without an identity counts
@@ -372,18 +550,13 @@ impl LedgerWriter {
         now_wall_s: i64,
         window_s: u64,
     ) -> Result<CheckReliability, StoreError> {
-        let since = now_wall_s.saturating_sub(i64::try_from(window_s).unwrap_or(i64::MAX));
-        let (checks, successes): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(success), 0) FROM colab_checks
-             WHERE profile_id = ?1 AND (account_id = ?2 OR account_id IS NULL)
-               AND checked_wall_s >= ?3 AND checked_wall_s <= ?4",
-            params![profile_id, expected_subject_id, since, now_wall_s],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(CheckReliability {
-            checks: u32::try_from(checks).unwrap_or(u32::MAX),
-            successes: u32::try_from(successes).unwrap_or(u32::MAX),
-        })
+        reliability_in(
+            &self.conn,
+            profile_id,
+            expected_subject_id,
+            now_wall_s,
+            window_s,
+        )
     }
 
     /// Attribute one balance change to released leases, and book the result.
@@ -394,6 +567,23 @@ impl LedgerWriter {
     pub fn settle_monthly_window(
         &mut self,
         window: &SettlementWindow,
+    ) -> Result<SettlementOutcome, StoreError> {
+        self.settle_window(window, false)
+    }
+
+    /// [`Self::settle_monthly_window`], and in the same transaction move each lease of the
+    /// window from `SETTLING` to `RELEASED`.
+    pub fn settle_window_and_release(
+        &mut self,
+        window: &SettlementWindow,
+    ) -> Result<SettlementOutcome, StoreError> {
+        self.settle_window(window, true)
+    }
+
+    fn settle_window(
+        &mut self,
+        window: &SettlementWindow,
+        release_leases: bool,
     ) -> Result<SettlementOutcome, StoreError> {
         require_hex64(&window.verified_subject_id, "verified subject")?;
         if window.idempotency_key.is_empty() || window.wall_s < 0 {
@@ -618,6 +808,22 @@ impl LedgerWriter {
             )?;
         }
 
+        if release_leases {
+            for estimate in &window.leases {
+                tx.execute(
+                    "UPDATE leases SET state = 'SETTLING'
+                     WHERE lease_id = ?1 AND state = 'RELEASE_CONFIRMED'",
+                    params![estimate.lease_id],
+                )?;
+                // The table CHECK refuses a release before the 1,200 s cooldown ends.
+                tx.execute(
+                    "UPDATE leases SET state = 'RELEASED', settled_wall_s = ?2
+                     WHERE lease_id = ?1 AND state = 'SETTLING'",
+                    params![estimate.lease_id, window.wall_s],
+                )?;
+            }
+        }
+
         tx.execute(
             "INSERT INTO idempotency_keys(idempotency_key, command_sha256, response_json, created_wall_s)
              VALUES (?1, ?2, ?3, ?4)",
@@ -657,33 +863,7 @@ impl LedgerWriter {
         owner_id: &str,
         budget_period: &str,
     ) -> Result<MilliCu, StoreError> {
-        require_period(budget_period)?;
-        let limit: i64 = self
-            .conn
-            .query_row(
-                "SELECT colab_limit_mcu FROM owner_budgets WHERE owner_id = ?1",
-                params![owner_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::OwnerNotFound(owner_id.to_string()))?;
-        let booked: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(settled_mcu + unresolved_mcu), 0) FROM owner_monthly_usage
-             WHERE owner_id = ?1 AND budget_period = ?2",
-            params![owner_id, budget_period],
-            |r| r.get(0),
-        )?;
-        let open: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(MAX(
-                    l.reserved_mcu - COALESCE(s.settled_mcu + s.unresolved_mcu, 0), 0)), 0)
-             FROM leases l LEFT JOIN settlements s ON s.lease_id = l.lease_id
-             WHERE l.owner_id = ?1 AND l.state NOT IN ('RELEASED','VOIDED')",
-            params![owner_id],
-            |r| r.get(0),
-        )?;
-        Ok(MilliCu(
-            limit.saturating_sub(booked).saturating_sub(open).max(0),
-        ))
+        owner_remaining_in(&self.conn, owner_id, budget_period)
     }
 
     /// What remains of the 920 CU early ceiling of one verified subject in a month.
@@ -695,24 +875,7 @@ impl LedgerWriter {
         verified_subject_id: &str,
         budget_period: &str,
     ) -> Result<MilliCu, StoreError> {
-        require_hex64(verified_subject_id, "verified subject")?;
-        require_period(budget_period)?;
-        let used: i64 = self.conn.query_row(
-            "SELECT
-                (SELECT COALESCE(SUM(settled_mcu + unresolved_mcu), 0) FROM settlements
-                  WHERE verified_subject_id = ?1 AND budget_period = ?2)
-              + (SELECT COALESCE(SUM(unattributed_mcu), 0) FROM subject_monthly_unattributed
-                  WHERE verified_subject_id = ?1 AND budget_period = ?2)
-              + (SELECT COALESCE(SUM(MAX(
-                        l.reserved_mcu - COALESCE(s.settled_mcu + s.unresolved_mcu, 0), 0)), 0)
-                   FROM leases l LEFT JOIN settlements s ON s.lease_id = l.lease_id
-                  WHERE (l.verified_subject_id = ?1 OR l.verified_subject_id IS NULL)
-                    AND l.state NOT IN ('RELEASED','VOIDED'))",
-            params![verified_subject_id, budget_period],
-            |r| r.get(0),
-        )?;
-        let cap = verified_rev21_plan().colab_early_active_mcu.0;
-        Ok(MilliCu(cap.saturating_sub(used).max(0)))
+        subject_early_remaining_in(&self.conn, verified_subject_id, budget_period)
     }
 
     /// Insert or replace one catalogue row. The row keeps no earlier calibration.
@@ -1234,51 +1397,2002 @@ impl LedgerWriter {
         current_policy_rev: u32,
         now_wall_s: i64,
     ) -> Result<bool, StoreError> {
-        let required = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_string);
-        let (hardware, image) = match gate_id {
-            "G1" | "G11" => match required(expected_hardware_key) {
-                Some(key) => (Some(key), None),
-                None => return Ok(false),
-            },
-            "G4" => match required(expected_image_version) {
-                Some(version) => (None, Some(version)),
-                None => return Ok(false),
-            },
-            "G2" | "G3" | "G5" | "G6" | "G7" | "G8" | "G9" | "G10" | "G12" => (None, None),
-            _ => return Ok(false),
-        };
-        if expected_subject_id.is_empty() {
-            return Ok(false);
+        gate_current_in(
+            &self.conn,
+            profile_id,
+            gate_id,
+            expected_subject_id,
+            expected_hardware_key,
+            expected_image_version,
+            current_policy_rev,
+            now_wall_s,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release 2.0 runtime orchestration: admission, provider operations, stop, release.
+//
+// These methods serve both ledger kinds. Each one is the only path that the daemon has to change
+// a lease on a production ledger, so each one checks its own evidence.
+// ---------------------------------------------------------------------------
+
+/// Longest active time of a calibration run (decision D2).
+pub const CALIBRATION_MAX_TTL_S: u64 = 1_200;
+/// Largest reservation of a calibration run (decision D2).
+pub const CALIBRATION_MAX_RESERVATION_MCU: i64 = 33_000;
+/// Time without a sighting after the last create attempt, before absence can be confirmed.
+pub const OPERATOR_QUIET_PERIOD_S: i64 = 180;
+/// Consecutive failed stop attempts that raise the persistent alert.
+pub const STOP_ALERT_FAILURES: u32 = 3;
+/// Revision of the gate rules that new evidence is recorded under.
+pub const GATE_POLICY_REV: u32 = 1;
+
+const RELIABILITY_WINDOW_S: u64 = 3_600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSeverity {
+    Info,
+    Warn,
+    Critical,
+}
+
+impl AuditSeverity {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Critical => "CRITICAL",
         }
-        let latest = self
+    }
+}
+
+/// One request for a runtime lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeAdmissionRequest {
+    pub idempotency_key: String,
+    pub lease_id: String,
+    pub profile_id: String,
+    pub owner_id: String,
+    pub hardware_key: String,
+    pub workload: WorkloadProfile,
+    pub sleep_policy: SleepPolicy,
+    pub ttl_s: Seconds,
+    pub tail_s: Option<Seconds>,
+    pub job_label: String,
+    /// Required. A production lease consumes it here; a calibration consumes it later.
+    pub approval_id: Option<String>,
+    /// Calibration only: the hash of the program that would run.
+    pub diagnostic_sha256: Option<String>,
+    pub replacing_lease_id: Option<String>,
+    pub now_wall_s: i64,
+    pub now_monotonic_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeAdmissionOutcome {
+    /// `None` when the request was refused.
+    pub lease_id: Option<String>,
+    pub decision: RuntimeAdmissionDecision,
+}
+
+/// The newest create request of a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateOperation {
+    pub request_id: String,
+    pub runtime_id: String,
+    pub operation_name: Option<String>,
+    pub state: ProviderOperationState,
+    pub definite_non_creating_refusal: bool,
+    pub http_status: Option<u16>,
+    pub created_wall_s: i64,
+    /// Time of the last send of this request, or of its last answer.
+    pub updated_wall_s: i64,
+}
+
+/// One lease with the evidence that the daemon acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeLeaseRecord {
+    pub lease_id: String,
+    pub profile_id: String,
+    pub owner_id: String,
+    pub lane: String,
+    pub accelerator: String,
+    pub state: LeaseState,
+    pub rate_max_mcu_h: MilliCu,
+    pub reserved_mcu: MilliCu,
+    pub ttl_s: Seconds,
+    pub tail_s: Seconds,
+    pub created_wall_s: i64,
+    pub release_confirmed_wall_s: Option<i64>,
+    pub job_label: String,
+    pub verified_subject_id: Option<String>,
+    pub hardware_key: String,
+    pub workload: WorkloadProfile,
+    pub sleep_policy: SleepPolicy,
+    pub deadline_wall_s: Option<i64>,
+    pub deadline_monotonic_ns: Option<u64>,
+    pub stop_requested_wall_s: Option<i64>,
+    pub approval_id: Option<String>,
+    /// Set only after the provider showed the runtime.
+    pub runtime_id: Option<String>,
+    pub image_version: Option<String>,
+    pub quarantined: bool,
+    pub create: Option<CreateOperation>,
+    pub runtime_first_seen_wall_s: Option<i64>,
+    pub absent_confirmations: u32,
+    pub last_absent_check_wall_s: Option<i64>,
+}
+
+impl RuntimeLeaseRecord {
+    /// `runtimes/{id}` of the runtime that the create request names.
+    pub fn runtime_name(&self) -> Option<String> {
+        self.create
+            .as_ref()
+            .map(|create| format!("runtimes/{}", create.runtime_id))
+    }
+
+    /// A create request left the Mac and no sighting or refusal settled it. A late create can
+    /// still produce a runtime, so absence alone does not release the lease.
+    pub fn create_unresolved(&self) -> bool {
+        self.runtime_id.is_none()
+            && self.create.as_ref().is_some_and(|create| {
+                matches!(
+                    create.state,
+                    ProviderOperationState::Sent
+                        | ProviderOperationState::Accepted
+                        | ProviderOperationState::Ambiguous
+                )
+            })
+    }
+
+    /// The quiet period passed and the absence was seen twice, the second time after it.
+    pub fn ready_for_absent_confirmation(&self, now_wall_s: i64) -> bool {
+        self.create_unresolved()
+            && self.create.as_ref().is_some_and(|create| {
+                let quiet_end = create.updated_wall_s + OPERATOR_QUIET_PERIOD_S;
+                create.state == ProviderOperationState::Ambiguous
+                    && now_wall_s >= quiet_end
+                    && self.absent_confirmations >= 2
+                    && self
+                        .last_absent_check_wall_s
+                        .is_some_and(|at| at >= quiet_end)
+            })
+    }
+}
+
+/// What the daemon learned from the direct answer to a create request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateResolution {
+    /// The provider took the request, or already holds a runtime with this ID.
+    Accepted { operation_name: Option<String> },
+    /// No answer proves that nothing was created, and none proves that something was.
+    Ambiguous { http_status: Option<u16> },
+}
+
+/// A runtime as the provider showed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedRuntime {
+    pub runtime_id: String,
+    pub hardware_key: String,
+    pub image_version: Option<String>,
+    pub wall_s: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsentCheck {
+    pub confirmations: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StopRecord {
+    /// Every lease that the stop applies to.
+    pub affected: Vec<String>,
+    /// The subset that never had a runtime and is now `VOIDED`.
+    pub voided: Vec<String>,
+    pub outbox_ids: Vec<i64>,
+}
+
+/// One queued stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopEffect {
+    pub outbox_id: i64,
+    pub lease_id: String,
+    pub effect_kind: String,
+    pub status: String,
+    pub attempts: u32,
+    pub consecutive_failures: u32,
+    pub created_wall_s: i64,
+}
+
+/// Evidence that a release confirmation rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseEvidence {
+    /// The direct read found nothing and the complete inventory omits the name.
+    VerifiedAbsent,
+}
+
+/// One approval as the ledger holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub kind: ApprovalKind,
+    pub profile_id: String,
+    pub verified_subject_id: String,
+    pub owner_id: String,
+    pub hardware_key: String,
+    pub workload: WorkloadProfile,
+    pub sleep_policy: SleepPolicy,
+    pub diagnostic_sha256: Option<String>,
+    pub max_ttl_s: Seconds,
+    pub max_reservation_mcu: MilliCu,
+    pub expires_wall_s: i64,
+    pub consumed_by_lease_id: Option<String>,
+    pub revoked_wall_s: Option<i64>,
+}
+
+const STOP_EFFECT_KINDS: &str = "('UNASSIGN_RUNTIME', 'EMERGENCY_KILL', 'STOP_RUNTIME')";
+
+fn workload_from_str(text: &str) -> Result<WorkloadProfile, StoreError> {
+    Ok(match text {
+        "INTERACTIVE_COMPUTE" => WorkloadProfile::InteractiveCompute,
+        "SUPERVISED_EXECUTION" => WorkloadProfile::SupervisedExecution,
+        "UNATTENDED_EXECUTION" => WorkloadProfile::UnattendedExecution,
+        "EXTERNAL_STORAGE" => WorkloadProfile::ExternalStorage,
+        "AGENT_EXECUTION" => WorkloadProfile::AgentExecution,
+        "CALIBRATION" => WorkloadProfile::Calibration,
+        other => return Err(StoreError::Domain(format!("unknown workload {other}"))),
+    })
+}
+
+fn sleep_policy_from_str(text: &str) -> Result<SleepPolicy, StoreError> {
+    match text {
+        "STOP_ON_SLEEP" => Ok(SleepPolicy::StopOnSleep),
+        "KEEP_RUNNING" => Ok(SleepPolicy::KeepRunning),
+        other => Err(StoreError::Domain(format!("unknown sleep policy {other}"))),
+    }
+}
+
+fn op_state_from_str(text: &str) -> Result<ProviderOperationState, StoreError> {
+    use ProviderOperationState as S;
+    [
+        S::Intent,
+        S::Sent,
+        S::Accepted,
+        S::Succeeded,
+        S::Failed,
+        S::Ambiguous,
+    ]
+    .into_iter()
+    .find(|state| op_state_str(*state) == text)
+    .ok_or_else(|| StoreError::Domain(format!("unknown operation state {text}")))
+}
+
+struct RawLease {
+    record: RuntimeLeaseRecord,
+    state: String,
+    workload: String,
+    sleep_policy: String,
+    create_state: Option<String>,
+}
+
+/// Leases that are not terminal, or one lease by ID in any state.
+pub(crate) fn read_runtime_leases(
+    conn: &Connection,
+    lease_id: Option<&str>,
+) -> Result<Vec<RuntimeLeaseRecord>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT l.lease_id, l.profile_id, l.owner_id, l.lane, l.accelerator, l.state,
+                l.rate_max_mcu_h, l.reserved_mcu, l.ttl_s, l.tail_s, l.created_wall_s,
+                l.release_confirmed_wall_s, l.job_label, l.verified_subject_id, l.hardware_key,
+                l.workload_profile, l.sleep_policy, l.deadline_wall_s, l.deadline_monotonic_ns,
+                l.stop_requested_wall_s, l.approval_id, l.runtime_id, l.image_version,
+                l.quarantined, c.request_id, c.runtime_id, c.operation_name, c.state,
+                c.definite_non_creating_refusal, c.http_status, c.created_wall_s,
+                c.updated_wall_s, r.first_seen_wall_s, r.absent_confirmations,
+                r.last_absent_check_wall_s
+         FROM leases l
+         LEFT JOIN provider_operations c ON c.op_id = (
+             SELECT MAX(op_id) FROM provider_operations
+             WHERE lease_id = l.lease_id AND op_kind = 'CREATE')
+         LEFT JOIN runtimes r ON r.runtime_id = c.runtime_id
+         WHERE CASE WHEN ?1 IS NULL THEN l.state NOT IN ('RELEASED','VOIDED')
+                    ELSE l.lease_id = ?1 END
+         ORDER BY l.profile_id, l.lane, l.created_wall_s, l.lease_id",
+    )?;
+    let rows = stmt.query_map(params![lease_id], |r| {
+        let request_id: Option<String> = r.get(24)?;
+        let create = match request_id {
+            Some(request_id) => Some(CreateOperation {
+                request_id,
+                runtime_id: r.get(25)?,
+                operation_name: r.get(26)?,
+                state: ProviderOperationState::Intent,
+                definite_non_creating_refusal: r.get(28)?,
+                http_status: r.get(29)?,
+                created_wall_s: r.get(30)?,
+                updated_wall_s: r.get(31)?,
+            }),
+            None => None,
+        };
+        Ok(RawLease {
+            state: r.get(5)?,
+            workload: r.get(15)?,
+            sleep_policy: r.get(16)?,
+            create_state: r.get(27)?,
+            record: RuntimeLeaseRecord {
+                lease_id: r.get(0)?,
+                profile_id: r.get(1)?,
+                owner_id: r.get(2)?,
+                lane: r.get(3)?,
+                accelerator: r.get(4)?,
+                state: LeaseState::Unknown,
+                rate_max_mcu_h: MilliCu(r.get(6)?),
+                reserved_mcu: MilliCu(r.get(7)?),
+                ttl_s: Seconds(r.get::<_, i64>(8)?.max(0) as u64),
+                tail_s: Seconds(r.get::<_, i64>(9)?.max(0) as u64),
+                created_wall_s: r.get(10)?,
+                release_confirmed_wall_s: r.get(11)?,
+                job_label: r.get(12)?,
+                verified_subject_id: r.get(13)?,
+                hardware_key: r.get(14)?,
+                workload: WorkloadProfile::InteractiveCompute,
+                sleep_policy: SleepPolicy::StopOnSleep,
+                deadline_wall_s: r.get(17)?,
+                deadline_monotonic_ns: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+                stop_requested_wall_s: r.get(19)?,
+                approval_id: r.get(20)?,
+                runtime_id: r.get(21)?,
+                image_version: r.get(22)?,
+                quarantined: r.get(23)?,
+                create,
+                runtime_first_seen_wall_s: r.get(32)?,
+                absent_confirmations: r.get::<_, Option<u32>>(33)?.unwrap_or(0),
+                last_absent_check_wall_s: r.get(34)?,
+            },
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row?;
+        let mut record = raw.record;
+        record.state = LeaseState::parse(&raw.state)
+            .ok_or_else(|| StoreError::Domain(format!("invalid state: {}", raw.state)))?;
+        record.workload = workload_from_str(&raw.workload)?;
+        record.sleep_policy = sleep_policy_from_str(&raw.sleep_policy)?;
+        if let (Some(create), Some(state)) = (record.create.as_mut(), raw.create_state) {
+            create.state = op_state_from_str(&state)?;
+        }
+        out.push(record);
+    }
+    Ok(out)
+}
+
+fn lease_in(conn: &Connection, lease_id: &str) -> Result<RuntimeLeaseRecord, StoreError> {
+    read_runtime_leases(conn, Some(lease_id))?
+        .pop()
+        .ok_or_else(|| StoreError::LeaseNotFound(lease_id.to_string()))
+}
+
+/// Queued stops that are not acknowledged.
+pub(crate) fn stop_effects_in(conn: &Connection) -> Result<Vec<StopEffect>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT outbox_id, lease_id, effect_kind, status, attempts, payload_json, created_wall_s
+         FROM effect_outbox
+         WHERE effect_kind IN {STOP_EFFECT_KINDS} AND status <> 'ACKED'
+         ORDER BY outbox_id ASC"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        let payload: String = r.get(5)?;
+        let consecutive_failures = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("consecutive_failures")?.as_u64())
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        Ok(StopEffect {
+            outbox_id: r.get(0)?,
+            lease_id: r.get(1)?,
+            effect_kind: r.get(2)?,
+            status: r.get(3)?,
+            attempts: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
+            consecutive_failures,
+            created_wall_s: r.get(6)?,
+        })
+    })?;
+    rows.collect::<Result<_, _>>().map_err(StoreError::from)
+}
+
+fn approval_in(conn: &Connection, approval_id: &str) -> Result<Option<ApprovalRecord>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT kind, profile_id, verified_subject_id, owner_id, hardware_key,
+                    workload_profile, sleep_policy, diagnostic_sha256, max_ttl_s,
+                    max_reservation_mcu, expires_wall_s, consumed_by_lease_id, revoked_wall_s
+             FROM approvals WHERE approval_id = ?1",
+            params![approval_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    ApprovalRecord {
+                        approval_id: approval_id.to_string(),
+                        kind: ApprovalKind::Runtime,
+                        profile_id: r.get(1)?,
+                        verified_subject_id: r.get(2)?,
+                        owner_id: r.get(3)?,
+                        hardware_key: r.get(4)?,
+                        workload: WorkloadProfile::InteractiveCompute,
+                        sleep_policy: SleepPolicy::StopOnSleep,
+                        diagnostic_sha256: r.get(7)?,
+                        max_ttl_s: Seconds(r.get::<_, i64>(8)?.max(0) as u64),
+                        max_reservation_mcu: MilliCu(r.get(9)?),
+                        expires_wall_s: r.get(10)?,
+                        consumed_by_lease_id: r.get(11)?,
+                        revoked_wall_s: r.get(12)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(kind, workload, sleep, mut record)| {
+        record.kind = if kind == "CALIBRATION" {
+            ApprovalKind::Calibration
+        } else {
+            ApprovalKind::Runtime
+        };
+        record.workload = workload_from_str(&workload)?;
+        record.sleep_policy = sleep_policy_from_str(&sleep)?;
+        Ok(record)
+    })
+    .transpose()
+}
+
+/// Consume the calibration approval of a lease, if it has one that is still open. A runtime can
+/// exist from here on, so the person must approve again for a new run.
+fn consume_calibration_in(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE approvals SET consumed_by_lease_id = ?1, consumed_wall_s = ?2
+         WHERE approval_id = (SELECT approval_id FROM leases WHERE lease_id = ?1)
+           AND kind = 'CALIBRATION'
+           AND consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL",
+        params![lease_id, wall_s],
+    )?;
+    Ok(())
+}
+
+fn ack_effects_in(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    kinds: &str,
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?2
+             WHERE lease_id = ?1 AND effect_kind IN {kinds} AND status <> 'ACKED'"
+        ),
+        params![lease_id, wall_s],
+    )?;
+    Ok(())
+}
+
+/// `RELEASE_CONFIRMED` then `SETTLING`, with the cooldown start of the account.
+fn release_in(tx: &Transaction<'_>, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE leases SET state = 'RELEASE_CONFIRMED',
+                release_confirmed_wall_s = MAX(?2, created_wall_s)
+         WHERE lease_id = ?1",
+        params![lease_id, wall_s],
+    )?;
+    tx.execute(
+        "UPDATE leases SET state = 'SETTLING' WHERE lease_id = ?1",
+        params![lease_id],
+    )?;
+    let profile_id: String = tx.query_row(
+        "SELECT profile_id FROM leases WHERE lease_id = ?1",
+        params![lease_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE account_ledger_state
+         SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?2)
+         WHERE profile_id = ?1",
+        params![profile_id, wall_s],
+    )?;
+    if profile_id == ultra_contract::DEFAULT_PROFILE_ID {
+        tx.execute(
+            "UPDATE ledger_state
+             SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1)
+             WHERE id = 1",
+            params![wall_s],
+        )?;
+    }
+    ack_effects_in(
+        tx,
+        lease_id,
+        "('START_RUNTIME', 'RECONCILE_RUNTIME')",
+        wall_s,
+    )?;
+    ack_effects_in(tx, lease_id, STOP_EFFECT_KINDS, wall_s)
+}
+
+impl LedgerWriter {
+    pub fn runtime_leases(&self) -> Result<Vec<RuntimeLeaseRecord>, StoreError> {
+        read_runtime_leases(&self.conn, None)
+    }
+
+    pub fn runtime_lease(&self, lease_id: &str) -> Result<RuntimeLeaseRecord, StoreError> {
+        lease_in(&self.conn, lease_id)
+    }
+
+    pub fn pending_stop_effects(&self) -> Result<Vec<StopEffect>, StoreError> {
+        stop_effects_in(&self.conn)
+    }
+
+    pub fn approval_record(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, StoreError> {
+        approval_in(&self.conn, approval_id)
+    }
+
+    /// Append one audit event on its own.
+    pub fn record_audit(
+        &mut self,
+        severity: AuditSeverity,
+        summary: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
             .conn
-            .prepare_cached(
-                "SELECT status, policy_rev, expires_wall_s, COALESCE(evidence_hash, '')
-                 FROM account_gate_audit_seq
-                 WHERE profile_id = ?1 AND gate_id = ?2 AND verified_subject_id = ?3
-                   AND source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
-                   AND (?4 IS NULL OR hardware_key = ?4)
-                   AND (?5 IS NULL OR image_version = ?5)
-                 ORDER BY seq DESC LIMIT 1",
-            )?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        append_audit_event(&tx, wall_s, severity.as_str(), summary)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Evaluate a runtime request against the live ledger and, on success, hold its reservation
+    /// and queue its start, all in one transaction.
+    pub fn admit_runtime_lease(
+        &mut self,
+        policy: &AdmissionPolicy,
+        request: &RuntimeAdmissionRequest,
+    ) -> Result<RuntimeAdmissionOutcome, StoreError> {
+        let spec = HardwareSpecKey::parse_canonical(&request.hardware_key).ok_or_else(|| {
+            StoreError::Domain(format!("invalid hardware key: {}", request.hardware_key))
+        })?;
+        let workload = workload_str(request.workload)?;
+        let calibration = request.workload == WorkloadProfile::Calibration;
+        if request.idempotency_key.is_empty() || request.lease_id.is_empty() {
+            return Err(StoreError::Domain(
+                "a lease request needs an idempotency key and a lease ID".into(),
+            ));
+        }
+        let ttl = i64::try_from(request.ttl_s.0)
+            .map_err(|_| StoreError::Domain("lease TTL is out of range".into()))?;
+        let now = request.now_wall_s;
+        let key = format!("admit:{}", request.idempotency_key);
+        let command = serde_json::to_string(&(
+            &request.profile_id,
+            &request.owner_id,
+            &request.hardware_key,
+            workload,
+            sleep_policy_str(request.sleep_policy),
+            request.ttl_s,
+            request.tail_s,
+            &request.job_label,
+            &request.approval_id,
+            &request.diagnostic_sha256,
+        ))?;
+        let command_sha256 = hex::encode(Sha256::digest(command.as_bytes()));
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let replay: Option<(String, String)> = tx
             .query_row(
-                params![profile_id, gate_id, expected_subject_id, hardware, image],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
+                "SELECT command_sha256, response_json FROM idempotency_keys
+                 WHERE idempotency_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(latest.is_some_and(|(status, policy_rev, expires, hash)| {
-            status == GateStatus::Pass.as_str()
-                && policy_rev == i64::from(current_policy_rev)
-                && !expires.is_some_and(|at| now_wall_s >= at)
-                && !hash.is_empty()
-        }))
+        if let Some((sha, response)) = replay {
+            if sha != command_sha256 {
+                return Err(StoreError::IdempotencyConflict(key));
+            }
+            let (lease_id, decision): (String, RuntimeAdmissionDecision) =
+                serde_json::from_str(&response)?;
+            return Ok(RuntimeAdmissionOutcome {
+                lease_id: Some(lease_id),
+                decision,
+            });
+        }
+
+        let (enabled, subject): (bool, Option<String>) = tx
+            .query_row(
+                "SELECT enabled, verified_subject_id FROM accounts WHERE profile_id = ?1",
+                params![request.profile_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::Domain(format!("Unknown account profile: {}", request.profile_id))
+            })?;
+        if !enabled {
+            return Err(StoreError::Domain(format!(
+                "account {} is disabled",
+                request.profile_id
+            )));
+        }
+        let subject_text = subject.clone().unwrap_or_default();
+
+        let (global_reconciliation, cap_scope): (bool, String) = tx.query_row(
+            "SELECT reconciliation_pending, cap_scope FROM ledger_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (expiring, tranche_age, unsettled, account_reconciliation, last_release): (
+            i64,
+            i64,
+            i64,
+            bool,
+            Option<i64>,
+        ) = tx.query_row(
+            "SELECT expiring_tranche_mcu, oldest_tranche_age_days,
+                    unsettled_delayed_charges_mcu, reconciliation_pending,
+                    last_release_confirmed_wall_s
+             FROM account_ledger_state WHERE profile_id = ?1",
+            params![request.profile_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+
+        let reading = verified_reading_in(
+            &tx,
+            &request.profile_id,
+            &subject_text,
+            now,
+            policy.max_balance_age_s.0,
+        )?;
+        let reliability = reliability_in(
+            &tx,
+            &request.profile_id,
+            &subject_text,
+            now,
+            RELIABILITY_WINDOW_S,
+        )?;
+        let reliable = reliability.successes >= 1
+            && u64::from(reliability.successes) * 5 >= u64::from(reliability.checks) * 4;
+
+        let catalog: Option<(bool, bool, Option<i64>)> = tx
+            .query_row(
+                "SELECT eligible, allocatable, calibrated_rate_mcu_h FROM hardware_catalog
+                 WHERE hardware_key = ?1",
+                params![request.hardware_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let reservation_rate = if calibration {
+            // A calibration reserves the whole cap, because its rate is not known.
+            if catalog.is_some_and(|(eligible, ..)| eligible) {
+                policy.max_combined_rate_mcu_h
+            } else {
+                MilliCu::ZERO
+            }
+        } else {
+            match catalog {
+                Some((_, true, Some(rate))) => MilliCu(rate),
+                _ => MilliCu::ZERO,
+            }
+        };
+
+        let mut leases = Vec::new();
+        for lease in read_runtime_leases(&tx, None)? {
+            let lane = LaneKind::parse(&lease.lane)
+                .ok_or_else(|| StoreError::Domain(format!("invalid lane: {}", lease.lane)))?;
+            let hardware_key =
+                HardwareSpecKey::parse_canonical(&lease.hardware_key).ok_or_else(|| {
+                    StoreError::Domain(format!("invalid hardware key: {}", lease.hardware_key))
+                })?;
+            leases.push(RuntimeLeaseSummary {
+                lease_id: lease.lease_id,
+                verified_subject_id: lease.verified_subject_id,
+                lane,
+                hardware_key,
+                state: lease.state,
+                rate_max_mcu_h: lease.rate_max_mcu_h,
+                reserved_mcu: lease.reserved_mcu,
+                release_confirmed_wall_s: lease.release_confirmed_wall_s,
+            });
+        }
+
+        let gate = |gate_id: &str| {
+            gate_current_in(
+                &tx,
+                &request.profile_id,
+                gate_id,
+                &subject_text,
+                Some(&request.hardware_key),
+                None,
+                GATE_POLICY_REV,
+                now,
+            )
+        };
+        let gates_g1_g3_passed = gate("G1")? && gate("G2")? && gate("G3")?;
+        let mut workload_gates_current = true;
+        for gate_id in request.workload.pre_create_gates() {
+            workload_gates_current &= gate(gate_id)?;
+        }
+        // A storage job that outlives one signed credential also needs the G6 renewal proof.
+        if request.workload == WorkloadProfile::ExternalStorage && request.ttl_s.0 > 3_600 {
+            workload_gates_current &= gate("G6")?;
+        }
+
+        let approval = match &request.approval_id {
+            Some(id) => Some(
+                approval_in(&tx, id)?
+                    .ok_or_else(|| StoreError::Domain(format!("unknown approval {id}")))?,
+            ),
+            None => None,
+        };
+        let open_approval = approval
+            .as_ref()
+            .filter(|a| a.consumed_by_lease_id.is_none() && a.revoked_wall_s.is_none());
+        let calibration_approval = open_approval
+            .filter(|a| a.kind == ApprovalKind::Calibration)
+            .filter(|a| {
+                a.profile_id == request.profile_id && a.sleep_policy == request.sleep_policy
+            })
+            .and_then(|a| {
+                Some(CalibrationApprovalSpec {
+                    approval_id: a.approval_id.clone(),
+                    verified_subject_id: a.verified_subject_id.clone(),
+                    owner_id: a.owner_id.clone(),
+                    hardware_key: HardwareSpecKey::parse_canonical(&a.hardware_key)?,
+                    diagnostic_sha256: a.diagnostic_sha256.clone()?,
+                    max_ttl_s: a.max_ttl_s,
+                    max_reservation_mcu: a.max_reservation_mcu,
+                    expires_wall_s: a.expires_wall_s,
+                })
+            });
+
+        let period = budget_period_utc(now);
+        let subject_remaining = match &subject {
+            Some(subject) => subject_early_remaining_in(&tx, subject, &period)?,
+            None => MilliCu::ZERO,
+        };
+        let input = RuntimeAdmissionInput {
+            now_wall_s: now,
+            observed_balance_mcu: reading.map_or(MilliCu::ZERO, |r| r.balance_mcu),
+            balance_observed_wall_s: reading.map_or(0, |r| r.checked_wall_s),
+            expiring_tranche_mcu: MilliCu(expiring),
+            oldest_fifo_tranche_age_days: u16::try_from(tranche_age).unwrap_or(u16::MAX),
+            unsettled_delayed_charges_mcu: MilliCu(unsettled),
+            active_leases: leases,
+            last_release_confirmed_wall_s: last_release,
+            reconciliation_pending: global_reconciliation || account_reconciliation,
+            cap_scope: if cap_scope == "PER_VERIFIED_SUBJECT" {
+                CapScope::PerVerifiedSubject
+            } else {
+                CapScope::Global
+            },
+            verified_subject_id: subject.clone(),
+            owner_id: request.owner_id.clone(),
+            hardware_key: spec.clone(),
+            workload: request.workload,
+            reservation_rate_mcu_h: reservation_rate,
+            proposed_ttl_s: request.ttl_s,
+            requested_tail_s: request.tail_s,
+            latest_check_succeeded: reading.is_some(),
+            runtimes_listed_count: reading.and_then(|r| r.runtimes_listed_count),
+            active_assignments: reading.map_or(0, |r| r.active_assignments),
+            live_rate_mcu_h: reading.map_or(MilliCu::ZERO, |r| r.rate_mcu_h),
+            check_reliability_ok: reliable,
+            owner_remaining_mcu: owner_remaining_in(&tx, &request.owner_id, &period)?,
+            subject_early_remaining_mcu: subject_remaining,
+            gates_g1_g3_passed,
+            workload_gates_current,
+            calibration_approval,
+            diagnostic_sha256: request.diagnostic_sha256.clone(),
+        };
+
+        let mut decision = if calibration {
+            evaluate_calibration(policy, &input)
+        } else {
+            evaluate_runtime_admission(policy, &input)
+        };
+        if calibration {
+            if request.ttl_s.0 > CALIBRATION_MAX_TTL_S {
+                decision
+                    .reasons
+                    .push(AdmissionBlockReason::CalibrationTtlExceeded {
+                        ttl_s: request.ttl_s,
+                        max_ttl_s: Seconds(CALIBRATION_MAX_TTL_S),
+                    });
+            }
+            if decision.proposed_reserved_mcu.0 > CALIBRATION_MAX_RESERVATION_MCU {
+                decision
+                    .reasons
+                    .push(AdmissionBlockReason::CalibrationReservationExceeded {
+                        needed_mcu: decision.proposed_reserved_mcu,
+                        max_mcu: MilliCu(CALIBRATION_MAX_RESERVATION_MCU),
+                    });
+            }
+            // One approval serves one open lease at a time.
+            if let Some(id) = &request.approval_id {
+                let in_use: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases
+                     WHERE approval_id = ?1 AND state NOT IN ('RELEASED','VOIDED'))",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if in_use {
+                    decision
+                        .reasons
+                        .push(AdmissionBlockReason::CalibrationApprovalMismatch {
+                            field: "concurrent_use".into(),
+                        });
+                }
+            }
+        }
+        decision.allowed = decision.reasons.is_empty();
+
+        if !decision.allowed {
+            append_audit_event(
+                &tx,
+                now,
+                "WARN",
+                &format!(
+                    "Admission REJECTED for {} on {} ({}): {:?}",
+                    request.owner_id, request.profile_id, request.hardware_key, decision.reasons
+                ),
+            )?;
+            tx.commit()?;
+            return Ok(RuntimeAdmissionOutcome {
+                lease_id: None,
+                decision,
+            });
+        }
+
+        // A production lease needs the person's approval, bound to exactly these values.
+        if !calibration {
+            let approval = approval
+                .as_ref()
+                .ok_or_else(|| StoreError::Domain("a runtime needs a one-time approval".into()))?;
+            let mismatches = [
+                ("kind", approval.kind != ApprovalKind::Runtime),
+                ("consumed_or_revoked", open_approval.is_none()),
+                ("expired", now >= approval.expires_wall_s),
+                ("profile_id", approval.profile_id != request.profile_id),
+                (
+                    "verified_subject_id",
+                    Some(&approval.verified_subject_id) != subject.as_ref(),
+                ),
+                ("owner_id", approval.owner_id != request.owner_id),
+                (
+                    "hardware_key",
+                    approval.hardware_key != request.hardware_key,
+                ),
+                ("workload_profile", approval.workload != request.workload),
+                (
+                    "sleep_policy",
+                    approval.sleep_policy != request.sleep_policy,
+                ),
+                ("max_ttl_s", request.ttl_s > approval.max_ttl_s),
+                (
+                    "max_reservation_mcu",
+                    decision.proposed_reserved_mcu > approval.max_reservation_mcu,
+                ),
+            ];
+            if let Some((field, _)) = mismatches.iter().find(|(_, wrong)| *wrong) {
+                return Err(StoreError::Domain(format!(
+                    "the request does not match approval {}: {field}",
+                    approval.approval_id
+                )));
+            }
+        }
+
+        let lane = spec
+            .infer_lane()
+            .ok_or_else(|| StoreError::Domain("hardware has no lane".into()))?;
+        // A key that v3 cannot name keeps its whole text, so that v3 never shows it as a known
+        // accelerator.
+        let accelerator: String = spec.to_accelerator().map_or_else(
+            || request.hardware_key.chars().take(64).collect(),
+            |known| known.short_name().to_string(),
+        );
+        let deadline_wall = now.saturating_add(ttl);
+        let deadline_monotonic = i64::try_from(
+            request
+                .now_monotonic_ns
+                .saturating_add(request.ttl_s.0.saturating_mul(1_000_000_000)),
+        )
+        .unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO leases(
+                lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h,
+                ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+                verified_subject_id, hardware_key, workload_profile, sleep_policy,
+                deadline_wall_s, deadline_monotonic_ns, approval_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19)",
+            params![
+                request.lease_id,
+                request.idempotency_key,
+                request.owner_id,
+                lane.as_str(),
+                accelerator,
+                reservation_rate.0,
+                ttl,
+                i64::try_from(decision.effective_tail_s.0).unwrap_or(i64::MAX),
+                decision.proposed_reserved_mcu.0,
+                now,
+                request.job_label,
+                request.profile_id,
+                subject,
+                request.hardware_key,
+                workload,
+                sleep_policy_str(request.sleep_policy),
+                deadline_wall,
+                deadline_monotonic,
+                request.approval_id,
+            ],
+        )?;
+        if !calibration && let Some(id) = &request.approval_id {
+            tx.execute(
+                "UPDATE approvals SET consumed_by_lease_id = ?2, consumed_wall_s = ?3
+                 WHERE approval_id = ?1",
+                params![id, request.lease_id, now],
+            )?;
+        }
+        enqueue_effect(
+            &tx,
+            NewOutboxEffect {
+                idempotency_key: &format!("start:{}", request.lease_id),
+                lease_id: &request.lease_id,
+                effect_kind: "START_RUNTIME",
+                payload_json: &serde_json::json!({
+                    "lease_id": request.lease_id,
+                    "account_id": request.profile_id,
+                    "hardware_key": request.hardware_key,
+                    "ttl_s": request.ttl_s.0,
+                    "tail_s": decision.effective_tail_s.0,
+                })
+                .to_string(),
+                wall_s: now,
+            },
+        )?;
+        append_audit_event(
+            &tx,
+            now,
+            "INFO",
+            &format!(
+                "Lease {} RESERVED on {} ({}, {} mCU held)",
+                request.lease_id,
+                request.profile_id,
+                request.hardware_key,
+                decision.proposed_reserved_mcu.0
+            ),
+        )?;
+        tx.execute(
+            "INSERT INTO idempotency_keys(idempotency_key, command_sha256, response_json, created_wall_s)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                key,
+                command_sha256,
+                serde_json::to_string(&(&request.lease_id, &decision))?,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(RuntimeAdmissionOutcome {
+            lease_id: Some(request.lease_id.clone()),
+            decision,
+        })
+    }
+
+    /// Make `SENT` durable before the create request leaves the Mac. The intent must exist. A
+    /// stopped lease is refused, and the caller must then send nothing.
+    pub fn begin_create_send(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        let create = lease
+            .create
+            .as_ref()
+            .filter(|c| c.state == ProviderOperationState::Intent)
+            .ok_or_else(|| StoreError::Domain("no unsent create for this lease".into()))?;
+        if lease.stop_requested_wall_s.is_some()
+            || !matches!(lease.state, LeaseState::Reserved | LeaseState::Starting)
+        {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} cannot start: {}",
+                lease.state.as_str()
+            )));
+        }
+        tx.execute(
+            "UPDATE provider_operations SET state = 'SENT', updated_wall_s = ?2
+             WHERE request_id = ?1",
+            params![create.request_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE leases SET state = 'STARTING' WHERE lease_id = ?1",
+            params![lease_id],
+        )?;
+        tx.execute(
+            "UPDATE effect_outbox SET status = 'DISPATCHED', attempts = attempts + 1,
+                    updated_wall_s = ?2
+             WHERE lease_id = ?1 AND effect_kind = 'START_RUNTIME' AND status <> 'ACKED'",
+            params![lease_id, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Lease {lease_id} -> STARTING: create request sent"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Note that an ambiguous create request is about to go out again with the same IDs. The
+    /// quiet period and the absence count start over.
+    pub fn record_create_retry(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        let create = lease
+            .create
+            .as_ref()
+            .filter(|c| c.state == ProviderOperationState::Ambiguous)
+            .ok_or_else(|| StoreError::Domain("no ambiguous create for this lease".into()))?;
+        if lease.stop_requested_wall_s.is_some() {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} is stopped: no create can be sent"
+            )));
+        }
+        tx.execute(
+            "UPDATE provider_operations SET updated_wall_s = ?2 WHERE request_id = ?1",
+            params![create.request_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE runtimes SET absent_confirmations = 0, last_absent_check_wall_s = NULL
+             WHERE runtime_id = ?1",
+            params![create.runtime_id],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "WARN",
+            &format!("Lease {lease_id}: create request sent again with the same IDs"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record an answer that does not refuse the create. A calibration approval is used up here.
+    ///
+    /// A `SENT` create that a restart finds is recorded as `Ambiguous` through this method.
+    pub fn record_create_resolution(
+        &mut self,
+        lease_id: &str,
+        resolution: &CreateResolution,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        let create = lease
+            .create
+            .as_ref()
+            .ok_or_else(|| StoreError::Domain("no create for this lease".into()))?;
+        let (state, operation_name, http_status) = match resolution {
+            CreateResolution::Accepted { operation_name } => (
+                ProviderOperationState::Accepted,
+                operation_name.as_deref(),
+                None,
+            ),
+            CreateResolution::Ambiguous { http_status } => {
+                (ProviderOperationState::Ambiguous, None, *http_status)
+            }
+        };
+        // A sighting can have settled the create first. That evidence is stronger.
+        if create.state != ProviderOperationState::Succeeded {
+            tx.execute(
+                "UPDATE provider_operations SET state = ?2,
+                        operation_name = COALESCE(?3, operation_name),
+                        http_status = COALESCE(?4, http_status), updated_wall_s = ?5
+                 WHERE request_id = ?1",
+                params![
+                    create.request_id,
+                    op_state_str(state),
+                    operation_name,
+                    http_status,
+                    wall_s
+                ],
+            )?;
+        }
+        consume_calibration_in(&tx, lease_id, wall_s)?;
+        ack_effects_in(&tx, lease_id, "('START_RUNTIME')", wall_s)?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            if state == ProviderOperationState::Ambiguous {
+                "WARN"
+            } else {
+                "INFO"
+            },
+            &format!(
+                "Provider CREATE for lease {lease_id} -> {}",
+                op_state_str(state)
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The direct answer to the create request proves that nothing was created, or the request
+    /// never left the Mac. A calibration approval stays usable.
+    ///
+    /// The lease is `VOIDED`, unless a stop arrived first. A stopped lease keeps its state and
+    /// releases through the stop path. Returns true when the lease is `VOIDED`.
+    pub fn record_create_refusal(
+        &mut self,
+        lease_id: &str,
+        http_status: Option<u16>,
+        wall_s: i64,
+    ) -> Result<bool, StoreError> {
+        if let Some(status) = http_status
+            && (!(400..500).contains(&status) || matches!(status, 408 | 409))
+        {
+            return Err(StoreError::Domain(format!(
+                "HTTP {status} does not prove that nothing was created"
+            )));
+        }
+        let lease = lease_in(&self.conn, lease_id)?;
+        let create = lease
+            .create
+            .clone()
+            .filter(|c| c.state == ProviderOperationState::Sent)
+            .ok_or_else(|| {
+                StoreError::Domain("only the direct answer to a sent create can refuse it".into())
+            })?;
+        if let Some(status) = http_status
+            && lease.stop_requested_wall_s.is_none()
+            && !lease.quarantined
+        {
+            self.mark_operation_definite_refusal_and_void_lease(
+                &create.request_id,
+                status,
+                wall_s,
+            )?;
+            return Ok(true);
+        }
+        // A stopped lease, or a request that never left the Mac.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE provider_operations SET state = 'FAILED', definite_non_creating_refusal = 1,
+                    http_status = ?2, updated_wall_s = ?3
+             WHERE request_id = ?1",
+            params![create.request_id, http_status, wall_s],
+        )?;
+        let (sent, refused) = create_evidence(&tx, lease_id)?;
+        let void = !lease.quarantined && can_transition_to_voided(lease.state, sent, refused);
+        if void {
+            tx.execute(
+                "UPDATE leases SET state = 'VOIDED' WHERE lease_id = ?1",
+                params![lease_id],
+            )?;
+        }
+        ack_effects_in(&tx, lease_id, "('START_RUNTIME')", wall_s)?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "WARN",
+            &format!(
+                "Lease {lease_id}: create refused ({}){}",
+                http_status.map_or_else(|| "not sent".into(), |s| format!("HTTP {s}")),
+                if void { " -> VOIDED" } else { "" }
+            ),
+        )?;
+        tx.commit()?;
+        Ok(void)
+    }
+
+    /// The provider showed the runtime of this lease. Bind it, settle the create and use up a
+    /// calibration approval.
+    pub fn record_runtime_observed(
+        &mut self,
+        lease_id: &str,
+        observed: &ObservedRuntime,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        let create = lease
+            .create
+            .as_ref()
+            .filter(|c| c.runtime_id == observed.runtime_id)
+            .ok_or_else(|| {
+                StoreError::Domain(format!(
+                    "runtime {} is not the one that lease {lease_id} asked for",
+                    observed.runtime_id
+                ))
+            })?;
+        if create.state == ProviderOperationState::Intent {
+            return Err(StoreError::Domain(
+                "the create request was never sent".into(),
+            ));
+        }
+        let subject = lease
+            .verified_subject_id
+            .as_deref()
+            .ok_or_else(|| StoreError::Domain("the lease has no verified subject".into()))?;
+        let stopped = lease.stop_requested_wall_s.is_some();
+        let image = observed.image_version.as_deref().filter(|v| !v.is_empty());
+        tx.execute(
+            "INSERT INTO runtimes(
+                runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
+                hardware_key, image_version, state, first_seen_wall_s, last_seen_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, 'runtimes/' || ?1, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(runtime_id) DO UPDATE SET
+                lease_id = excluded.lease_id,
+                hardware_key = excluded.hardware_key,
+                image_version = COALESCE(excluded.image_version, image_version),
+                state = excluded.state,
+                -- A row that only held absence checks starts its life at the first sighting.
+                first_seen_wall_s = CASE WHEN ?9 THEN first_seen_wall_s
+                                         ELSE excluded.first_seen_wall_s END,
+                last_seen_wall_s = excluded.last_seen_wall_s,
+                absent_confirmations = 0,
+                last_absent_check_wall_s = NULL",
+            params![
+                observed.runtime_id,
+                lease_id,
+                lease.profile_id,
+                subject,
+                observed.hardware_key,
+                image,
+                if stopped {
+                    "STOPPING"
+                } else {
+                    "OBSERVED_ACTIVE"
+                },
+                observed.wall_s,
+                lease.runtime_id.is_some(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE leases SET runtime_id = ?2, image_version = COALESCE(?3, image_version)
+             WHERE lease_id = ?1",
+            params![lease_id, observed.runtime_id, image],
+        )?;
+        if matches!(
+            create.state,
+            ProviderOperationState::Sent
+                | ProviderOperationState::Accepted
+                | ProviderOperationState::Ambiguous
+        ) {
+            tx.execute(
+                "UPDATE provider_operations SET state = 'SUCCEEDED', updated_wall_s = ?2
+                 WHERE request_id = ?1",
+                params![create.request_id, observed.wall_s],
+            )?;
+        }
+        if lease.state == LeaseState::Reserved && !stopped {
+            tx.execute(
+                "UPDATE leases SET state = 'STARTING' WHERE lease_id = ?1",
+                params![lease_id],
+            )?;
+        }
+        consume_calibration_in(&tx, lease_id, observed.wall_s)?;
+        ack_effects_in(&tx, lease_id, "('START_RUNTIME')", observed.wall_s)?;
+        if lease.runtime_id.is_none() {
+            append_audit_event(
+                &tx,
+                observed.wall_s,
+                "INFO",
+                &format!(
+                    "Lease {lease_id}: runtime observed ({})",
+                    observed.hardware_key
+                ),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The direct read found no runtime and the complete inventory omits its name.
+    pub fn record_runtime_absent_check(
+        &mut self,
+        lease_id: &str,
+        wall_s: i64,
+    ) -> Result<AbsentCheck, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        let create = lease
+            .create
+            .as_ref()
+            .filter(|c| c.state != ProviderOperationState::Intent)
+            .ok_or_else(|| StoreError::Domain("no sent create for this lease".into()))?;
+        let subject = lease
+            .verified_subject_id
+            .as_deref()
+            .ok_or_else(|| StoreError::Domain("the lease has no verified subject".into()))?;
+        tx.execute(
+            "INSERT INTO runtimes(
+                runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
+                hardware_key, state, first_seen_wall_s, last_seen_wall_s,
+                absent_confirmations, last_absent_check_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, 'runtimes/' || ?1, ?5, 'STOPPING', ?6, ?6, 1, ?6)
+             ON CONFLICT(runtime_id) DO UPDATE SET
+                absent_confirmations = absent_confirmations + 1,
+                last_absent_check_wall_s = excluded.last_absent_check_wall_s",
+            params![
+                create.runtime_id,
+                lease_id,
+                lease.profile_id,
+                subject,
+                lease.hardware_key,
+                wall_s,
+            ],
+        )?;
+        let confirmations: u32 = tx.query_row(
+            "SELECT absent_confirmations FROM runtimes WHERE runtime_id = ?1",
+            params![create.runtime_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(AbsentCheck { confirmations })
+    }
+
+    /// Note a runtime of the account that no lease asked for.
+    pub fn record_unowned_runtime(
+        &mut self,
+        profile_id: &str,
+        verified_subject_id: &str,
+        runtime_id: &str,
+        hardware_key: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        require_hex64(verified_subject_id, "verified subject")?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE runtime_id = ?1)",
+            params![runtime_id],
+            |r| r.get(0),
+        )?;
+        if !owned {
+            let inserted = tx.execute(
+                "INSERT INTO runtimes(
+                    runtime_id, profile_id, verified_subject_id, provider_name, hardware_key,
+                    state, first_seen_wall_s, last_seen_wall_s
+                 ) VALUES (?1, ?2, ?3, 'runtimes/' || ?1, ?4, 'UNOWNED_EXTERNAL', ?5, ?5)
+                 ON CONFLICT(runtime_id) DO UPDATE SET last_seen_wall_s = excluded.last_seen_wall_s
+                 ON CONFLICT(provider_name) DO NOTHING",
+                params![
+                    runtime_id,
+                    profile_id,
+                    verified_subject_id,
+                    hardware_key,
+                    wall_s
+                ],
+            )?;
+            if inserted > 0 {
+                tx.execute(
+                    "UPDATE runtimes SET state = 'UNOWNED_EXTERNAL' WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `STARTING` or `UNKNOWN` to `ACTIVE`. The stop latch refuses it.
+    pub fn mark_runtime_active(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        if lease.stop_requested_wall_s.is_some()
+            || lease.runtime_id.is_none()
+            || !matches!(lease.state, LeaseState::Starting | LeaseState::Unknown)
+        {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} in state {} cannot become active",
+                lease.state.as_str()
+            )));
+        }
+        tx.execute(
+            "UPDATE leases SET state = 'ACTIVE' WHERE lease_id = ?1",
+            params![lease_id],
+        )?;
+        ack_effects_in(&tx, lease_id, "('RECONCILE_RUNTIME')", wall_s)?;
+        append_audit_event(&tx, wall_s, "INFO", &format!("Lease {lease_id} -> ACTIVE"))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Latch a stop on these leases and queue their deletion, in one transaction.
+    ///
+    /// A lease whose create request never left the Mac goes to `VOIDED` here. A repeat with the
+    /// same key returns the first result.
+    pub fn record_stop_selected(
+        &mut self,
+        idempotency_key: &str,
+        lease_ids: &[String],
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<StopRecord, StoreError> {
+        self.record_stop(idempotency_key, lease_ids, false, reason, wall_s)
+    }
+
+    /// [`Self::record_stop_selected`] for every lease that is not terminal. `expected_lease_ids`
+    /// must equal that set, so that a lease the person did not see is not stopped by surprise.
+    pub fn record_stop_all_confirmed(
+        &mut self,
+        idempotency_key: &str,
+        expected_lease_ids: &[String],
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<StopRecord, StoreError> {
+        self.record_stop(idempotency_key, expected_lease_ids, true, reason, wall_s)
+    }
+
+    fn record_stop(
+        &mut self,
+        idempotency_key: &str,
+        ids: &[String],
+        all: bool,
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<StopRecord, StoreError> {
+        let mut targets: Vec<String> = ids.to_vec();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() || idempotency_key.is_empty() {
+            return Err(StoreError::Domain("a stop needs a key and a lease".into()));
+        }
+        let key = format!("stop:{idempotency_key}");
+        let command_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&(all, &targets))?));
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let replay: Option<(String, String)> = tx
+            .query_row(
+                "SELECT command_sha256, response_json FROM idempotency_keys
+                 WHERE idempotency_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sha, response)) = replay {
+            if sha != command_sha256 {
+                return Err(StoreError::IdempotencyConflict(key));
+            }
+            return Ok(serde_json::from_str(&response)?);
+        }
+
+        let open = read_runtime_leases(&tx, None)?;
+        let mut open_ids: Vec<&str> = open.iter().map(|l| l.lease_id.as_str()).collect();
+        open_ids.sort_unstable();
+        let matches = if all {
+            open_ids == targets.iter().map(String::as_str).collect::<Vec<_>>()
+        } else {
+            targets.iter().all(|id| open_ids.contains(&id.as_str()))
+        };
+        if !matches {
+            return Err(StoreError::Domain(
+                "Stop targets changed. Review the leases again.".into(),
+            ));
+        }
+
+        let mut record = StopRecord::default();
+        for lease in open.iter().filter(|l| targets.contains(&l.lease_id)) {
+            // The provider already confirmed the release of these.
+            if matches!(
+                lease.state,
+                LeaseState::ReleaseConfirmed | LeaseState::Settling
+            ) {
+                continue;
+            }
+            let lease_id = lease.lease_id.as_str();
+            record.affected.push(lease_id.to_string());
+            tx.execute(
+                "UPDATE leases SET stop_requested_wall_s = COALESCE(stop_requested_wall_s, ?2)
+                 WHERE lease_id = ?1",
+                params![lease_id, wall_s],
+            )?;
+            let (sent, refused) = create_evidence(&tx, lease_id)?;
+            if !lease.quarantined && can_transition_to_voided(lease.state, sent, refused) {
+                tx.execute(
+                    "UPDATE leases SET state = 'VOIDED' WHERE lease_id = ?1",
+                    params![lease_id],
+                )?;
+                close_unsent_start(&tx, lease_id, wall_s)?;
+                // The run never started. The person must approve a new one.
+                tx.execute(
+                    "UPDATE approvals SET revoked_wall_s = ?2
+                     WHERE approval_id = (SELECT approval_id FROM leases WHERE lease_id = ?1)
+                       AND kind = 'CALIBRATION'
+                       AND consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL",
+                    params![lease_id, wall_s],
+                )?;
+                record.voided.push(lease_id.to_string());
+                append_audit_event(
+                    &tx,
+                    wall_s,
+                    "INFO",
+                    &format!("Lease {lease_id} -> VOIDED: stopped before its create was sent"),
+                )?;
+                continue;
+            }
+            tx.execute(
+                "UPDATE leases SET state = 'STOP_REQUESTED'
+                 WHERE lease_id = ?1 AND state IN ('RESERVED','STARTING','ACTIVE','UNKNOWN')",
+                params![lease_id],
+            )?;
+            tx.execute(
+                "UPDATE runtimes SET state = 'STOPPING'
+                 WHERE lease_id = ?1 AND state = 'OBSERVED_ACTIVE'",
+                params![lease_id],
+            )?;
+            let outbox_id = enqueue_effect(
+                &tx,
+                NewOutboxEffect {
+                    idempotency_key: &format!("stop-runtime:{lease_id}"),
+                    lease_id,
+                    effect_kind: "UNASSIGN_RUNTIME",
+                    payload_json: &serde_json::json!({
+                        "lease_id": lease_id,
+                        "reason": reason,
+                        "consecutive_failures": 0,
+                    })
+                    .to_string(),
+                    wall_s,
+                },
+            )?;
+            record.outbox_ids.push(outbox_id);
+        }
+        append_audit_event(
+            &tx,
+            wall_s,
+            "CRITICAL",
+            &format!(
+                "Stop recorded for {} lease(s) ({reason}); {} never started",
+                record.affected.len(),
+                record.voided.len()
+            ),
+        )?;
+        tx.execute(
+            "INSERT INTO idempotency_keys(idempotency_key, command_sha256, response_json, created_wall_s)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, command_sha256, serde_json::to_string(&record)?, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Mark a queued stop as in flight.
+    pub fn begin_stop_attempt(&mut self, outbox_id: i64, wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE effect_outbox SET status = 'DISPATCHED', attempts = attempts + 1,
+                    updated_wall_s = ?2
+             WHERE outbox_id = ?1 AND status <> 'ACKED'",
+            params![outbox_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Close an attempt that did not release the lease. A failure adds to the alert count; an
+    /// attempt that only has to wait resets it.
+    pub fn finish_stop_attempt(
+        &mut self,
+        outbox_id: i64,
+        failed: bool,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE effect_outbox SET
+                status = CASE WHEN ?2 THEN 'FAILED' ELSE 'DISPATCHED' END,
+                payload_json = json_set(payload_json, '$.consecutive_failures',
+                    CASE WHEN ?2
+                         THEN COALESCE(json_extract(payload_json, '$.consecutive_failures'), 0) + 1
+                         ELSE 0 END),
+                updated_wall_s = ?3
+             WHERE outbox_id = ?1 AND status <> 'ACKED'",
+            params![outbox_id, failed, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Acknowledge a queued stop whose lease is already released or void.
+    pub fn close_stop_effect(&mut self, outbox_id: i64, wall_s: i64) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?2
+             WHERE outbox_id = ?1 AND EXISTS(
+                 SELECT 1 FROM leases l WHERE l.lease_id = effect_outbox.lease_id
+                   AND l.state IN ('RELEASE_CONFIRMED','SETTLING','RELEASED','VOIDED'))",
+            params![outbox_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The runtime of a stopped lease is gone. Acknowledge the stop, mark the runtime removed and
+    /// start the settlement cooldown, in one transaction.
+    ///
+    /// Absence is refused while a create request can still produce the runtime.
+    pub fn ack_stop_outbox_and_confirm_release(
+        &mut self,
+        outbox_id: i64,
+        evidence: ReleaseEvidence,
+        wall_s: i64,
+    ) -> Result<String, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_id: String = tx
+            .query_row(
+                &format!(
+                    "SELECT lease_id FROM effect_outbox
+                     WHERE outbox_id = ?1 AND effect_kind IN {STOP_EFFECT_KINDS}"
+                ),
+                params![outbox_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::Domain(format!("no queued stop {outbox_id}")))?;
+        let lease = lease_in(&tx, &lease_id)?;
+        if lease.stop_requested_wall_s.is_none() || lease.quarantined {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} has no stop that can confirm a release"
+            )));
+        }
+        if lease.create_unresolved() {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id}: a late create can still produce a runtime"
+            )));
+        }
+        if matches!(
+            lease.state,
+            LeaseState::ReleaseConfirmed
+                | LeaseState::Settling
+                | LeaseState::Released
+                | LeaseState::Voided
+        ) {
+            ack_effects_in(&tx, &lease_id, STOP_EFFECT_KINDS, wall_s)?;
+            tx.commit()?;
+            return Ok(lease_id);
+        }
+        let ReleaseEvidence::VerifiedAbsent = evidence;
+        tx.execute(
+            "UPDATE runtimes SET state = 'REMOVAL_CONFIRMED', last_absent_check_wall_s = ?2
+             WHERE lease_id = ?1",
+            params![lease_id, wall_s],
+        )?;
+        consume_calibration_in(&tx, &lease_id, wall_s)?;
+        release_in(&tx, &lease_id, wall_s)?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Lease {lease_id}: removal confirmed; settlement cooldown started"),
+        )?;
+        tx.commit()?;
+        Ok(lease_id)
+    }
+
+    /// The person confirms that a create with an unknown result made no runtime.
+    ///
+    /// The lease does not become `VOIDED`: it goes through the cooldown and settlement, so that a
+    /// charge still shows up.
+    pub fn confirm_ambiguous_absent(
+        &mut self,
+        lease_id: &str,
+        note: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        if !lease.ready_for_absent_confirmation(wall_s) {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} is not ready: it needs an ambiguous create, \
+                 {OPERATOR_QUIET_PERIOD_S} s of quiet and two absence checks"
+            )));
+        }
+        let create = lease
+            .create
+            .as_ref()
+            .ok_or_else(|| StoreError::Domain("no create for this lease".into()))?;
+        tx.execute(
+            "UPDATE provider_operations SET state = 'FAILED', updated_wall_s = ?2
+             WHERE request_id = ?1",
+            params![create.request_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE runtimes SET state = 'REMOVAL_CONFIRMED' WHERE runtime_id = ?1",
+            params![create.runtime_id],
+        )?;
+        consume_calibration_in(&tx, lease_id, wall_s)?;
+        release_in(&tx, lease_id, wall_s)?;
+        // Keep the hold while another lease still needs a person or a provider answer.
+        let unresolved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases
+             WHERE state IN ('UNKNOWN','STOP_REQUESTED')
+                OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')))",
+            [],
+            |r| r.get(0),
+        )?;
+        if !unresolved {
+            tx.execute(
+                "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE account_ledger_state SET reconciliation_pending = 0",
+                [],
+            )?;
+        }
+        append_audit_event(
+            &tx,
+            wall_s,
+            "CRITICAL",
+            &format!("Lease {lease_id}: absence of an ambiguous create confirmed by hand: {note}"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The person closes a held estimate that the balance never showed.
+    pub fn clear_unresolved_hold(
+        &mut self,
+        settlement_id: &str,
+        note: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (owner_id, period, held): (String, String, i64) = tx
+            .query_row(
+                "SELECT owner_id, budget_period, unresolved_mcu FROM settlements
+                 WHERE settlement_id = ?1 AND resolution_branch = 'UNRESOLVED_HOLD'
+                   AND resolved_wall_s IS NULL",
+                params![settlement_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::Domain(format!("no open unresolved hold {settlement_id}"))
+            })?;
+        tx.execute(
+            "UPDATE settlements SET resolved_wall_s = ?2, unresolved_mcu = 0
+             WHERE settlement_id = ?1",
+            params![settlement_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE owner_monthly_usage
+             SET unresolved_mcu = MAX(unresolved_mcu - ?3, 0), updated_wall_s = ?4
+             WHERE budget_period = ?1 AND owner_id = ?2",
+            params![period, owner_id, held, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "CRITICAL",
+            &format!("Unresolved hold {settlement_id} ({held} mCU) closed by hand: {note}"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a local connection to an active runtime. The URL is loopback only: a provider URL
+    /// or token never reaches the ledger.
+    pub fn open_connection(
+        &mut self,
+        lease_id: &str,
+        connection_id: &str,
+        loopback_url: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+            .iter()
+            .any(|prefix| loopback_url.starts_with(prefix));
+        if !loopback || connection_id.is_empty() || loopback_url.contains(['?', '#', '@']) {
+            return Err(StoreError::Domain(
+                "a connection needs an ID and a plain loopback URL".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        if lease.state != LeaseState::Active || lease.stop_requested_wall_s.is_some() {
+            return Err(StoreError::Domain(format!(
+                "lease {lease_id} is not active"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO connections(connection_id, lease_id, loopback_url, created_wall_s)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![connection_id, lease_id, loopback_url, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Close one connection of a lease, or all of them. Returns how many were open.
+    pub fn disconnect_connection(
+        &mut self,
+        lease_id: &str,
+        connection_id: Option<&str>,
+        wall_s: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed = tx.execute(
+            "UPDATE connections SET disconnected_wall_s = ?3
+             WHERE lease_id = ?1 AND (?2 IS NULL OR connection_id = ?2)
+               AND disconnected_wall_s IS NULL",
+            params![lease_id, connection_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(closed)
+    }
+
+    /// Apply one complete runtime specification list. It changes eligibility only, so a
+    /// calibrated rate survives. A specification that the list omits is not eligible.
+    pub fn upsert_hardware_eligibility(
+        &mut self,
+        specs: &[(HardwareSpecKey, bool)],
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let listed: Vec<String> = specs.iter().map(|(key, _)| key.canonical_key()).collect();
+        for ((spec, eligible), key) in specs.iter().zip(&listed) {
+            if HardwareSpecKey::parse_canonical(key).as_ref() != Some(spec) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO hardware_catalog(
+                    hardware_key, variant, accelerator, shape, lane, eligible, updated_wall_s
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(hardware_key) DO UPDATE SET
+                    eligible = excluded.eligible,
+                    allocatable = excluded.eligible AND lane IS NOT NULL
+                        AND calibrated_rate_mcu_h IS NOT NULL
+                        AND rate_observed_wall_s IS NOT NULL,
+                    updated_wall_s = excluded.updated_wall_s",
+                params![
+                    key,
+                    spec.variant,
+                    spec.accelerator,
+                    spec.shape,
+                    spec.infer_lane().map(LaneKind::as_str),
+                    eligible,
+                    wall_s,
+                ],
+            )?;
+        }
+        let known: Vec<String> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT hardware_key FROM hardware_catalog WHERE eligible = 1")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for key in known.iter().filter(|key| !listed.contains(key)) {
+            tx.execute(
+                "UPDATE hardware_catalog SET eligible = 0, allocatable = 0, updated_wall_s = ?2
+                 WHERE hardware_key = ?1",
+                params![key, wall_s],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Store a rate that a measurement run showed.
+    pub fn record_calibrated_rate(
+        &mut self,
+        hardware_key: &str,
+        rate_mcu_h: MilliCu,
+        observed_vram_mb: Option<u64>,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        if rate_mcu_h.0 <= 0 {
+            return Err(StoreError::Domain("a calibrated rate is positive".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE hardware_catalog SET
+                calibrated_rate_mcu_h = ?2,
+                observed_vram_mb = COALESCE(?3, observed_vram_mb),
+                rate_observed_wall_s = ?4,
+                allocatable = eligible AND lane IS NOT NULL,
+                updated_wall_s = ?4
+             WHERE hardware_key = ?1",
+            params![
+                hardware_key,
+                rate_mcu_h.0,
+                observed_vram_mb.and_then(|v| i64::try_from(v).ok()),
+                wall_s
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Domain(format!(
+                "{hardware_key} is not in the hardware catalogue"
+            )));
+        }
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("Calibrated rate of {hardware_key}: {} mCU/h", rate_mcu_h.0),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Successful verified readings of a profile in `[from, to]`, oldest first.
+    pub fn verified_readings(
+        &self,
+        profile_id: &str,
+        expected_subject_id: &str,
+        from_wall_s: i64,
+        to_wall_s: i64,
+    ) -> Result<Vec<VerifiedColabReading>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT checked_wall_s, payload FROM colab_checks
+             WHERE profile_id = ?1 AND account_id = ?2 AND success = 1
+               AND checked_wall_s >= ?3 AND checked_wall_s <= ?4
+             ORDER BY checked_wall_s ASC, seq ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![profile_id, expected_subject_id, from_wall_s, to_wall_s],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (checked_wall_s, payload) = row?;
+            if let Some(reading) =
+                verified_reading_from(&payload, expected_subject_id, checked_wall_s)?
+            {
+                out.push(reading);
+            }
+        }
+        Ok(out)
     }
 }
 

@@ -1,18 +1,26 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::task::JoinHandle;
+use tracing::{Level, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
+use ultra_control::colab::run_ledger_settlement_watcher;
 use ultra_control::collectors::{CollectorConfig, run_telemetry_loop};
 use ultra_control::ipc::serve_unix_ipc;
 use ultra_control::lock::LedgerLock;
+use ultra_control::orchestrator::{ProviderRuntime, run_orchestrator_loop};
 use ultra_control::pwa::{HttpControlState, live_router, mcp_router, pwa_router};
 use ultra_control::reaper::run_reaper_loop;
-use ultra_control::runtime::DaemonHandle;
+use ultra_control::runtime::{DaemonHandle, RuntimeServices};
+use ultra_control::stop_worker::{StopWorker, run_stop_worker};
 use ultra_control::{default_db_path, default_shm_path, default_socket_path};
 use ultra_domain::AdmissionPolicy;
-use ultra_engine::{CockpitEngine, read_host_clock};
+use ultra_engine::{CockpitEngine, HostMacClock, read_host_clock};
 use ultra_store::{LedgerWriter, OpenMode};
 
 /// Process exit code after a shutdown signal. `SIGTERM` while a lease is not released is a
@@ -21,14 +29,57 @@ fn exit_code_for_shutdown(sigterm_received: bool, has_nonterminal_leases: bool) 
     i32::from(sigterm_received && has_nonterminal_leases)
 }
 
+/// Log directives that hold even when `RUST_LOG` is set. `tungstenite` logs a WebSocket URL at
+/// its debug and trace levels, and a runtime proxy URL carries the proxy token.
+const TOKEN_SAFE_DIRECTIVES: [&str; 2] = ["tungstenite=warn", "tokio_tungstenite=warn"];
+
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let mut filter = rust_log
+        .and_then(|text| EnvFilter::try_new(text).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    for directive in TOKEN_SAFE_DIRECTIVES {
+        if let Ok(directive) = directive.parse() {
+            filter = filter.add_directive(directive);
+        }
+    }
+    filter
+}
+
+/// False for a WebSocket library event below `WARN`. A more specific `RUST_LOG` directive, such
+/// as `tungstenite::handshake=trace`, would win over [`TOKEN_SAFE_DIRECTIVES`]; this rule has no
+/// override.
+fn may_log(target: &str, level: Level) -> bool {
+    let websocket = target.starts_with("tungstenite") || target.starts_with("tokio_tungstenite");
+    !websocket || level <= Level::WARN
+}
+
+/// The provider clients, or `None`. With collectors off the daemon never reads a credential.
+fn provider_runtime(collectors: &CollectorConfig) -> Option<Arc<ProviderRuntime>> {
+    if collectors.disabled {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ProviderRuntime::production()
+            .inspect_err(|error| warn!(%error, "runtime control is off"))
+            .ok()
+            .map(Arc::new)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
+    let rust_log = std::env::var("RUST_LOG").ok();
+    tracing_subscriber::registry()
+        .with(log_filter(rust_log.as_deref()))
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            may_log(meta.target(), *meta.level())
+        }))
+        .with(tracing_subscriber::fmt::layer().with_target(false).boxed())
         .init();
 
     let db_path = std::env::var_os("ULTRA_DB_PATH")
@@ -51,7 +102,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let now = read_host_clock();
     let writer = LedgerWriter::open_file(&db_path, OpenMode::CreateOrOpen, now.wall_s)?;
     let engine = CockpitEngine::new(writer, AdmissionPolicy::default());
-    let daemon = DaemonHandle::spawn_with_shm(engine, Some(&shm_path))?;
+    let collector_cfg = CollectorConfig::from_env();
+    let services = RuntimeServices {
+        clock: Arc::new(HostMacClock),
+        provider: provider_runtime(&collector_cfg),
+    };
+    let daemon = DaemonHandle::spawn_runtime(engine, services, Some(&shm_path))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -93,14 +149,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let reaper_handle = tokio::spawn(run_reaper_loop(daemon.clone(), shutdown_rx.clone()));
-    let collector_cfg = CollectorConfig::from_env();
+    // These act only on v4 leases, and they read a credential only when such a lease needs it.
+    // The stop worker also resumes every stop that was in flight when the daemon last ended.
+    let mut runtime_handles: Vec<JoinHandle<()>> = Vec::new();
+    if let Some(worker) = StopWorker::new(daemon.clone())? {
+        runtime_handles.push(tokio::spawn(run_stop_worker(worker, shutdown_rx.clone())));
+        runtime_handles.push(tokio::spawn(run_orchestrator_loop(
+            daemon.clone(),
+            shutdown_rx.clone(),
+        )));
+        runtime_handles.push(tokio::spawn(run_ledger_settlement_watcher(
+            daemon.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
     let telemetry_handle = tokio::spawn(run_telemetry_loop(
         daemon.clone(),
         collector_cfg.clone(),
         daemon.sync_notifier(),
         shutdown_rx.clone(),
     ));
-    // This daemon observes Colab only. Pending runtime commands stay in the ledger.
+    // The v3 socket still refuses runtime changes. IPC v4 takes them over in a later work unit.
     let ipc_sock = sock_path.clone();
     let ipc_daemon = daemon.clone();
     let ipc_rx = shutdown_rx.clone();
@@ -123,8 +192,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ = sigterm.recv() => true,
     };
-    // Every lease state other than RELEASED stays in `active_leases`.
-    let has_nonterminal_leases = !daemon.latest_snapshot().active_leases.is_empty();
+    // Every lease that is not terminal is in `runtime_leases`. `active_leases` omits hardware
+    // that v3 cannot name.
+    let latest = daemon.latest_snapshot_arc();
+    let has_nonterminal_leases =
+        !latest.active_leases.is_empty() || !latest.runtime_leases.is_empty();
     let exit_code = exit_code_for_shutdown(sigterm_received, has_nonterminal_leases);
     info!(
         sigterm_received,
@@ -133,6 +205,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = shutdown_tx.send(true);
     let _ = reaper_handle.await;
+    for handle in runtime_handles {
+        let _ = handle.await;
+    }
     let _ = telemetry_handle.await;
     let _ = ipc_handle.await;
     drop(daemon);
@@ -146,7 +221,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::exit_code_for_shutdown;
+    use super::{Level, exit_code_for_shutdown, log_filter, may_log};
+
+    #[test]
+    fn websocket_libraries_stay_at_warn_whatever_rust_log_says() {
+        for rust_log in [None, Some("trace"), Some("tungstenite=trace,info")] {
+            let text = log_filter(rust_log).to_string();
+            assert!(text.contains("tungstenite=warn"), "{rust_log:?}: {text}");
+            assert!(
+                text.contains("tokio_tungstenite=warn"),
+                "{rust_log:?}: {text}"
+            );
+        }
+        for target in ["tungstenite::handshake::client", "tokio_tungstenite"] {
+            assert!(!may_log(target, Level::DEBUG), "{target}");
+            assert!(!may_log(target, Level::TRACE), "{target}");
+            assert!(!may_log(target, Level::INFO), "{target}");
+            assert!(may_log(target, Level::WARN), "{target}");
+        }
+        assert!(may_log("ultra_control::orchestrator", Level::TRACE));
+    }
 
     #[test]
     fn only_sigterm_with_an_unreleased_lease_is_a_failure() {

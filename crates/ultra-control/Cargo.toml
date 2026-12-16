@@ -19,6 +19,7 @@ ultra-contract.workspace = true
 ultra-store.workspace = true
 ultra-engine.workspace = true
 ultra-gates.workspace = true
+ultra-provider.workspace = true
 axum.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true

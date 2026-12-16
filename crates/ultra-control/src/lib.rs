@@ -4,7 +4,8 @@
 //! - Priority shutdown channel so snapshot traffic never blocks emergency kills
 //! - Localhost-only (`127.0.0.1`) HTTP endpoints for `:4010` (Live tokens), `:4011` (MCP policy
 //!   proxy with 7 Draft 2020-12 tools + per-scope single-flight ADC lock), and `:4012` (iPad PWA)
-//! - 60-second dual-clock macOS sleep-aware reaper
+//! - Dual-clock macOS sleep-aware reaper (deadlines and account blindness)
+//! - IPC v4 runtime control: orchestrator, stop worker and settlement watcher
 
 pub mod adc;
 pub mod colab;
@@ -14,10 +15,12 @@ pub mod ipc;
 pub mod lock;
 pub mod mcp;
 mod monitor;
+pub mod orchestrator;
 pub mod power;
 pub mod pwa;
 pub mod reaper;
 pub mod runtime;
+pub mod stop_worker;
 
 use std::path::PathBuf;
 

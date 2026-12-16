@@ -1,7 +1,7 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::OnceLock;
 #[cfg(not(target_os = "macos"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,54 @@ pub fn detect_sleep_gap(
         SleepDetection::SleepGapDetected { sleep_gap_s }
     } else {
         SleepDetection::Normal { sleep_gap_s }
+    }
+}
+
+/// Blindness age that raises the alert.
+pub const BLIND_ALERT_S: i64 = 60;
+/// Blindness age that stops the lease.
+pub const BLIND_STOP_S: i64 = 900;
+
+/// True if either clock says that a lease is past its deadline.
+///
+/// The continuous clock counts sleep and ignores a change of the wall clock. The wall clock still
+/// holds after a reboot, which restarts the continuous clock.
+pub fn deadline_passed(
+    deadline_wall_s: Option<i64>,
+    deadline_monotonic_ns: Option<u64>,
+    now_wall_s: i64,
+    now_monotonic_ns: u64,
+) -> bool {
+    deadline_wall_s.is_some_and(|deadline| now_wall_s >= deadline)
+        || deadline_monotonic_ns.is_some_and(|deadline| now_monotonic_ns >= deadline)
+}
+
+/// What the daemon does about a lease whose account it cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlindVerdict {
+    Sighted,
+    Alert { blind_s: i64 },
+    Stop { blind_s: i64 },
+}
+
+/// `last_success_wall_s` is the newest verified account reading. `watching_since_wall_s` is the
+/// start of the daemon, or its last wake: a stop needs that long without a reading while the
+/// daemon could make one, so a wake does not stop a lease before the first new read.
+pub fn blind_verdict(
+    last_success_wall_s: Option<i64>,
+    lease_created_wall_s: i64,
+    watching_since_wall_s: i64,
+    now_wall_s: i64,
+) -> BlindVerdict {
+    let since = last_success_wall_s.map_or(lease_created_wall_s, |at| at.max(lease_created_wall_s));
+    let blind_s = now_wall_s.saturating_sub(since);
+    let watched_s = now_wall_s.saturating_sub(since.max(watching_since_wall_s));
+    if watched_s >= BLIND_STOP_S {
+        BlindVerdict::Stop { blind_s }
+    } else if blind_s >= BLIND_ALERT_S {
+        BlindVerdict::Alert { blind_s }
+    } else {
+        BlindVerdict::Sighted
     }
 }
 
@@ -269,6 +317,49 @@ mod tests {
         assert_eq!(
             detect_sleep_gap(Some(&prev), &now, 5),
             SleepDetection::RebootDetected
+        );
+    }
+
+    #[test]
+    fn either_clock_can_pass_a_deadline() {
+        assert!(!deadline_passed(Some(100), Some(1_000), 99, 999));
+        assert!(
+            deadline_passed(Some(100), Some(1_000), 100, 0),
+            "wall clock"
+        );
+        assert!(
+            deadline_passed(Some(100), Some(1_000), 0, 1_000),
+            "continuous clock"
+        );
+        assert!(!deadline_passed(None, None, i64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn blindness_alerts_at_60_s_and_stops_at_900_s_of_watching() {
+        use BlindVerdict::{Alert, Sighted, Stop};
+        assert_eq!(blind_verdict(Some(1_000), 0, 0, 1_059), Sighted);
+        assert_eq!(
+            blind_verdict(Some(1_000), 0, 0, 1_060),
+            Alert { blind_s: 60 }
+        );
+        assert_eq!(
+            blind_verdict(Some(1_000), 0, 0, 1_899),
+            Alert { blind_s: 899 }
+        );
+        assert_eq!(
+            blind_verdict(Some(1_000), 0, 0, 1_900),
+            Stop { blind_s: 900 }
+        );
+        // Without a reading, the lease creation is the start.
+        assert_eq!(blind_verdict(None, 1_000, 0, 1_900), Stop { blind_s: 900 });
+        // After a wake at 5,000 the alert shows at once, and the stop waits 900 s more.
+        assert_eq!(
+            blind_verdict(Some(1_000), 0, 5_000, 5_001),
+            Alert { blind_s: 4_001 }
+        );
+        assert_eq!(
+            blind_verdict(Some(1_000), 0, 5_000, 5_900),
+            Stop { blind_s: 4_900 }
         );
     }
 

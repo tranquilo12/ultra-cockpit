@@ -18,9 +18,13 @@ pub use outbox::{
     NewOutboxEffect, OutboxStatus, PendingOutboxItem, enqueue_effect, mark_effect_status,
 };
 pub use runtime_control::{
-    CheckReliability, GateEvidenceRecord, NewApproval, ProviderOpKind, ProviderOpState,
-    ProviderOperationRecord, ResolutionBranch, SettlementOutcome, SettlementWindow,
-    TrustedGateSource, VerifiedColabReading, budget_period_utc,
+    AbsentCheck, ApprovalRecord, AuditSeverity, CALIBRATION_MAX_RESERVATION_MCU,
+    CALIBRATION_MAX_TTL_S, CheckReliability, CreateOperation, CreateResolution, GATE_POLICY_REV,
+    GateEvidenceRecord, NewApproval, OPERATOR_QUIET_PERIOD_S, ObservedRuntime, ProviderOpKind,
+    ProviderOpState, ProviderOperationRecord, ReleaseEvidence, ResolutionBranch,
+    RuntimeAdmissionOutcome, RuntimeAdmissionRequest, RuntimeLeaseRecord, STOP_ALERT_FAILURES,
+    SettlementOutcome, SettlementWindow, StopEffect, StopRecord, TrustedGateSource,
+    VerifiedColabReading, budget_period_utc, evidence_hash,
 };
 pub use snapshot::{
     InMemoryTelemetry, LedgerReader, read_snapshot_with_in_memory_telemetry, search_rag_db,

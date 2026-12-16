@@ -492,6 +492,23 @@ pub struct CockpitSnapshot {
     pub colab_api: Option<ColabApiStatusView>,
     #[serde(default)]
     pub accounts: Vec<AccountSnapshotView>,
+    // Release 2.0 (v4) views. They come after the v3 fields, because postcard is positional.
+    /// Every lease that is not terminal, including hardware that v3 cannot name.
+    #[serde(default)]
+    pub runtime_leases: Vec<RuntimeLeaseV4View>,
+    #[serde(default)]
+    pub stop_timelines: Vec<StopTimelineView>,
+    #[serde(default)]
+    pub settlements: Vec<SettlementRecordView>,
+    #[serde(default)]
+    pub owner_monthly_usage: Vec<OwnerMonthlyUsageView>,
+    #[serde(default)]
+    pub hardware_catalog: Vec<HardwareCatalogItemView>,
+    #[serde(default)]
+    pub pending_approvals: Vec<ApprovalSummaryView>,
+    /// A stop that the daemon cannot confirm, or an account that it cannot read.
+    #[serde(default)]
+    pub stop_worker_alert: Option<String>,
 }
 
 impl AccountSnapshotView {

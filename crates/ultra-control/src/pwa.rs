@@ -1,11 +1,14 @@
 //! Localhost HTTP surfaces (`127.0.0.1:4010`, `:4011`, `:4012`).
 //!
 //! - `:4010`: Live token minting surface for `t3code-voice` (single-use, 15m TTL, G7) + SSE
-//! - `:4011`: MCP policy proxy (`tools/list`, `tools/call` with Origin validation + LeaseGrant check)
-//! - `:4012`: Touch-ID `__Host-` iPad PWA behind `tailscale serve --https=8443` with SSE and
-//!   replay-protected `X-Ultra-Kill: 1` emergency shutdown (preserving `:3773` completely untouched)
+//! - `:4011`: read-only MCP policy proxy. It refuses every tool that changes state.
+//! - `:4012`: iPad PWA behind `tailscale serve --https=8443` with SSE. Remote kill is deferred to
+//!   Release 4.1, so `POST /api/kill` always answers `501` (`:3773` stays untouched).
+//!
+//! Loopback HTTP does not authenticate its caller. Every snapshot here is the allowlisted
+//! [`ultra_contract::PublicSnapshot`], and no request can change a runtime.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,44 +29,15 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::WatchStream;
-use ultra_contract::{IpcEnvelope, IpcPayload, IpcRequest, PROTOCOL_VERSION};
-use ultra_domain::{Accelerator, Seconds};
+use ultra_contract::{IpcEnvelope, IpcPayload, IpcRequest, PROTOCOL_VERSION, PublicDoctorSummary};
 
-use crate::mcp::{approved_seven_tools, is_allowed_origin, validate_colab_dispatch_policy};
+use crate::mcp::{
+    MUTATION_DISABLED_MESSAGE, approved_seven_tools, is_allowed_origin, is_mutating_tool,
+};
 use crate::runtime::DaemonHandle;
 
-const MAX_NONCES: usize = 4_096;
-const NONCE_TTL: Duration = Duration::from_secs(900);
 const MAX_LIVE_TOKENS: usize = 1_024;
 const LIVE_TOKEN_TTL: Duration = Duration::from_secs(900);
-
-#[derive(Default)]
-pub struct NonceReplayCache {
-    entries: HashSet<String>,
-    order: VecDeque<(Instant, String)>,
-}
-
-impl NonceReplayCache {
-    pub fn check_and_insert(&mut self, nonce: &str) -> bool {
-        let now = Instant::now();
-        while let Some((ts, _)) = self.order.front() {
-            if now.duration_since(*ts) > NONCE_TTL || self.order.len() >= MAX_NONCES {
-                if let Some((_, old)) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
-            } else {
-                break;
-            }
-        }
-        if self.entries.contains(nonce) {
-            return false;
-        }
-        let owned = nonce.to_string();
-        self.entries.insert(owned.clone());
-        self.order.push_back((now, owned));
-        true
-    }
-}
 
 /// Single-use, 15-minute TTL Live auth token store (G7 / `:4010`).
 #[derive(Default)]
@@ -108,9 +82,8 @@ impl LiveTokenStore {
 #[derive(Clone)]
 pub struct HttpControlState {
     pub daemon: DaemonHandle,
-    /// Required shared operator token for authenticated `X-Ultra-Kill: 1` (never relies on header alone!).
+    /// Shared operator token that `POST /api/live-token` requires.
     pub expected_kill_token: String,
-    pub seen_kill_nonces: Arc<Mutex<NonceReplayCache>>,
     pub live_tokens: Arc<Mutex<LiveTokenStore>>,
 }
 
@@ -119,7 +92,6 @@ impl HttpControlState {
         Self {
             daemon,
             expected_kill_token,
-            seen_kill_nonces: Arc::new(Mutex::new(NonceReplayCache::default())),
             live_tokens: Arc::new(Mutex::new(LiveTokenStore::default())),
         }
     }
@@ -133,7 +105,7 @@ pub fn mcp_router(state: HttpControlState) -> Router {
         .with_state(state)
 }
 
-/// Build the iPad PWA / emergency kill router for `127.0.0.1:4012`.
+/// Build the iPad PWA router for `127.0.0.1:4012`. The kill route answers `501` only.
 pub fn pwa_router(state: HttpControlState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -267,12 +239,25 @@ async fn mcp_rpc_handler(
             })),
         ),
         "tools/call" => {
-            let params = body.get("params").cloned().unwrap_or(json!({}));
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let tool_name = body
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // Refuse before the arguments are read, so that no argument can reach the engine.
+            if is_mutating_tool(tool_name) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": MUTATION_DISABLED_MESSAGE }
+                    })),
+                );
+            }
             match tool_name {
                 "ultra_lease_status" | "ultra_budget_summary" | "ultra_gate_status" => {
-                    let snap = state.daemon.latest_snapshot_bundle().public_snapshot();
+                    let snap = state.daemon.latest_snapshot_bundle().public_snapshot_v4();
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -293,8 +278,8 @@ async fn mcp_rpc_handler(
                         })
                         .await;
                     let doctor = match resp.payload {
-                        IpcPayload::Snapshot(snap) => snap.doctor.clone(),
-                        _ => state.daemon.latest_snapshot().doctor,
+                        IpcPayload::Snapshot(snap) => PublicDoctorSummary::from(&snap.doctor),
+                        _ => PublicDoctorSummary::from(&state.daemon.latest_snapshot_arc().doctor),
                     };
                     (
                         StatusCode::OK,
@@ -303,114 +288,6 @@ async fn mcp_rpc_handler(
                             "id": id,
                             "result": { "doctor": doctor }
                         })),
-                    )
-                }
-                "ultra_lease_request" => {
-                    let idem = args
-                        .get("idempotency_key")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let owner_id = args
-                        .get("owner_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let acc_str = args
-                        .get("accelerator")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let Some(accelerator) = Accelerator::parse(acc_str) else {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32602, "message": format!("invalid accelerator: {acc_str}") }
-                            })),
-                        );
-                    };
-                    let ttl_s = args.get("ttl_s").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let job_label = args
-                        .get("job_label")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let account_id = args
-                        .get("account_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let resp = state
-                        .daemon
-                        .dispatch(IpcEnvelope {
-                            protocol_version: PROTOCOL_VERSION,
-                            idempotency_key: idem,
-                            caller: "mcp-proxy".to_string(),
-                            request: IpcRequest::RequestLease {
-                                account_id,
-                                owner_id,
-                                accelerator,
-                                ttl_s: Seconds(ttl_s),
-                                tail_s: None,
-                                job_label,
-                                replacing_lease_id: None,
-                            },
-                        })
-                        .await;
-                    (
-                        StatusCode::OK,
-                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": resp })),
-                    )
-                }
-                "ultra_manifest_dispatch" => {
-                    let tier = args.get("data_tier").and_then(|v| v.as_i64()).unwrap_or(3);
-                    let prov = args
-                        .get("provenance_bits")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    if let Err(e) = validate_colab_dispatch_policy(tier, prov) {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32001, "message": e }
-                            })),
-                        );
-                    }
-                    (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({ "jsonrpc": "2.0", "id": id,
-                            "error": { "code": -32002, "message": "Colab runtime control is disabled." }
-                        })),
-                    )
-                }
-                "ultra_lease_stop" => {
-                    let idem = args
-                        .get("idempotency_key")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("mcp-stop");
-                    let lease_id = args
-                        .get("lease_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let reason = args
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("mcp_stop")
-                        .to_string();
-                    let resp = state
-                        .daemon
-                        .dispatch_priority(IpcEnvelope {
-                            protocol_version: PROTOCOL_VERSION,
-                            idempotency_key: idem.to_string(),
-                            caller: "mcp-proxy".to_string(),
-                            request: IpcRequest::RequestStop { lease_id, reason },
-                        })
-                        .await;
-                    (
-                        StatusCode::OK,
-                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": resp })),
                     )
                 }
                 _ => (
@@ -434,79 +311,15 @@ async fn mcp_rpc_handler(
     }
 }
 
-/// Authenticated + replay-protected emergency shutdown (`X-Ultra-Kill: 1`).
-/// `X-Ultra-Kill: 1` alone is NEVER accepted without operator token and nonce!
-async fn kill_handler(
-    State(state): State<HttpControlState>,
-    headers: HeaderMap,
-) -> (StatusCode, Json<Value>) {
-    let kill_flag = headers
-        .get("x-ultra-kill")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if kill_flag != "1" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "missing X-Ultra-Kill: 1 header" })),
-        );
-    }
-
-    let token = headers
-        .get("x-ultra-operator-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let token_valid = !state.expected_kill_token.is_empty()
-        && bool::from(
-            token
-                .as_bytes()
-                .ct_eq(state.expected_kill_token.as_bytes()),
-        );
-    if !token_valid {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "operator authentication required for X-Ultra-Kill" })),
-        );
-    }
-
-    let nonce = headers
-        .get("x-ultra-nonce")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if nonce.len() < 8 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "X-Ultra-Nonce (>=8 chars) required for replay protection" })),
-        );
-    }
-    {
-        let mut seen = state.seen_kill_nonces.lock().await;
-        if !seen.check_and_insert(nonce) {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "replayed X-Ultra-Nonce rejected" })),
-            );
-        }
-    }
-
-    let resp = state
-        .daemon
-        .dispatch_priority(IpcEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            idempotency_key: format!("pwa-kill-{nonce}"),
-            caller: "ipad-pwa".to_string(),
-            request: IpcRequest::RequestStop {
-                lease_id: None,
-                reason: "iPad PWA X-Ultra-Kill: 1".to_string(),
-            },
-        })
-        .await;
+/// Remote kill is deferred to Release 4.1. The answer does not depend on any header or token, so
+/// this route cannot be used to probe the operator token or to reach the engine.
+async fn kill_handler() -> (StatusCode, Json<Value>) {
     (
-        if resp.ok {
-            StatusCode::OK
-        } else {
-            StatusCode::FORBIDDEN
-        },
-        Json(serde_json::to_value(resp).unwrap_or(json!({}))),
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": "kill_deferred_r4_1",
+            "message": "Remote PWA kill is deferred to Release 4.1; use the native HUD or UDS IPC v4."
+        })),
     )
 }
 
@@ -545,13 +358,31 @@ mod tests {
         assert_eq!(r2.0["valid"], false);
     }
 
-    #[tokio::test]
-    async fn mcp_handler_supports_all_seven_declared_tools() {
+    fn offline_state() -> HttpControlState {
         let writer = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
         let daemon =
             DaemonHandle::spawn(CockpitEngine::new(writer, AdmissionPolicy::default())).unwrap();
-        let state = HttpControlState::new(daemon, "test-token".into());
+        HttpControlState::new(daemon, "test-token".into())
+    }
 
+    async fn call(state: &HttpControlState, tool: &str, arguments: Value) -> (StatusCode, Value) {
+        let (code, body) = mcp_rpc_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            })),
+        )
+        .await;
+        (code, body.0)
+    }
+
+    #[tokio::test]
+    async fn mcp_lists_seven_tools_and_refuses_each_mutating_tool_before_dispatch() {
+        let state = offline_state();
         let (code, tools) = mcp_rpc_handler(
             State(state.clone()),
             HeaderMap::new(),
@@ -561,41 +392,52 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(tools.0["result"]["tools"].as_array().unwrap().len(), 7);
 
-        let (code, doc) = mcp_rpc_handler(
-            State(state.clone()),
-            HeaderMap::new(),
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": { "name": "ultra_doctor_report", "arguments": {} }
-            })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK);
-        assert!(doc.0["result"]["doctor"]["checks"].is_array());
+        let seq = state.daemon.latest_snapshot_arc().snapshot_seq;
+        let valid_request = json!({
+            "idempotency_key": "mcp-test-lease-1", "owner_id": "TPSExperiments",
+            "accelerator": "G4", "ttl_s": 600, "job_label": "test"
+        });
+        for (tool, arguments) in [
+            ("ultra_lease_request", valid_request),
+            ("ultra_lease_stop", json!({"idempotency_key": "stop-12345", "reason": "test"})),
+            ("ultra_manifest_dispatch", json!({"data_tier": 2, "provenance_bits": 1})),
+        ] {
+            let (code, body) = call(&state, tool, arguments).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{tool}");
+            assert_eq!(body["error"]["code"], -32002, "{tool}");
+            assert!(body.get("result").is_none(), "{tool}");
+        }
+        // No command reached the writer, so it published no new snapshot.
+        assert_eq!(state.daemon.latest_snapshot_arc().snapshot_seq, seq);
+    }
 
-        let (code, req) = mcp_rpc_handler(
-            State(state),
-            HeaderMap::new(),
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "ultra_lease_request",
-                    "arguments": {
-                        "idempotency_key": "mcp-test-lease-1",
-                        "owner_id": "TPSExperiments",
-                        "accelerator": "G4",
-                        "ttl_s": 600,
-                        "job_label": "test"
-                    }
-                }
-            })),
-        )
-        .await;
+    #[tokio::test]
+    async fn read_only_mcp_tools_answer_with_allowlisted_views() {
+        let state = offline_state();
+        for tool in [
+            "ultra_lease_status",
+            "ultra_budget_summary",
+            "ultra_gate_status",
+        ] {
+            let (code, body) = call(&state, tool, json!({})).await;
+            assert_eq!(code, StatusCode::OK, "{tool}");
+            let snap = &body["result"]["snapshot"];
+            let typed: ultra_contract::PublicSnapshot =
+                serde_json::from_value(snap.clone()).unwrap();
+            assert_eq!(typed.protocol_version, ultra_contract::PROTOCOL_VERSION_V4);
+            assert_ne!(typed.daemon_instance_id, 0);
+            assert!(!snap.to_string().contains("keychain"), "{tool}");
+        }
+        let (code, body) = call(&state, "ultra_doctor_report", json!({})).await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(req.0["result"]["ok"], false);
+        let checks = body["result"]["doctor"]["checks"].as_array().unwrap();
+        assert!(checks.iter().all(|c| c.get("detail").is_none()));
+    }
+
+    #[tokio::test]
+    async fn remote_kill_is_deferred_whatever_the_caller_sends() {
+        let (code, body) = kill_handler().await;
+        assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body.0["error"], "kill_deferred_r4_1");
     }
 }

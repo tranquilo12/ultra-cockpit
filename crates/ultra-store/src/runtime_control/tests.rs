@@ -1315,3 +1315,278 @@ fn dynamic_catalog_hardware_can_hold_leases_and_rejects_malformed_key() {
         "CHECK constraint failed",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Orchestration: the guards that hold also when a worker asks for the wrong step
+// ---------------------------------------------------------------------------
+
+/// `reserved()` with a sent create, as the orchestrator leaves it before the POST.
+fn sent() -> LedgerWriter {
+    let mut w = reserved();
+    w.record_provider_operation(&create_step("l1", Op::Intent))
+        .unwrap();
+    w.begin_create_send("l1", T0 + 2).unwrap();
+    w
+}
+
+fn stop_l1(w: &mut LedgerWriter) -> i64 {
+    let ids = ["l1".to_string()];
+    let record = w
+        .record_stop_selected("stop-key", &ids, "test", T0 + 3)
+        .unwrap();
+    assert!(record.voided.is_empty());
+    record.outbox_ids[0]
+}
+
+#[test]
+fn a_release_is_refused_while_a_late_create_can_land() {
+    let mut w = sent();
+    let stop = stop_l1(&mut w);
+    let release = |w: &mut LedgerWriter, at| {
+        w.ack_stop_outbox_and_confirm_release(stop, ReleaseEvidence::VerifiedAbsent, at)
+    };
+    refused(release(&mut w, T0 + 4), "late create");
+    w.record_create_resolution(
+        "l1",
+        &CreateResolution::Ambiguous { http_status: None },
+        T0 + 4,
+    )
+    .unwrap();
+    refused(release(&mut w, T0 + 1_000), "late create");
+    assert_eq!(lease_state(&w, "l1"), "STOP_REQUESTED");
+
+    // Only a person can end it, after the quiet period and two later absences.
+    let quiet_end = T0 + 4 + OPERATOR_QUIET_PERIOD_S;
+    refused(
+        w.confirm_ambiguous_absent("l1", "n", quiet_end),
+        "not ready",
+    );
+    w.record_runtime_absent_check("l1", quiet_end - 100)
+        .unwrap();
+    w.record_runtime_absent_check("l1", quiet_end - 50).unwrap();
+    refused(
+        w.confirm_ambiguous_absent("l1", "n", quiet_end),
+        "not ready",
+    );
+    w.record_runtime_absent_check("l1", quiet_end).unwrap();
+    w.confirm_ambiguous_absent("l1", "n", quiet_end).unwrap();
+    assert_eq!(lease_state(&w, "l1"), "SETTLING");
+    let conn = w.raw_connection();
+    let definite: i64 = scalar(
+        conn,
+        "SELECT definite_non_creating_refusal FROM provider_operations",
+    );
+    assert_eq!(definite, 0);
+    let open: i64 = scalar(
+        conn,
+        "SELECT COUNT(*) FROM effect_outbox WHERE status <> 'ACKED'",
+    );
+    assert_eq!(open, 0);
+}
+
+#[test]
+fn a_refusal_under_a_stop_leaves_the_release_to_the_stop_path() {
+    let mut w = sent();
+    let stop = stop_l1(&mut w);
+    assert!(!w.record_create_refusal("l1", Some(403), T0 + 4).unwrap());
+    assert_eq!(lease_state(&w, "l1"), "STOP_REQUESTED");
+    w.ack_stop_outbox_and_confirm_release(stop, ReleaseEvidence::VerifiedAbsent, T0 + 5)
+        .unwrap();
+    assert_eq!(lease_state(&w, "l1"), "SETTLING");
+
+    for status in [408, 409, 500] {
+        let mut w = sent();
+        refused(
+            w.record_create_refusal("l1", Some(status), T0 + 4),
+            "does not prove",
+        );
+    }
+}
+
+#[test]
+fn a_stop_names_an_exact_set_and_repeats_to_the_same_result() {
+    let mut w = sent();
+    let wrong = ["l1".to_string(), "l2".to_string()];
+    refused(
+        w.record_stop_all_confirmed("k", &wrong, "r", T0),
+        "targets changed",
+    );
+    refused(
+        w.record_stop_selected("k", &[], "r", T0),
+        "needs a key and a lease",
+    );
+    let ids = ["l1".to_string()];
+    let first = w.record_stop_all_confirmed("k", &ids, "r", T0).unwrap();
+    let again = w.record_stop_all_confirmed("k", &ids, "r", T0 + 9).unwrap();
+    assert_eq!(first, again);
+    let commands: i64 = scalar(
+        w.raw_connection(),
+        "SELECT COUNT(*) FROM effect_outbox WHERE effect_kind = 'UNASSIGN_RUNTIME'",
+    );
+    assert_eq!(commands, 1);
+
+    let effect = w.pending_stop_effects().unwrap().remove(0);
+    for _ in 0..2 {
+        w.begin_stop_attempt(effect.outbox_id, T0).unwrap();
+        w.finish_stop_attempt(effect.outbox_id, true, T0).unwrap();
+    }
+    let failed = w.pending_stop_effects().unwrap().remove(0);
+    assert_eq!((failed.attempts, failed.consecutive_failures), (2, 2));
+    w.finish_stop_attempt(effect.outbox_id, false, T0).unwrap();
+    assert_eq!(w.pending_stop_effects().unwrap()[0].consecutive_failures, 0);
+}
+
+#[test]
+fn hardware_that_v3_cannot_name_still_counts_in_every_total() {
+    let w = simulation();
+    let conn = w.raw_connection();
+    conn.execute(
+        "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+            rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id,
+            verified_subject_id, hardware_key)
+         VALUES ('h100-1', 'h100-1', ?1, 'GPU', 'VARIANT_GPU/H100/SHAPE_STANDARD', 'ACTIVE',
+            15000, 600, 960, 6500, ?2, 'dynamic', 'per', ?3, 'VARIANT_GPU/H100/SHAPE_STANDARD')",
+        params![OWNER, T0, subject('h')],
+    )
+    .unwrap();
+    let doctor = ultra_contract::DoctorReport {
+        checked_wall_s: T0,
+        all_passed: true,
+        mac_loopback_ok: true,
+        checks: Vec::new(),
+    };
+    let snap = crate::snapshot::read_snapshot_from_conn(
+        conn,
+        1,
+        T0,
+        true,
+        doctor,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert!(snap.active_leases.is_empty());
+    assert_eq!(snap.runtime_leases.len(), 1);
+    assert_eq!(snap.combined_rate_mcu_h, MilliCu(15_000));
+    let owner = snap.owners.iter().find(|o| o.owner_id == OWNER).unwrap();
+    assert_eq!(owner.colab_reserved_mcu, MilliCu(6_500));
+    let account = &snap.accounts[0];
+    assert_eq!(account.active_lease_count, 1);
+    assert_eq!(account.combined_rate_mcu_h, MilliCu(15_000));
+    assert_eq!(
+        account.monitor.as_ref().unwrap().local_reserved_mcu,
+        MilliCu(6_500)
+    );
+}
+
+#[test]
+fn a_connection_is_loopback_only_and_needs_an_active_lease() {
+    let mut w = sent();
+    refused(
+        w.open_connection("l1", "c1", "http://127.0.0.1:9000/x", T0),
+        "not active",
+    );
+    for url in [
+        "https://proxy.example.com/x",
+        "http://127.0.0.1:9000/x?token=abc",
+        "http://user@127.0.0.1:9000/x",
+        "http://127.0.0.1.example.com:9000/x",
+    ] {
+        refused(w.open_connection("l1", "c1", url, T0), "loopback");
+    }
+    w.record_runtime_observed(
+        "l1",
+        &ObservedRuntime {
+            runtime_id: "rt-1".into(),
+            hardware_key: HardwareSpecKey::from_accelerator(Accelerator::L4Ada).canonical_key(),
+            image_version: Some("image-1".into()),
+            wall_s: T0 + 3,
+        },
+    )
+    .unwrap();
+    w.mark_runtime_active("l1", T0 + 4).unwrap();
+    w.open_connection("l1", "c1", "http://127.0.0.1:9000/x", T0 + 5)
+        .unwrap();
+    assert_eq!(
+        w.disconnect_connection("l1", Some("other"), T0 + 6)
+            .unwrap(),
+        0
+    );
+    assert_eq!(w.disconnect_connection("l1", None, T0 + 6).unwrap(), 1);
+    assert_eq!(w.disconnect_connection("l1", None, T0 + 7).unwrap(), 0);
+}
+
+#[test]
+fn an_eligibility_refresh_keeps_the_calibrated_rate() {
+    let mut w = simulation();
+    let l4 = HardwareSpecKey::from_accelerator(Accelerator::L4Ada);
+    let row = |w: &LedgerWriter| -> (bool, bool, Option<i64>) {
+        w.raw_connection()
+            .query_row(
+                "SELECT eligible, allocatable, calibrated_rate_mcu_h FROM hardware_catalog",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    w.upsert_hardware_eligibility(&[(l4.clone(), true)], T0)
+        .unwrap();
+    assert_eq!(row(&w), (true, false, None));
+    w.record_calibrated_rate(&l4.canonical_key(), MilliCu(3_000), Some(23_034), T0)
+        .unwrap();
+    assert_eq!(row(&w), (true, true, Some(3_000)));
+    w.upsert_hardware_eligibility(&[(l4.clone(), true)], T0 + 1)
+        .unwrap();
+    assert_eq!(row(&w), (true, true, Some(3_000)));
+    // A specification that the provider no longer lists is not eligible.
+    w.upsert_hardware_eligibility(&[], T0 + 2).unwrap();
+    assert_eq!(row(&w), (false, false, Some(3_000)));
+}
+
+#[test]
+fn a_runtime_that_no_lease_asked_for_is_noted_as_external() {
+    let mut w = sent();
+    for wall_s in [T0, T0 + 60] {
+        // The second ID belongs to the create on the wire, so it is not external.
+        for runtime_id in ["external", "rt-1"] {
+            w.record_unowned_runtime(
+                "per",
+                &subject('a'),
+                runtime_id,
+                "VARIANT_GPU/L4/SHAPE_STANDARD",
+                wall_s,
+            )
+            .unwrap();
+        }
+    }
+    let rows: (i64, String, String, i64) = w
+        .raw_connection()
+        .query_row(
+            "SELECT COUNT(*), MAX(runtime_id), MAX(state), MAX(last_seen_wall_s) FROM runtimes",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        (1, "external".into(), "UNOWNED_EXTERNAL".into(), T0 + 60)
+    );
+}
+
+#[test]
+fn a_queued_stop_of_a_released_lease_is_closed() {
+    let mut w = sent();
+    let stop = stop_l1(&mut w);
+    w.close_stop_effect(stop, T0 + 4).unwrap();
+    assert_eq!(w.pending_stop_effects().unwrap().len(), 1, "still open");
+    w.record_create_refusal("l1", Some(400), T0 + 5).unwrap();
+    w.ack_stop_outbox_and_confirm_release(stop, ReleaseEvidence::VerifiedAbsent, T0 + 6)
+        .unwrap();
+    w.raw_connection()
+        .execute(
+            "UPDATE effect_outbox SET status = 'PENDING' WHERE outbox_id = ?1",
+            [stop],
+        )
+        .unwrap();
+    w.close_stop_effect(stop, T0 + 7).unwrap();
+    assert!(w.pending_stop_effects().unwrap().is_empty());
+}

@@ -1896,6 +1896,7 @@ dependencies = [
  "ultra-domain",
  "ultra-engine",
  "ultra-gates",
+ "ultra-provider",
  "ultra-store",
  "uuid",
 ]

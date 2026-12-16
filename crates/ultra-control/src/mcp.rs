@@ -1,8 +1,8 @@
 //! MCP policy boundary on `127.0.0.1:4011` (P0-5 / Sec. 2.6).
 //!
-//! Exposes strictly seven approved Draft 2020-12 JSON Schema tools (never blind upstream mirror),
-//! validates HTTP `Origin` headers per MCP 2025-11-25 transport rules, and verifies active
-//! `LeaseGrant` + taint sink policy before permitting any workload operation.
+//! Exposes strictly seven approved Draft 2020-12 JSON Schema tools (never blind upstream mirror)
+//! and validates HTTP `Origin` headers per MCP 2025-11-25 transport rules. Loopback HTTP does not
+//! authenticate its caller, so the tools in [`MUTATING_TOOLS`] are refused.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +13,20 @@ pub struct McpToolDef {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,
+}
+
+/// Tools that change state. They stay listed, so that a client gets a clear refusal.
+pub const MUTATING_TOOLS: [&str; 3] = [
+    "ultra_lease_request",
+    "ultra_lease_stop",
+    "ultra_manifest_dispatch",
+];
+
+pub const MUTATION_DISABLED_MESSAGE: &str = "Mutations are disabled on loopback HTTP. \
+     Use the private, authenticated Unix socket (IPC v4).";
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOLS.contains(&name)
 }
 
 /// Seven approved Draft 2020-12 MCP policy tools (`ultra-cockpit` local boundary).
@@ -29,7 +43,7 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
     vec![
         McpToolDef {
             name: "ultra_lease_request",
-            description: "Request an atomic Colab GPU/TPU lease subject to 18,000 mCU/h and 40.0 CU Hard Cliff proof.",
+            description: "Disabled on loopback HTTP; use IPC v4. Request an atomic Colab GPU/TPU lease.",
             input_schema: schema(
                 json!({
                     "idempotency_key": {"type": "string", "minLength": 8},
@@ -55,7 +69,7 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
         },
         McpToolDef {
             name: "ultra_lease_stop",
-            description: "Priority emergency stop / unassign() request for one lease or all active lanes.",
+            description: "Disabled on loopback HTTP; use IPC v4. Stop one lease or all active lanes.",
             input_schema: schema(
                 json!({
                     "idempotency_key": {"type": "string", "minLength": 8},
@@ -67,7 +81,7 @@ pub fn approved_seven_tools() -> Vec<McpToolDef> {
         },
         McpToolDef {
             name: "ultra_manifest_dispatch",
-            description: "Dispatch a SHA-pinned Zero-Port workload manifest bound to an active LeaseGrant and clean taint class.",
+            description: "Disabled on loopback HTTP; use IPC v4. Dispatch a SHA-pinned workload manifest.",
             input_schema: schema(
                 json!({
                     "idempotency_key": {"type": "string", "minLength": 8},

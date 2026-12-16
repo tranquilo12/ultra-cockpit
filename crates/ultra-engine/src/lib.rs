@@ -5,5 +5,8 @@
 pub mod clock;
 pub mod service;
 
-pub use clock::{ClockSample, SleepDetection, SystemClockSource, detect_sleep_gap, read_host_clock};
+pub use clock::{
+    BLIND_ALERT_S, BLIND_STOP_S, BlindVerdict, ClockSample, HostMacClock, SleepDetection,
+    SystemClockSource, blind_verdict, deadline_passed, detect_sleep_gap, read_host_clock,
+};
 pub use service::{CockpitEngine, EngineError};

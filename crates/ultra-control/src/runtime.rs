@@ -1,6 +1,9 @@
 //! Exclusive single-writer daemon actor loop on a pinned OS thread (`ultra-ledger-writer`),
-//! priority shutdown preemption, lock-free `ArcSwap<SnapshotBundle>` read plane, and
-//! simulated outbox and settlement events for in-memory tests only.
+//! priority shutdown preemption, lock-free `ArcSwap<SnapshotBundle>` read plane, the IPC v4
+//! dispatcher and, for in-memory tests only, simulated v3 outbox and settlement events.
+//!
+//! The v4 workers change the ledger through short jobs that run on the writer thread. No job
+//! makes a provider call.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -11,16 +14,31 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use ultra_contract::shm::StatusShmWriter;
 use ultra_contract::{
-    AccountAgyStatusView, AccountProfileView, AgyQuotaView, CockpitSnapshot, ColabApiStatusView,
-    DEFAULT_PROFILE_ID, DoctorReport, GateStatus, GcpBillingView, IpcEnvelope, IpcPayload,
-    IpcRequest, IpcResponse, LiveServiceProbeView, PROTOCOL_VERSION, SearchHitView,
-    encode_postcard_frame,
+    AccountAgyStatusView, AccountProfileView, AgyQuotaView, ApprovalKind, ApprovalSummaryView,
+    CockpitSnapshot, ColabApiStatusView, DEFAULT_PROFILE_ID, DoctorReport, GateStatus,
+    GcpBillingView, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, IpcTier, KillOutcome,
+    LeaseView, LiveServiceProbeView, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, PublicLeaseView, PublicSnapshot,
+    RuntimeLeaseRequest, SearchHitView, encode_postcard_frame,
 };
-use ultra_domain::{DataTier, MilliCu, Provenance};
-use ultra_engine::{CockpitEngine, EngineError, SleepDetection, read_host_clock};
+use ultra_domain::{
+    Accelerator, AdmissionPolicy, DataTier, LaneKind, LeaseState, MilliCu, Provenance, Seconds,
+    SleepPolicy, WorkloadProfile,
+};
+use ultra_engine::{
+    ClockSample, CockpitEngine, EngineError, HostMacClock, SleepDetection, SystemClockSource,
+    read_host_clock,
+};
 use ultra_gates::probes::{probe_g9_zstd, probe_g10_sqlite_vec};
 use ultra_gates::run_host_doctor;
-use ultra_store::{InMemoryTelemetry, OutboxStatus, PendingOutboxItem, StoreError, search_rag_db};
+use ultra_provider::canonical_c1_diagnostic_sha256;
+use ultra_store::{
+    CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerWriter,
+    NewApproval, OutboxStatus, PendingOutboxItem, RuntimeAdmissionRequest, StopRecord, 
+    StoreError, search_rag_db,
+};
+
+use crate::orchestrator::{ProviderRuntime, observe_profile};
 
 /// Immutable, pre-serialized snapshot bundle swapped atomically for lock-free readers.
 #[derive(Debug, Clone)]
@@ -29,10 +47,11 @@ pub struct SnapshotBundle {
     snapshot_json: OnceLock<Bytes>,
     pub ipc_snapshot_postcard: Bytes,
     pub etag: String,
+    daemon_instance_id: u64,
 }
 
 impl SnapshotBundle {
-    fn from_snapshot(snap: CockpitSnapshot) -> Arc<Self> {
+    fn from_snapshot(snap: CockpitSnapshot, daemon_instance_id: u64) -> Arc<Self> {
         let etag = format!("\"seq-{}\"", snap.snapshot_seq);
         let snap_arc = Arc::new(snap);
         let resp = IpcResponse {
@@ -47,28 +66,40 @@ impl SnapshotBundle {
             snapshot_json: OnceLock::new(),
             ipc_snapshot_postcard: Bytes::from(postcard_vec),
             etag,
+            daemon_instance_id,
         })
     }
 
-    /// The unauthenticated loopback surfaces do not receive account or runtime identifiers.
-    pub fn public_snapshot(&self) -> CockpitSnapshot {
-        let mut public = (*self.snapshot).clone();
-        if let Some(api) = &mut public.colab_api {
-            api.monitor = None;
-        }
-        for acct in &mut public.accounts {
-            acct.monitor = None;
-            acct.profile.verified_subject_id = None;
-            acct.profile.keychain_service.clear();
-            acct.profile.keychain_account.clear();
-            acct.profile.gcp_project_id = None;
-            acct.profile.bq_billing_table = None;
-            acct.profile.gcloud_config = None;
-            acct.profile.adc_credentials_path = None;
-            if let Some(api) = &mut acct.colab_api {
-                api.monitor = None;
-                api.project_id.clear();
-            }
+    /// The allowlisted view. It is the only form of a snapshot that leaves over loopback HTTP,
+    /// which does not authenticate its caller.
+    pub fn public_snapshot_v4(&self) -> PublicSnapshot {
+        let mut public = PublicSnapshot::from_cockpit_snapshot(
+            &self.snapshot,
+            self.daemon_instance_id,
+            self.snapshot.known_ledger_age_s(),
+        );
+        // A v6 ledger lists every open lease in `runtime_leases`, also hardware that v3 cannot
+        // name. Copy the allowlisted fields by name.
+        if !self.snapshot.runtime_leases.is_empty() {
+            public.active_leases = self
+                .snapshot
+                .runtime_leases
+                .iter()
+                .map(|lease| PublicLeaseView {
+                    lease_id: lease.lease_id.clone(),
+                    profile_id: lease.profile_id.clone(),
+                    owner_id: lease.owner_id.clone(),
+                    lane: lease.lane,
+                    hardware_key: lease.hardware_key.clone(),
+                    state: lease.state,
+                    rate_max_mcu_h: lease.rate_max_mcu_h,
+                    reserved_mcu: lease.reserved_mcu,
+                    ttl_s: lease.ttl_s,
+                    tail_s: lease.tail_s,
+                    created_wall_s: lease.created_wall_s,
+                    release_confirmed_wall_s: lease.release_confirmed_wall_s,
+                })
+                .collect();
         }
         public
     }
@@ -76,7 +107,7 @@ impl SnapshotBundle {
     pub fn snapshot_json(&self) -> &Bytes {
         self.snapshot_json.get_or_init(|| {
             Bytes::from(
-                serde_json::to_vec(&self.public_snapshot()).unwrap_or_else(|_| b"{}".to_vec()),
+                serde_json::to_vec(&self.public_snapshot_v4()).unwrap_or_else(|_| b"{}".to_vec()),
             )
         })
     }
@@ -193,7 +224,17 @@ struct TelemetryMsg {
     reply: oneshot::Sender<()>,
 }
 
+/// One piece of ledger work. It returns the reply, which runs after the new snapshot is out.
+type LedgerJob = Box<dyn FnOnce(&mut LedgerWriter) -> Box<dyn FnOnce() + Send> + Send>;
+
 enum ActorMsg {
+    Ledger {
+        publish: bool,
+        job: LedgerJob,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
     Command {
         envelope: IpcEnvelope,
         reply: oneshot::Sender<IpcResponse>,
@@ -241,6 +282,53 @@ pub struct DaemonHandle {
     settlement_notify: Arc<Notify>,
     schema_version: i64,
     cooldown_s: u64,
+    policy: AdmissionPolicy,
+    clock: Arc<dyn SystemClockSource>,
+    provider: Option<Arc<ProviderRuntime>>,
+    daemon_instance_id: u64,
+    stop_notify: Arc<Notify>,
+    orchestrator_notify: Arc<Notify>,
+}
+
+/// What the v4 runtime control needs from its surroundings.
+#[derive(Clone)]
+pub struct RuntimeServices {
+    pub clock: Arc<dyn SystemClockSource>,
+    /// `None` when provider access is off. Requests that need the provider are then refused,
+    /// and stops are recorded but not sent.
+    pub provider: Option<Arc<ProviderRuntime>>,
+}
+
+/// A refusal of one v4 request.
+struct V4Error {
+    code: &'static str,
+    message: String,
+}
+
+impl V4Error {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<StoreError> for V4Error {
+    fn from(error: StoreError) -> Self {
+        let code = match error {
+            StoreError::IdempotencyConflict(_) => "idempotency_conflict",
+            StoreError::Domain(_) | StoreError::LeaseNotFound(_) | StoreError::OwnerNotFound(_) => {
+                "rejected"
+            }
+            _ => "ledger_error",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+fn stopped() -> StoreError {
+    StoreError::Domain("the daemon stopped".into())
 }
 
 fn now_wall_s() -> i64 {
@@ -250,28 +338,84 @@ fn now_wall_s() -> i64 {
         .unwrap_or(0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_snapshot(
-    engine: &mut CockpitEngine,
-    now_wall_s: i64,
-    doctor: &DoctorReport,
-    telemetry: &InMemoryTelemetry,
-    latest_bundle: &ArcSwap<SnapshotBundle>,
-    snapshot_tx: &watch::Sender<CockpitSnapshot>,
-    seq_tx: &watch::Sender<u64>,
-    shm: Option<&StatusShmWriter>,
-) {
-    if let Ok(snap) =
-        engine.capture_snapshot_with_telemetry(now_wall_s, true, doctor.clone(), telemetry)
-    {
-        let seq = snap.snapshot_seq;
-        if let Some(s) = shm {
-            s.publish(&snap);
+/// Everything that a new snapshot goes to.
+struct Publisher {
+    latest_bundle: Arc<ArcSwap<SnapshotBundle>>,
+    snapshot_tx: watch::Sender<CockpitSnapshot>,
+    seq_tx: watch::Sender<u64>,
+    shm: Option<StatusShmWriter>,
+    daemon_instance_id: u64,
+    /// Runtime control is on, but the daemon may not call the provider, so no stop is sent.
+    stops_paused: bool,
+}
+
+/// The status page only counts the leases. Count also those that v3 cannot name.
+fn publish_status_page(shm: &StatusShmWriter, snap: &CockpitSnapshot) {
+    if snap.runtime_leases.len() <= snap.active_leases.len() {
+        shm.publish(snap);
+        return;
+    }
+    let mut view = snap.clone();
+    view.active_leases.resize(
+        snap.runtime_leases.len(),
+        LeaseView {
+            lease_id: String::new(),
+            account_id: String::new(),
+            owner_id: String::new(),
+            lane: LaneKind::Gpu,
+            accelerator: Accelerator::L4Ada,
+            state: LeaseState::Unknown,
+            rate_max_mcu_h: MilliCu::ZERO,
+            reserved_mcu: MilliCu::ZERO,
+            ttl_s: Seconds(0),
+            tail_s: Seconds(0),
+            created_wall_s: 0,
+            release_confirmed_wall_s: None,
+            job_label: String::new(),
+        },
+    );
+    shm.publish(&view);
+}
+
+impl Publisher {
+    fn publish(
+        &self,
+        engine: &mut CockpitEngine,
+        now_wall_s: i64,
+        doctor: &DoctorReport,
+        telemetry: &InMemoryTelemetry,
+    ) {
+        let captured =
+            engine.capture_snapshot_with_telemetry(now_wall_s, true, doctor.clone(), telemetry);
+        let mut snap = match captured {
+            Ok(snap) => snap,
+            Err(error) => {
+                tracing::error!(%error, "cannot capture a snapshot");
+                return;
+            }
+        };
+        if self.stops_paused
+            && snap
+                .runtime_leases
+                .iter()
+                .any(|l| l.stop_requested_wall_s.is_some())
+        {
+            snap.stop_worker_alert = Some(
+                "A stop is recorded but not sent: provider access is off. \
+                 Check the runtime in Google Colab."
+                    .into(),
+            );
         }
-        let bundle = SnapshotBundle::from_snapshot(snap.clone());
-        latest_bundle.store(bundle);
-        let _ = snapshot_tx.send(snap);
-        let _ = seq_tx.send(seq);
+        let seq = snap.snapshot_seq;
+        if let Some(shm) = &self.shm {
+            publish_status_page(shm, &snap);
+        }
+        self.latest_bundle.store(SnapshotBundle::from_snapshot(
+            snap.clone(),
+            self.daemon_instance_id,
+        ));
+        let _ = self.snapshot_tx.send(snap);
+        let _ = self.seq_tx.send(seq);
     }
 }
 
@@ -287,28 +431,49 @@ impl DaemonHandle {
                 StoreError::Domain("Simulation requires an in-memory ledger".into()).into(),
             );
         }
-        Self::start(engine, None, true)
+        Self::start(engine, None, true, None)
     }
 
     pub fn spawn_with_shm(
         engine: CockpitEngine,
         shm_path: Option<&Path>,
     ) -> Result<Self, EngineError> {
-        Self::start(engine, shm_path, false)
+        Self::start(engine, shm_path, false, None)
+    }
+
+    /// A daemon with v4 runtime control. It takes its time and its provider from `services`.
+    pub fn spawn_runtime(
+        engine: CockpitEngine,
+        services: RuntimeServices,
+        shm_path: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        Self::start(engine, shm_path, false, Some(services))
     }
 
     fn start(
         mut engine: CockpitEngine,
         shm_path: Option<&Path>,
         simulation: bool,
+        services: Option<RuntimeServices>,
     ) -> Result<Self, EngineError> {
+        let runtime_services = services.is_some();
+        let (clock, provider) = match services {
+            Some(services) => (services.clock, services.provider),
+            None => (Arc::new(HostMacClock) as Arc<dyn SystemClockSource>, None),
+        };
         let shm_writer = match shm_path {
-            Some(p) => Some(StatusShmWriter::open_or_create(p).map_err(|e| {
-                EngineError::Store(StoreError::Io(e))
-            })?),
+            Some(p) => Some(
+                StatusShmWriter::open_or_create(p)
+                    .map_err(|e| EngineError::Store(StoreError::Io(e)))?,
+            ),
             None => None,
         };
-        let initial_clock = read_host_clock();
+        let daemon_instance_id = shm_writer.as_ref().map_or_else(
+            // Without a status page, any non-zero random number names this instance.
+            || (uuid::Uuid::new_v4().as_u128() as u64) | 1,
+            StatusShmWriter::daemon_instance_id,
+        );
+        let initial_clock = clock.sample();
         let initial_doctor = DoctorReport {
             checked_wall_s: initial_clock.wall_s,
             all_passed: true,
@@ -354,14 +519,16 @@ impl DaemonHandle {
             &initial_telemetry,
         )?;
         if let Some(ref s) = shm_writer {
-            s.publish(&initial_snap);
+            publish_status_page(s, &initial_snap);
         }
         let initial_seq = initial_snap.snapshot_seq;
         let schema_version = engine.schema_version();
         let cooldown_s = engine.policy().settle_cooldown_s.0;
+        let policy = *engine.policy();
 
         let latest_bundle = Arc::new(ArcSwap::from(SnapshotBundle::from_snapshot(
             initial_snap.clone(),
+            daemon_instance_id,
         )));
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snap);
         let (seq_tx, _seq_rx) = watch::channel(initial_seq);
@@ -372,9 +539,15 @@ impl DaemonHandle {
         let outbox_notify = Arc::new(Notify::new());
         let settlement_notify = Arc::new(Notify::new());
 
-        let writer_bundle = latest_bundle.clone();
-        let writer_snap_tx = snapshot_tx.clone();
-        let writer_seq_tx = seq_tx.clone();
+        let publisher = Publisher {
+            latest_bundle: latest_bundle.clone(),
+            snapshot_tx: snapshot_tx.clone(),
+            seq_tx: seq_tx.clone(),
+            shm: shm_writer,
+            daemon_instance_id,
+            stops_paused: runtime_services && provider.is_none(),
+        };
+        let writer_clock = clock.clone();
         let writer_outbox_notify = outbox_notify.clone();
         let writer_settlement_notify = settlement_notify.clone();
 
@@ -391,6 +564,7 @@ impl DaemonHandle {
                     let mut cached_doctor = initial_doctor;
                     let mut telemetry = initial_telemetry;
                     let mut staged_msg: Option<ActorMsg> = None;
+                    let mut shutdown_reply = None;
 
                     loop {
                         let msg = if let Some(pending) = staged_msg.take() {
@@ -409,8 +583,24 @@ impl DaemonHandle {
                             }
                         };
 
-                        let now = read_host_clock();
+                        let now = writer_clock.sample();
                         match msg {
+                            ActorMsg::Shutdown { reply } => {
+                                shutdown_reply = Some(reply);
+                                break;
+                            }
+                            ActorMsg::Ledger { publish, job } => {
+                                let reply = job(engine.writer_mut());
+                                if publish {
+                                    publisher.publish(
+                                        &mut engine,
+                                        now.wall_s,
+                                        &cached_doctor,
+                                        &telemetry,
+                                    );
+                                }
+                                reply();
+                            }
                             ActorMsg::ClockTick { reply } => {
                                 let res = engine
                                     .reaper_clock_tick(&now, 5)
@@ -432,15 +622,11 @@ impl DaemonHandle {
                                 if simulation {
                                     let _ = engine.auto_finalize_settled_leases(now.wall_s);
                                 }
-                                publish_snapshot(
+                                publisher.publish(
                                     &mut engine,
                                     now.wall_s,
                                     &cached_doctor,
                                     &telemetry,
-                                    &writer_bundle,
-                                    &writer_snap_tx,
-                                    &writer_seq_tx,
-                                    shm_writer.as_ref(),
                                 );
                                 let _ = reply.send(res);
                             }
@@ -453,7 +639,9 @@ impl DaemonHandle {
                                     .writer_mut()
                                     .record_colab_check_for_profile(&profile_id, &check)
                                     .is_ok();
-                                telemetry.account_colab_verified.insert(profile_id.clone(), ok);
+                                telemetry
+                                    .account_colab_verified
+                                    .insert(profile_id.clone(), ok);
                                 telemetry
                                     .account_colab_storage_error
                                     .insert(profile_id.clone(), !ok);
@@ -461,15 +649,11 @@ impl DaemonHandle {
                                     telemetry.colab_verified = ok;
                                     telemetry.colab_storage_error = !ok;
                                 }
-                                publish_snapshot(
+                                publisher.publish(
                                     &mut engine,
                                     now.wall_s,
                                     &cached_doctor,
                                     &telemetry,
-                                    &writer_bundle,
-                                    &writer_snap_tx,
-                                    &writer_seq_tx,
-                                    shm_writer.as_ref(),
                                 );
                                 let _ = reply.send(ok);
                             }
@@ -486,8 +670,13 @@ impl DaemonHandle {
                                         Err(_) => break,
                                     }
                                 }
-                                let mut global_sql_items: Vec<(&str, i64, bool, &str, Option<&str>)> =
-                                    Vec::new();
+                                let mut global_sql_items: Vec<(
+                                    &str,
+                                    i64,
+                                    bool,
+                                    &str,
+                                    Option<&str>,
+                                )> = Vec::new();
                                 for item in &batch {
                                     item.payload.apply_to_memory(&mut telemetry);
                                     if let Some(pid) = item.payload.account_profile_id() {
@@ -530,15 +719,11 @@ impl DaemonHandle {
                                     }
                                 }
                                 let _ = engine.upsert_telemetry_batch(&global_sql_items);
-                                publish_snapshot(
+                                publisher.publish(
                                     &mut engine,
                                     now.wall_s,
                                     &cached_doctor,
                                     &telemetry,
-                                    &writer_bundle,
-                                    &writer_snap_tx,
-                                    &writer_seq_tx,
-                                    shm_writer.as_ref(),
                                 );
                                 for item in batch {
                                     let _ = item.reply.send(());
@@ -546,15 +731,11 @@ impl DaemonHandle {
                             }
                             ActorMsg::UpdateDoctor { report, reply } => {
                                 cached_doctor = report;
-                                publish_snapshot(
+                                publisher.publish(
                                     &mut engine,
                                     now.wall_s,
                                     &cached_doctor,
                                     &telemetry,
-                                    &writer_bundle,
-                                    &writer_snap_tx,
-                                    &writer_seq_tx,
-                                    shm_writer.as_ref(),
                                 );
                                 let _ = reply.send(());
                             }
@@ -576,15 +757,11 @@ impl DaemonHandle {
                                     continue;
                                 }
                                 let _ = engine.set_outbox_status(outbox_id, status, now.wall_s);
-                                publish_snapshot(
+                                publisher.publish(
                                     &mut engine,
                                     now.wall_s,
                                     &cached_doctor,
                                     &telemetry,
-                                    &writer_bundle,
-                                    &writer_snap_tx,
-                                    &writer_seq_tx,
-                                    shm_writer.as_ref(),
                                 );
                                 let _ = reply.send(());
                             }
@@ -605,15 +782,11 @@ impl DaemonHandle {
                                     .auto_finalize_settled_leases(now.wall_s)
                                     .unwrap_or_default();
                                 if !finalized.is_empty() {
-                                    publish_snapshot(
+                                    publisher.publish(
                                         &mut engine,
                                         now.wall_s,
                                         &cached_doctor,
                                         &telemetry,
-                                        &writer_bundle,
-                                        &writer_snap_tx,
-                                        &writer_seq_tx,
-                                        shm_writer.as_ref(),
                                     );
                                 }
                                 let _ = reply.send(finalized);
@@ -653,20 +826,22 @@ impl DaemonHandle {
                                     writer_settlement_notify.notify_one();
                                 }
                                 if effects.mutated {
-                                    publish_snapshot(
+                                    publisher.publish(
                                         &mut engine,
                                         now.wall_s,
                                         &cached_doctor,
                                         &telemetry,
-                                        &writer_bundle,
-                                        &writer_snap_tx,
-                                        &writer_seq_tx,
-                                        shm_writer.as_ref(),
                                     );
                                 }
                                 let _ = reply.send(effects.response);
                             }
                         }
+                    }
+                    // Close the ledger before the caller of `shutdown` continues.
+                    drop(engine);
+                    drop(publisher);
+                    if let Some(reply) = shutdown_reply {
+                        let _ = reply.send(());
                     }
                 });
             })
@@ -684,7 +859,632 @@ impl DaemonHandle {
             settlement_notify,
             schema_version,
             cooldown_s,
+            policy,
+            clock,
+            provider,
+            daemon_instance_id,
+            stop_notify: Arc::new(Notify::new()),
+            orchestrator_notify: Arc::new(Notify::new()),
         })
+    }
+
+    /// The time source of this daemon. It is the host clock unless a test replaced it.
+    pub fn now(&self) -> ClockSample {
+        self.clock.sample()
+    }
+
+    pub fn provider(&self) -> Option<Arc<ProviderRuntime>> {
+        self.provider.clone()
+    }
+
+    pub fn daemon_instance_id(&self) -> u64 {
+        self.daemon_instance_id
+    }
+
+    pub fn stop_notifier(&self) -> Arc<Notify> {
+        self.stop_notify.clone()
+    }
+
+    pub fn orchestrator_notifier(&self) -> Arc<Notify> {
+        self.orchestrator_notify.clone()
+    }
+
+    /// Stop the writer thread and wait until it closed the ledger. Queued work ahead of this call
+    /// still runs; later calls fail.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .normal_tx
+            .send(ActorMsg::Shutdown { reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    async fn ledger_job<T: Send + 'static>(
+        &self,
+        urgent: bool,
+        publish: bool,
+        work: impl FnOnce(&mut LedgerWriter) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let (tx, rx) = oneshot::channel();
+        let job: LedgerJob = Box::new(move |writer| {
+            let result = work(writer);
+            Box::new(move || {
+                let _ = tx.send(result);
+            })
+        });
+        let message = ActorMsg::Ledger { publish, job };
+        let sent = if urgent {
+            self.priority_tx.send(message).is_ok()
+        } else {
+            self.normal_tx.send(message).await.is_ok()
+        };
+        if !sent {
+            return Err(stopped());
+        }
+        rx.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Run a ledger change and publish a new snapshot.
+    pub(crate) async fn ledger<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut LedgerWriter) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.ledger_job(false, true, work).await
+    }
+
+    /// Read from the ledger on the writer thread.
+    pub(crate) async fn ledger_read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut LedgerWriter) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.ledger_job(false, false, work).await
+    }
+
+    /// [`Self::ledger`] ahead of all queued telemetry. For stops.
+    pub(crate) async fn ledger_urgent<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut LedgerWriter) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.ledger_job(true, true, work).await
+    }
+
+    pub(crate) async fn ledger_urgent_read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut LedgerWriter) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.ledger_job(true, false, work).await
+    }
+
+    pub(crate) async fn account(&self, profile_id: &str) -> Option<AccountProfileView> {
+        let id = profile_id.to_string();
+        self.ledger_urgent_read(move |writer| {
+            Ok(writer
+                .list_accounts()?
+                .into_iter()
+                .find(|a| a.profile_id == id))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Record a stop of exactly these leases and wake the stop worker.
+    pub(crate) async fn stop_leases(
+        &self,
+        key: String,
+        lease_ids: Vec<String>,
+        reason: String,
+    ) -> Result<StopRecord, StoreError> {
+        let now = self.now().wall_s;
+        let record = self
+            .ledger_urgent(move |writer| {
+                writer.record_stop_selected(&key, &lease_ids, &reason, now)
+            })
+            .await?;
+        self.stop_notify.notify_one();
+        self.settlement_notify.notify_one();
+        Ok(record)
+    }
+
+    /// Handle one IPC v4 request.
+    ///
+    /// The socket server must first check the caller and, for a human-gated request, the Touch ID
+    /// proof. This method checks only that such a request carries a proof that names exactly this
+    /// request.
+    pub async fn dispatch_v4(&self, envelope: PublicIpcEnvelope) -> PublicIpcResponse {
+        let key = envelope.idempotency_key.clone();
+        let result = if envelope.protocol_version != PROTOCOL_VERSION_V4 {
+            Err(V4Error::new(
+                "protocol_mismatch",
+                format!(
+                    "expected protocol v{PROTOCOL_VERSION_V4}, received v{}",
+                    envelope.protocol_version
+                ),
+            ))
+        } else if envelope.request.tier() == IpcTier::HumanGated
+            && !envelope.human_auth.as_ref().is_some_and(|proof| {
+                envelope
+                    .request
+                    .canonical_request_hash()
+                    .is_ok_and(|hash| hash == proof.canonical_request_sha256)
+            })
+        {
+            Err(V4Error::new(
+                "human_auth_required",
+                "This request needs a proof of approval for exactly these values.",
+            ))
+        } else {
+            self.route_v4(envelope).await
+        };
+        let (ok, payload) = match result {
+            Ok(payload) => (
+                !matches!(payload, PublicIpcPayload::RuntimeRejected { .. }),
+                payload,
+            ),
+            Err(error) => (
+                false,
+                PublicIpcPayload::Error {
+                    code: error.code.into(),
+                    message: error.message,
+                },
+            ),
+        };
+        PublicIpcResponse {
+            protocol_version: PROTOCOL_VERSION_V4,
+            ok,
+            idempotency_key: key,
+            payload,
+        }
+    }
+
+    async fn route_v4(&self, envelope: PublicIpcEnvelope) -> Result<PublicIpcPayload, V4Error> {
+        use PublicIpcRequest as R;
+        let PublicIpcEnvelope {
+            idempotency_key: key,
+            caller,
+            human_auth,
+            request,
+            ..
+        } = envelope;
+        let ack = |message: String| Ok(PublicIpcPayload::Ack { message });
+        let snapshot = || Ok(PublicIpcPayload::Snapshot(self.latest_snapshot_arc()));
+        match request {
+            R::StopSelected { lease_ids, reason } => {
+                self.stop_v4(key, lease_ids, reason, false).await
+            }
+            R::StopAllConfirmed {
+                expected_lease_ids,
+                reason,
+            } => self.stop_v4(key, expected_lease_ids, reason, true).await,
+            R::Disconnect {
+                lease_id,
+                connection_id,
+            } => {
+                let now = self.now().wall_s;
+                let closed = self
+                    .ledger_urgent(move |writer| {
+                        writer.disconnect_connection(&lease_id, connection_id.as_deref(), now)
+                    })
+                    .await?;
+                ack(format!(
+                    "Closed {closed} connection(s). The runtime keeps running."
+                ))
+            }
+            R::ApproveRuntime(wanted) => {
+                let approval = self.new_approval(
+                    human_auth,
+                    NewApprovalFields {
+                        kind: ApprovalKind::Runtime,
+                        profile_id: wanted.profile_id,
+                        owner_id: wanted.owner_id,
+                        hardware_key: wanted.hardware_key,
+                        workload: wanted.workload,
+                        sleep_policy: wanted.sleep_policy,
+                        diagnostic_sha256: None,
+                        max_ttl_s: wanted.max_ttl_s,
+                        max_reservation_mcu: wanted.max_reservation_mcu,
+                        expires_wall_s: wanted.expires_wall_s,
+                    },
+                )?;
+                self.issue_approval_v4(approval).await
+            }
+            R::ApproveCalibration(wanted) => {
+                if wanted.diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
+                    return Err(V4Error::new(
+                        "rejected",
+                        "The diagnostic hash does not match the program of this build.",
+                    ));
+                }
+                if wanted.max_ttl_s.0 == 0
+                    || wanted.max_ttl_s.0 > CALIBRATION_MAX_TTL_S
+                    || wanted.max_reservation_mcu.0 > CALIBRATION_MAX_RESERVATION_MCU
+                {
+                    return Err(V4Error::new(
+                        "rejected",
+                        "A calibration runs at most 1200 s and reserves at most 33 CU.",
+                    ));
+                }
+                let approval = self.new_approval(
+                    human_auth,
+                    NewApprovalFields {
+                        kind: ApprovalKind::Calibration,
+                        profile_id: wanted.profile_id,
+                        owner_id: wanted.owner_id,
+                        hardware_key: wanted.hardware_key,
+                        workload: WorkloadProfile::Calibration,
+                        sleep_policy: SleepPolicy::StopOnSleep,
+                        diagnostic_sha256: Some(wanted.diagnostic_sha256),
+                        max_ttl_s: wanted.max_ttl_s,
+                        max_reservation_mcu: wanted.max_reservation_mcu,
+                        expires_wall_s: wanted.expires_wall_s,
+                    },
+                )?;
+                self.issue_approval_v4(approval).await
+            }
+            R::StartCalibration {
+                approval_id,
+                profile_id,
+                ttl_s,
+                diagnostic_sha256,
+            } => {
+                if diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
+                    return Err(V4Error::new(
+                        "rejected",
+                        "The diagnostic hash does not match the program of this build.",
+                    ));
+                }
+                let id = approval_id.clone();
+                let approval = self
+                    .ledger_read(move |writer| writer.approval_record(&id))
+                    .await?
+                    .filter(|a| a.kind == ApprovalKind::Calibration && a.profile_id == profile_id)
+                    .ok_or_else(|| {
+                        V4Error::new(
+                            "rejected",
+                            "No calibration approval with this ID and account.",
+                        )
+                    })?;
+                let request = RuntimeLeaseRequest {
+                    profile_id,
+                    owner_id: approval.owner_id,
+                    hardware_key: approval.hardware_key,
+                    workload: WorkloadProfile::Calibration,
+                    sleep_policy: approval.sleep_policy,
+                    ttl_s,
+                    tail_s: None,
+                    job_label: "calibration C1".into(),
+                    approval_id: Some(approval_id),
+                    replacing_lease_id: None,
+                };
+                self.admit_v4(key, request, Some(diagnostic_sha256)).await
+            }
+            R::ClearReconciliation { note } => {
+                let now = self.now().wall_s;
+                self.ledger(move |writer| writer.clear_reconciliation_flag(now, &note))
+                    .await?;
+                ack("Reconciliation cleared.".into())
+            }
+            R::ConfirmAmbiguousAbsent { lease_id, note } => {
+                let now = self.now().wall_s;
+                self.ledger(move |writer| writer.confirm_ambiguous_absent(&lease_id, &note, now))
+                    .await?;
+                self.settlement_notify.notify_one();
+                ack("Absence confirmed. The settlement cooldown started.".into())
+            }
+            R::ClearUnresolvedHold {
+                settlement_id,
+                note,
+            } => {
+                let now = self.now().wall_s;
+                self.ledger(move |writer| writer.clear_unresolved_hold(&settlement_id, &note, now))
+                    .await?;
+                ack("Unresolved hold closed.".into())
+            }
+            R::UpsertAccount(a) => {
+                let request = IpcRequest::UpsertAccount {
+                    profile_id: a.profile_id,
+                    alias: a.alias,
+                    short_code: a.short_code,
+                    colab_auth: a.colab_auth,
+                    keychain_service: a.keychain_service,
+                    keychain_account: a.keychain_account,
+                    gcp_project_id: a.gcp_project_id,
+                    bq_billing_table: a.bq_billing_table,
+                    gcloud_config: a.gcloud_config,
+                    adc_credentials_path: a.adc_credentials_path,
+                    enabled: a.enabled,
+                };
+                self.forward_v3(key, caller, request).await
+            }
+            R::RequestRuntime(request) => {
+                if request.workload == WorkloadProfile::Calibration {
+                    return Err(V4Error::new("rejected", "Use StartCalibration."));
+                }
+                self.admit_v4(key, request, None).await
+            }
+            R::ConnectRuntime { lease_id } => {
+                let lease = self
+                    .ledger_read(move |writer| writer.runtime_lease(&lease_id))
+                    .await?;
+                if lease.state != LeaseState::Active || lease.stop_requested_wall_s.is_some() {
+                    return Err(V4Error::new("rejected", "The runtime is not active."));
+                }
+                // The loopback proxy that holds the provider token is a later work unit.
+                Err(V4Error::new(
+                    "connect_unavailable",
+                    "This build has no local runtime proxy. No connection was opened.",
+                ))
+            }
+            R::SetActiveAgyAccount { profile_id } => {
+                let request = IpcRequest::SetActiveAgyAccount { profile_id };
+                self.forward_v3(key, caller, request).await
+            }
+            R::RecordGcpSpend {
+                account_id,
+                owner_id,
+                project_id,
+                route,
+                cost_uusd,
+            } => {
+                let request = IpcRequest::RecordGcpSpend {
+                    account_id,
+                    owner_id,
+                    project_id,
+                    route,
+                    cost_uusd,
+                };
+                self.forward_v3(key, caller, request).await
+            }
+            R::RecordFlowUsage {
+                owner_id,
+                video_delta,
+                music_delta,
+                note,
+            } => {
+                let request = IpcRequest::RecordFlowUsage {
+                    owner_id,
+                    video_delta,
+                    music_delta,
+                    note,
+                };
+                self.forward_v3(key, caller, request).await
+            }
+            R::TriggerReconcile => {
+                let detection = self
+                    .trigger_clock_tick()
+                    .await
+                    .map_err(|e| V4Error::new("reconcile_error", e))?;
+                self.orchestrator_notify.notify_one();
+                self.stop_notify.notify_one();
+                self.settlement_notify.notify_one();
+                ack(format!("Clock reconcile tick: {detection:?}"))
+            }
+            R::SyncTelemetry => {
+                self.forward_v3(key, caller, IpcRequest::SyncTelemetry)
+                    .await
+            }
+            R::SyncTelemetryWait => {
+                self.forward_v3(key, caller, IpcRequest::SyncTelemetryWait)
+                    .await
+            }
+            R::RefreshColab => {
+                if self.provider.is_none() {
+                    return self.forward_v3(key, caller, IpcRequest::RefreshColab).await;
+                }
+                let accounts = self.ledger_read(|writer| writer.list_accounts()).await?;
+                for account in accounts.into_iter().filter(|a| a.enabled) {
+                    if let Err(error) = observe_profile(self, &account.profile_id).await {
+                        tracing::warn!(profile_id = %account.profile_id, %error, "refresh failed");
+                    }
+                }
+                snapshot()
+            }
+            R::RefreshColabAccount { profile_id } => {
+                if self.provider.is_none() {
+                    let request = IpcRequest::RefreshColabAccount { profile_id };
+                    return self.forward_v3(key, caller, request).await;
+                }
+                observe_profile(self, &profile_id)
+                    .await
+                    .map_err(|e| V4Error::new("refresh_failed", e))?;
+                snapshot()
+            }
+            R::Ping => Ok(PublicIpcPayload::Pong {
+                daemon_pid: std::process::id(),
+                daemon_instance_id: self.daemon_instance_id,
+                ledger_version: self.schema_version,
+                protocol_version: PROTOCOL_VERSION_V4,
+            }),
+            // One answer only: the socket server turns a subscription into a stream.
+            R::GetSnapshot | R::Subscribe { .. } => snapshot(),
+            R::RunDoctor => self.forward_v3(key, caller, IpcRequest::RunDoctor).await,
+            R::RunLocalProbes => {
+                self.forward_v3(key, caller, IpcRequest::RunLocalProbes)
+                    .await
+            }
+            R::Search { query, limit } => {
+                self.forward_v3(key, caller, IpcRequest::Search { query, limit })
+                    .await
+            }
+        }
+    }
+
+    async fn stop_v4(
+        &self,
+        key: String,
+        lease_ids: Vec<String>,
+        reason: String,
+        all: bool,
+    ) -> Result<PublicIpcPayload, V4Error> {
+        let now = self.now().wall_s;
+        // A client key must never match the key of an automatic stop: the reaper would then get
+        // a conflict instead of a stop.
+        let key = format!("ipc:{key}");
+        let record = self
+            .ledger_urgent(move |writer| {
+                if all {
+                    writer.record_stop_all_confirmed(&key, &lease_ids, &reason, now)
+                } else {
+                    writer.record_stop_selected(&key, &lease_ids, &reason, now)
+                }
+            })
+            .await?;
+        self.stop_notify.notify_one();
+        self.settlement_notify.notify_one();
+        Ok(PublicIpcPayload::StopAccepted {
+            outcome: if !record.outbox_ids.is_empty() {
+                KillOutcome::StopRequested
+            } else if !record.voided.is_empty() {
+                // None of them ever had a runtime.
+                KillOutcome::Settled
+            } else {
+                // The provider already confirmed the release.
+                KillOutcome::SettlementPending
+            },
+            affected_lease_ids: record.affected,
+            outbox_ids: record.outbox_ids,
+        })
+    }
+
+    fn new_approval(
+        &self,
+        human_auth: Option<ultra_contract::HumanAuthProof>,
+        fields: NewApprovalFields,
+    ) -> Result<NewApproval, V4Error> {
+        let proof = human_auth
+            .ok_or_else(|| V4Error::new("human_auth_required", "The approval has no proof."))?;
+        let now = self.now().wall_s;
+        if fields.expires_wall_s <= now {
+            return Err(V4Error::new("rejected", "The approval is already expired."));
+        }
+        Ok(NewApproval {
+            approval_id: format!("appr-{}", uuid::Uuid::new_v4().simple()),
+            kind: fields.kind,
+            profile_id: fields.profile_id,
+            // The ledger fills it from the account, inside the job that stores the approval.
+            verified_subject_id: String::new(),
+            owner_id: fields.owner_id,
+            hardware_key: fields.hardware_key,
+            workload: fields.workload,
+            sleep_policy: fields.sleep_policy,
+            diagnostic_sha256: fields.diagnostic_sha256,
+            max_ttl_s: fields.max_ttl_s,
+            max_reservation_mcu: fields.max_reservation_mcu,
+            created_wall_s: now,
+            expires_wall_s: fields.expires_wall_s,
+            human_auth_nonce: proof.policy_nonce,
+            canonical_request_sha256: proof.canonical_request_sha256,
+        })
+    }
+
+    async fn issue_approval_v4(
+        &self,
+        mut approval: NewApproval,
+    ) -> Result<PublicIpcPayload, V4Error> {
+        let view = self
+            .ledger(move |writer| {
+                approval.verified_subject_id = writer
+                    .list_accounts()?
+                    .into_iter()
+                    .find(|a| a.profile_id == approval.profile_id)
+                    .and_then(|a| a.verified_subject_id)
+                    .ok_or_else(|| {
+                        StoreError::Domain("the account has no verified Google identity yet".into())
+                    })?;
+                writer.issue_approval(&approval)?;
+                Ok(ApprovalSummaryView {
+                    approval_id: approval.approval_id,
+                    kind: approval.kind,
+                    profile_id: approval.profile_id,
+                    owner_id: approval.owner_id,
+                    hardware_key: approval.hardware_key,
+                    max_ttl_s: approval.max_ttl_s,
+                    max_reservation_mcu: approval.max_reservation_mcu,
+                    expires_wall_s: approval.expires_wall_s,
+                    consumed_by_lease_id: None,
+                })
+            })
+            .await?;
+        Ok(PublicIpcPayload::ApprovalIssued(view))
+    }
+
+    async fn admit_v4(
+        &self,
+        key: String,
+        wanted: RuntimeLeaseRequest,
+        diagnostic_sha256: Option<String>,
+    ) -> Result<PublicIpcPayload, V4Error> {
+        if self.provider.is_none() {
+            return Err(V4Error::new("runtime_disabled", "Provider access is off."));
+        }
+        // Admission reads the newest check, so make sure that it is recent. A calibration needs
+        // one that is at most 60 s old. A failed read makes admission refuse with its reasons.
+        if let Err(error) = observe_profile(self, &wanted.profile_id).await {
+            tracing::warn!(profile_id = %wanted.profile_id, %error, "read before admission failed");
+        }
+        let now = self.now();
+        let policy = self.policy;
+        let request = RuntimeAdmissionRequest {
+            idempotency_key: key,
+            lease_id: format!("lease-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            profile_id: wanted.profile_id,
+            owner_id: wanted.owner_id,
+            hardware_key: wanted.hardware_key,
+            workload: wanted.workload,
+            sleep_policy: wanted.sleep_policy,
+            ttl_s: wanted.ttl_s,
+            tail_s: wanted.tail_s,
+            job_label: wanted.job_label,
+            approval_id: wanted.approval_id,
+            diagnostic_sha256,
+            replacing_lease_id: wanted.replacing_lease_id,
+            now_wall_s: now.wall_s,
+            now_monotonic_ns: now.monotonic_ns,
+        };
+        let outcome = self
+            .ledger(move |writer| writer.admit_runtime_lease(&policy, &request))
+            .await?;
+        Ok(match outcome.lease_id {
+            Some(lease_id) => {
+                self.orchestrator_notify.notify_one();
+                PublicIpcPayload::RuntimeAdmitted {
+                    lease_id,
+                    decision: outcome.decision,
+                }
+            }
+            None => PublicIpcPayload::RuntimeRejected {
+                decision: outcome.decision,
+            },
+        })
+    }
+
+    async fn forward_v3(
+        &self,
+        idempotency_key: String,
+        caller: String,
+        request: IpcRequest,
+    ) -> Result<PublicIpcPayload, V4Error> {
+        let response = self
+            .dispatch(IpcEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                idempotency_key,
+                caller,
+                request,
+            })
+            .await;
+        match response.payload {
+            IpcPayload::Snapshot(snap) => Ok(PublicIpcPayload::Snapshot(snap)),
+            IpcPayload::SearchResults(hits) => Ok(PublicIpcPayload::SearchResults(hits)),
+            IpcPayload::Ack { message } => Ok(PublicIpcPayload::Ack { message }),
+            IpcPayload::Error { code, message } => {
+                Err(V4Error::new("request_failed", format!("{code}: {message}")))
+            }
+            _ => Err(V4Error::new("request_failed", "Unexpected reply.")),
+        }
     }
 
     pub fn cooldown_s(&self) -> u64 {
@@ -898,9 +1698,10 @@ impl DaemonHandle {
                 let snap = self.latest_snapshot_arc();
                 let q = query.clone();
                 let lim = (*limit).clamp(1, 50);
-                let hits = tokio::task::spawn_blocking(move || search_local_knowledge(&snap, &q, lim))
-                    .await
-                    .unwrap_or_default();
+                let hits =
+                    tokio::task::spawn_blocking(move || search_local_knowledge(&snap, &q, lim))
+                        .await
+                        .unwrap_or_default();
                 return IpcResponse {
                     protocol_version: PROTOCOL_VERSION,
                     ok: true,
@@ -1213,6 +2014,20 @@ impl DaemonHandle {
         })
         .await
     }
+}
+
+/// The values that a person confirmed for one approval.
+struct NewApprovalFields {
+    kind: ApprovalKind,
+    profile_id: String,
+    owner_id: String,
+    hardware_key: String,
+    workload: WorkloadProfile,
+    sleep_policy: SleepPolicy,
+    diagnostic_sha256: Option<String>,
+    max_ttl_s: Seconds,
+    max_reservation_mcu: MilliCu,
+    expires_wall_s: i64,
 }
 
 struct CommandOutcome {
@@ -1624,11 +2439,9 @@ fn handle_envelope(
                         )),
                     }
                 }
-                Err(e) => CommandOutcome::unchanged(error_resp(
-                    idem,
-                    "active_agy_error",
-                    &e.to_string(),
-                )),
+                Err(e) => {
+                    CommandOutcome::unchanged(error_resp(idem, "active_agy_error", &e.to_string()))
+                }
             }
         }
         IpcRequest::TriggerReconcile => {
@@ -1658,11 +2471,7 @@ fn handle_envelope(
     }
 }
 
-fn search_local_knowledge(
-    snap: &CockpitSnapshot,
-    query: &str,
-    limit: usize,
-) -> Vec<SearchHitView> {
+fn search_local_knowledge(snap: &CockpitSnapshot, query: &str, limit: usize) -> Vec<SearchHitView> {
     let rag_path = std::env::var_os("ULTRA_RAG_DB_PATH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| crate::default_state_dir().join("rag.db"));

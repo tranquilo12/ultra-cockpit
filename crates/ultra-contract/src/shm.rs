@@ -771,6 +771,13 @@ mod tests {
                     agy: None,
                 },
             ],
+            runtime_leases: vec![],
+            stop_timelines: vec![],
+            settlements: vec![],
+            owner_monthly_usage: vec![],
+            hardware_catalog: vec![],
+            pending_approvals: vec![],
+            stop_worker_alert: None,
         }
     }
 

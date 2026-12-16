@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use ultra_contract::{
     AccountAgyStatusView, AccountProfileView, AccountSnapshotView, AdmissionBannerState,
-    AgyQuotaView, AllowanceSummaryView, AuditEventView, BenchReceiptView, CockpitSnapshot,
-    ColabApiStatusView, DEFAULT_PROFILE_ID, DoctorReport, GateRecordView, GateStatus,
-    GcpBillingView, LeaseView, LiveServiceProbeView, OutboxItemView, OwnerBudgetView,
-    PROTOCOL_VERSION, SearchHitView, SettlementStatusView, SocketEvidenceState,
+    AgyQuotaView, AllowanceSummaryView, ApprovalKind, ApprovalSummaryView, AuditEventView,
+    BenchReceiptView, CockpitSnapshot, ColabApiStatusView, DEFAULT_PROFILE_ID, DoctorReport,
+    GateRecordView, GateStatus, GcpBillingView, HardwareCatalogItemView, LeaseView,
+    LiveServiceProbeView, OutboxItemView, OwnerBudgetView, OwnerMonthlyUsageView, PROTOCOL_VERSION,
+    RuntimeLeaseV4View, SearchHitView, SettlementRecordView, SettlementStatusView,
+    SocketEvidenceState, StopStage, StopStageEventView, StopTimelineView,
 };
 use ultra_domain::{
     Accelerator, AdmissionPolicy, BenchVerdict, DataTier, FlowCredits, LaneKind, LeaseState,
@@ -17,6 +19,16 @@ use ultra_domain::{
 
 use crate::StoreError;
 use crate::monitor::parse_auth_key;
+use crate::runtime_control::{
+    RuntimeLeaseRecord, STOP_ALERT_FAILURES, budget_period_utc, read_runtime_leases,
+    stop_effects_in,
+};
+
+/// Blindness age that shows in the alert.
+const BLIND_ALERT_S: i64 = 60;
+/// Most stop timelines and settlement records in one snapshot.
+const STOP_TIMELINE_LIMIT: i64 = 16;
+const SETTLEMENT_LIMIT: i64 = 32;
 
 /// Typed live telemetry cached in daemon memory to bypass JSON serialize/deserialize on every snapshot.
 #[derive(Debug, Clone, Default)]
@@ -125,7 +137,10 @@ pub fn read_snapshot_with_in_memory_telemetry(
         )?
         .query_row([], |r| r.get(0))?;
 
-    let mut active_leases = Vec::new();
+    // Every non-terminal lease, for the totals. `unnamed` are those with hardware that v3 cannot
+    // name: they count everywhere and appear only in `runtime_leases`.
+    let mut ledger_leases = Vec::new();
+    let mut unnamed: HashSet<String> = HashSet::new();
     let mut combined_rate: i64 = 0;
     {
         let sql = if has_accounts_table {
@@ -160,14 +175,17 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 row?;
             let lane = LaneKind::parse(&lane_s)
                 .ok_or_else(|| StoreError::Domain(format!("invalid lane: {lane_s}")))?;
-            let acc = Accelerator::parse(&acc_s)
-                .ok_or_else(|| StoreError::Domain(format!("invalid acc: {acc_s}")))?;
+            // The placeholder never leaves this function: `unnamed` leases are filtered out.
+            let acc = Accelerator::parse(&acc_s).unwrap_or_else(|| {
+                unnamed.insert(id.clone());
+                Accelerator::L4Ada
+            });
             let st = LeaseState::parse(&st_s)
                 .ok_or_else(|| StoreError::Domain(format!("invalid state: {st_s}")))?;
             if st.potentially_burning() {
                 combined_rate = combined_rate.saturating_add(rate);
             }
-            active_leases.push(LeaseView {
+            ledger_leases.push(LeaseView {
                 lease_id: id,
                 account_id: acct_id,
                 owner_id: owner,
@@ -218,7 +236,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
-            let reserved = active_leases
+            let reserved = ledger_leases
                 .iter()
                 .filter(|l| l.owner_id == id)
                 .fold(0_i64, |sum, l| sum.saturating_add(l.reserved_mcu.0));
@@ -404,9 +422,10 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 } else {
                     serde_json::from_str::<AgyQuotaView>(&payload).ok()
                 };
-                let effective_obs = parsed.as_ref().and_then(|q| q.observed_wall_s).or(
-                    if obs > 0 { Some(obs) } else { None },
-                );
+                let effective_obs = parsed
+                    .as_ref()
+                    .and_then(|q| q.observed_wall_s)
+                    .or(if obs > 0 { Some(obs) } else { None });
                 account_agy_map.insert(
                     pid,
                     AccountAgyStatusView {
@@ -532,14 +551,10 @@ pub fn read_snapshot_with_in_memory_telemetry(
 
     for profile in profiles {
         let pid = profile.profile_id.clone();
-        let acct_recon =
-            account_recon_map.get(&pid).copied().unwrap_or(false)
-                || (pid == DEFAULT_PROFILE_ID && reconciliation_pending != 0);
-        let acct_leases_count = active_leases
-            .iter()
-            .filter(|l| l.account_id == pid)
-            .count() as u32;
-        let acct_rate: i64 = active_leases
+        let acct_recon = account_recon_map.get(&pid).copied().unwrap_or(false)
+            || (pid == DEFAULT_PROFILE_ID && reconciliation_pending != 0);
+        let acct_leases_count = ledger_leases.iter().filter(|l| l.account_id == pid).count() as u32;
+        let acct_rate: i64 = ledger_leases
             .iter()
             .filter(|l| l.account_id == pid && l.state.potentially_burning())
             .fold(0_i64, |sum, l| sum.saturating_add(l.rate_max_mcu_h.0));
@@ -550,7 +565,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
             &pid,
             now_wall_s,
             policy.max_balance_age_s.0,
-            &active_leases,
+            &ledger_leases,
             acct_unresolved,
         )?;
         let acct_verified = in_memory_telemetry.is_none_or(|mem| {
@@ -606,10 +621,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
             None
         };
 
-        let (local_spent, local_reserved, local_hourly) = local_gcp_by_profile
-            .get(&pid)
-            .copied()
-            .unwrap_or((0, 0, 0));
+        let (local_spent, local_reserved, local_hourly) =
+            local_gcp_by_profile.get(&pid).copied().unwrap_or((0, 0, 0));
         let acct_gcp_billing = account_gcp_map.get(&pid).cloned().or_else(|| {
             if pid == DEFAULT_PROFILE_ID {
                 gcp_billing.clone()
@@ -854,19 +867,17 @@ pub fn read_snapshot_with_in_memory_telemetry(
         _ => SocketEvidenceState::Unknown,
     };
 
-    let any_pending_mcu = accounts.iter().any(|a| {
-        a.monitor
-            .as_ref()
-            .is_some_and(|m| m.pending_mcu.0 > 0)
-    });
+    let any_pending_mcu = accounts
+        .iter()
+        .any(|a| a.monitor.as_ref().is_some_and(|m| m.pending_mcu.0 > 0));
     let any_account_recon =
         reconciliation_pending != 0 || accounts.iter().any(|a| a.reconciliation_pending);
-    let settling = active_leases
+    let settling = ledger_leases
         .iter()
         .any(|l| matches!(l.state, LeaseState::Settling | LeaseState::ReleaseConfirmed))
         || any_pending_mcu;
     let unresolved = any_account_recon
-        || active_leases
+        || ledger_leases
             .iter()
             .any(|l| matches!(l.state, LeaseState::Unknown | LeaseState::StopRequested));
     let settlement = SettlementStatusView {
@@ -904,6 +915,21 @@ pub fn read_snapshot_with_in_memory_telemetry(
         None
     };
 
+    let has_runtime_control: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtimes')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let v4 = if has_runtime_control {
+        read_runtime_views(conn, now_wall_s, policy.settle_cooldown_s.0)?
+    } else {
+        RuntimeViews::default()
+    };
+    let active_leases = ledger_leases
+        .into_iter()
+        .filter(|l| !unnamed.contains(&l.lease_id))
+        .collect();
+
     let elapsed_tenths = (start.elapsed().as_micros() / 100).min(u32::MAX as u128) as u32;
 
     Ok(CockpitSnapshot {
@@ -937,10 +963,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
             oldest_tranche_age_days: 0,
             gcp_spent_uusd: MicroUsd(fleet_gcp_spent_uusd),
             gcp_active_cap_uusd: MicroUsd(
-                policy
-                    .gcp_active_ceiling_uusd
-                    .0
-                    .saturating_mul(fleet_scale),
+                policy.gcp_active_ceiling_uusd.0.saturating_mul(fleet_scale),
             ),
             gcp_hourly_uusd: MicroUsd(fleet_gcp_hourly_uusd),
             gcp_hourly_stop_uusd: policy.gcp_hourly_stop_uusd,
@@ -964,6 +987,399 @@ pub fn read_snapshot_with_in_memory_telemetry(
         local_services,
         colab_api: primary_api.or(colab_api),
         accounts,
+        runtime_leases: v4.leases,
+        stop_timelines: v4.timelines,
+        settlements: v4.settlements,
+        owner_monthly_usage: v4.owner_usage,
+        hardware_catalog: v4.catalog,
+        pending_approvals: v4.approvals,
+        stop_worker_alert: v4.alert,
+    })
+}
+
+/// The Release 2.0 parts of a snapshot.
+#[derive(Default)]
+struct RuntimeViews {
+    leases: Vec<RuntimeLeaseV4View>,
+    timelines: Vec<StopTimelineView>,
+    settlements: Vec<SettlementRecordView>,
+    owner_usage: Vec<OwnerMonthlyUsageView>,
+    catalog: Vec<HardwareCatalogItemView>,
+    approvals: Vec<ApprovalSummaryView>,
+    alert: Option<String>,
+}
+
+fn lease_view(lease: &RuntimeLeaseRecord) -> RuntimeLeaseV4View {
+    RuntimeLeaseV4View {
+        lease_id: lease.lease_id.clone(),
+        profile_id: lease.profile_id.clone(),
+        owner_id: lease.owner_id.clone(),
+        lane: LaneKind::parse(&lease.lane),
+        hardware_key: lease.hardware_key.clone(),
+        workload: lease.workload,
+        state: lease.state,
+        sleep_policy: lease.sleep_policy,
+        rate_max_mcu_h: lease.rate_max_mcu_h,
+        reserved_mcu: lease.reserved_mcu,
+        ttl_s: lease.ttl_s,
+        tail_s: lease.tail_s,
+        created_wall_s: lease.created_wall_s,
+        deadline_wall_s: lease.deadline_wall_s,
+        stop_requested_wall_s: lease.stop_requested_wall_s,
+        release_confirmed_wall_s: lease.release_confirmed_wall_s,
+        quarantined: lease.quarantined,
+        verified_subject_id: lease.verified_subject_id.clone(),
+        runtime_id: lease.runtime_id.clone(),
+        image_version: lease.image_version.clone(),
+        job_label: lease.job_label.clone(),
+    }
+}
+
+fn optional_wall(
+    conn: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row(parameters, |r| r.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// The progress of one stop. Each stage comes only from its own stored evidence: a later stage
+/// never fills in an earlier one.
+fn stop_timeline(
+    conn: &Connection,
+    lease: &RuntimeLeaseRecord,
+    now_wall_s: i64,
+    cooldown_s: u64,
+) -> Result<StopTimelineView, StoreError> {
+    let id = lease.lease_id.as_str();
+    let cooldown = i64::try_from(cooldown_s).unwrap_or(i64::MAX);
+    let mut events = Vec::new();
+    let mut reached = |stage, wall_s: Option<i64>| {
+        if let Some(wall_s) = wall_s {
+            events.push(StopStageEventView { stage, wall_s });
+        }
+    };
+    reached(StopStage::StopRequested, lease.stop_requested_wall_s);
+    let mut recorded = optional_wall(
+        conn,
+        "SELECT MIN(created_wall_s) FROM effect_outbox
+         WHERE lease_id = ?1
+           AND effect_kind IN ('UNASSIGN_RUNTIME', 'EMERGENCY_KILL', 'STOP_RUNTIME')",
+        params![id],
+    )?;
+    // A stop that cancels an unsent create leaves no stop command, only the closed start.
+    if recorded.is_none() && lease.state == LeaseState::Voided {
+        recorded = optional_wall(
+            conn,
+            "SELECT updated_wall_s FROM effect_outbox
+             WHERE lease_id = ?1 AND effect_kind = 'START_RUNTIME' AND status = 'ACKED'",
+            params![id],
+        )?;
+    }
+    reached(StopStage::StopRecorded, recorded);
+    reached(
+        StopStage::ProviderAccepted,
+        optional_wall(
+            conn,
+            "SELECT MIN(updated_wall_s) FROM provider_operations
+             WHERE lease_id = ?1 AND op_kind = 'DELETE' AND state IN ('ACCEPTED', 'SUCCEEDED')",
+            params![id],
+        )?,
+    );
+    reached(
+        StopStage::RemovalConfirmed,
+        optional_wall(
+            conn,
+            "SELECT COALESCE(last_absent_check_wall_s, last_seen_wall_s) FROM runtimes
+             WHERE lease_id = ?1 AND state = 'REMOVAL_CONFIRMED'",
+            params![id],
+        )?,
+    );
+    if let (Some(released), Some(subject)) =
+        (lease.release_confirmed_wall_s, &lease.verified_subject_id)
+    {
+        reached(
+            StopStage::PostCooldownObserved,
+            optional_wall(
+                conn,
+                "SELECT MIN(checked_wall_s) FROM colab_checks
+                 WHERE profile_id = ?1 AND account_id = ?2 AND success = 1
+                   AND checked_wall_s >= ?3",
+                params![lease.profile_id, subject, released.saturating_add(cooldown)],
+            )?,
+        );
+    }
+    reached(
+        StopStage::SettlementResolved,
+        optional_wall(
+            conn,
+            "SELECT resolved_wall_s FROM settlements WHERE lease_id = ?1",
+            params![id],
+        )?,
+    );
+
+    let (deletes, accepted): (bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_operations
+                       WHERE lease_id = ?1 AND op_kind = 'DELETE'),
+                EXISTS(SELECT 1 FROM provider_operations
+                       WHERE lease_id = ?1 AND op_kind = 'DELETE'
+                         AND state IN ('ACCEPTED', 'SUCCEEDED'))",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let attempts: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(attempts), 0) FROM effect_outbox
+         WHERE lease_id = ?1
+           AND effect_kind IN ('UNASSIGN_RUNTIME', 'EMERGENCY_KILL', 'STOP_RUNTIME')",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let failing = stop_effects_in(conn)?
+        .iter()
+        .any(|e| e.lease_id == id && e.consecutive_failures >= STOP_ALERT_FAILURES);
+    let open = !lease.state.is_terminal();
+    let cooldown_remaining_s = lease
+        .release_confirmed_wall_s
+        .filter(|_| {
+            matches!(
+                lease.state,
+                LeaseState::ReleaseConfirmed | LeaseState::Settling
+            )
+        })
+        .map(|at| {
+            at.saturating_add(cooldown)
+                .saturating_sub(now_wall_s)
+                .max(0) as u64
+        });
+    Ok(StopTimelineView {
+        lease_id: lease.lease_id.clone(),
+        events,
+        provider_acceptance_not_observed: deletes && !accepted,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        manual_action_required: open
+            && (failing || lease.quarantined || lease.ready_for_absent_confirmation(now_wall_s)),
+        cooldown_remaining_s,
+    })
+}
+
+/// What a person must know now: a stop that the daemon cannot confirm, a create that needs a
+/// decision, or a lease that it cannot watch.
+fn operator_alert(
+    conn: &Connection,
+    open: &[RuntimeLeaseRecord],
+    now_wall_s: i64,
+) -> Result<Option<String>, StoreError> {
+    let effects = stop_effects_in(conn)?;
+    let mut alerts = Vec::new();
+    for lease in open {
+        let id = lease.lease_id.as_str();
+        let stopped = lease.stop_requested_wall_s.is_some();
+        if let Some(effect) = effects
+            .iter()
+            .find(|e| e.lease_id == id && e.consecutive_failures >= STOP_ALERT_FAILURES)
+        {
+            alerts.push(format!(
+                "Stop not confirmed for {id} after {} attempts. Check it in Google Colab.",
+                effect.attempts
+            ));
+        } else if lease.ready_for_absent_confirmation(now_wall_s) {
+            alerts.push(format!(
+                "No runtime seen for {id}. Check Google Colab, then confirm its absence."
+            ));
+        } else if stopped && lease.quarantined {
+            alerts.push(format!(
+                "{id} is from before runtime control. Stop it in Google Colab."
+            ));
+        }
+    }
+    for lease in open {
+        if lease.deadline_wall_s.is_none()
+            || lease.quarantined
+            || !matches!(
+                lease.state,
+                LeaseState::Starting | LeaseState::Active | LeaseState::Unknown
+            )
+        {
+            continue;
+        }
+        let Some(subject) = &lease.verified_subject_id else {
+            continue;
+        };
+        let last = optional_wall(
+            conn,
+            "SELECT MAX(checked_wall_s) FROM colab_checks
+             WHERE profile_id = ?1 AND account_id = ?2 AND success = 1",
+            params![lease.profile_id, subject],
+        )?;
+        let since = last.map_or(lease.created_wall_s, |at| at.max(lease.created_wall_s));
+        let blind_s = now_wall_s.saturating_sub(since);
+        if blind_s >= BLIND_ALERT_S {
+            alerts.push(format!(
+                "No verified account reading for {} for {blind_s} s.",
+                lease.lease_id
+            ));
+        }
+    }
+    alerts.truncate(3);
+    Ok((!alerts.is_empty()).then(|| alerts.join(" ")))
+}
+
+fn read_runtime_views(
+    conn: &Connection,
+    now_wall_s: i64,
+    cooldown_s: u64,
+) -> Result<RuntimeViews, StoreError> {
+    let open = read_runtime_leases(conn, None)?;
+
+    let stopped: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT lease_id FROM leases WHERE stop_requested_wall_s IS NOT NULL
+             ORDER BY state IN ('RELEASED','VOIDED'), stop_requested_wall_s DESC, lease_id
+             LIMIT ?1",
+        )?;
+        stmt.query_map([STOP_TIMELINE_LIMIT], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut timelines = Vec::with_capacity(stopped.len());
+    for id in stopped {
+        if let Some(lease) = read_runtime_leases(conn, Some(&id))?.pop() {
+            timelines.push(stop_timeline(conn, &lease, now_wall_s, cooldown_s)?);
+        }
+    }
+
+    let settlements = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT settlement_id, lease_id, profile_id, owner_id, reserved_mcu, estimated_mcu,
+                    observed_delta_mcu, settled_mcu, unresolved_mcu, unattributed_mcu,
+                    resolved_wall_s
+             FROM settlements
+             ORDER BY resolved_wall_s IS NULL DESC, created_wall_s DESC, lease_id LIMIT ?1",
+        )?;
+        stmt.query_map([SETTLEMENT_LIMIT], |r| {
+            Ok(SettlementRecordView {
+                settlement_id: r.get(0)?,
+                lease_id: r.get(1)?,
+                profile_id: r.get(2)?,
+                owner_id: r.get(3)?,
+                reserved_mcu: MilliCu(r.get(4)?),
+                estimated_mcu: MilliCu(r.get(5)?),
+                observed_delta_mcu: r.get::<_, Option<i64>>(6)?.map(MilliCu),
+                settled_mcu: MilliCu(r.get(7)?),
+                unresolved_mcu: MilliCu(r.get(8)?),
+                unattributed_mcu: MilliCu(r.get(9)?),
+                resolved_wall_s: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    // One query for all projects, because this runs for every published snapshot. The terms are
+    // those of `owner_remaining_mcu_for_period`.
+    let period = budget_period_utc(now_wall_s);
+    let owner_usage = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT o.owner_id, o.colab_limit_mcu, COALESCE(u.settled_mcu, 0),
+                    COALESCE(u.unresolved_mcu, 0), COALESCE(r.reserved_mcu, 0)
+             FROM owner_budgets o
+             LEFT JOIN owner_monthly_usage u
+                    ON u.owner_id = o.owner_id AND u.budget_period = ?1
+             LEFT JOIN (
+                 SELECT l.owner_id, SUM(MAX(
+                        l.reserved_mcu - COALESCE(s.settled_mcu + s.unresolved_mcu, 0), 0))
+                        AS reserved_mcu
+                 FROM leases l LEFT JOIN settlements s ON s.lease_id = l.lease_id
+                 WHERE l.state NOT IN ('RELEASED','VOIDED')
+                 GROUP BY l.owner_id
+             ) r ON r.owner_id = o.owner_id
+             ORDER BY o.colab_limit_mcu DESC, o.owner_id",
+        )?;
+        stmt.query_map(params![period], |row| {
+            let (limit, settled, unresolved, reserved): (i64, i64, i64, i64) =
+                (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+            Ok(OwnerMonthlyUsageView {
+                owner_id: row.get(0)?,
+                month: period.clone(),
+                colab_settled_mcu: MilliCu(settled),
+                colab_reserved_mcu: MilliCu(reserved),
+                colab_unresolved_mcu: MilliCu(unresolved),
+                colab_limit_mcu: MilliCu(limit),
+                colab_remaining_mcu: MilliCu(
+                    limit
+                        .saturating_sub(settled)
+                        .saturating_sub(unresolved)
+                        .saturating_sub(reserved)
+                        .max(0),
+                ),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let catalog = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT hardware_key, lane, eligible, allocatable, calibrated_rate_mcu_h,
+                    observed_vram_mb, rate_observed_wall_s
+             FROM hardware_catalog ORDER BY hardware_key LIMIT 64",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(HardwareCatalogItemView {
+                hardware_key: r.get(0)?,
+                lane: r
+                    .get::<_, Option<String>>(1)?
+                    .and_then(|lane| LaneKind::parse(&lane)),
+                eligible: r.get(2)?,
+                allocatable: r.get(3)?,
+                calibrated_rate_mcu_h: r.get::<_, Option<i64>>(4)?.map(MilliCu),
+                observed_vram_mb: r
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|mb| u64::try_from(mb).ok()),
+                rate_observed_wall_s: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let approvals = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT approval_id, kind, profile_id, owner_id, hardware_key, max_ttl_s,
+                    max_reservation_mcu, expires_wall_s
+             FROM approvals
+             WHERE consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL
+               AND expires_wall_s > ?1
+             ORDER BY created_wall_s DESC, approval_id LIMIT 32",
+        )?;
+        stmt.query_map([now_wall_s], |r| {
+            Ok(ApprovalSummaryView {
+                approval_id: r.get(0)?,
+                kind: if r.get::<_, String>(1)? == "CALIBRATION" {
+                    ApprovalKind::Calibration
+                } else {
+                    ApprovalKind::Runtime
+                },
+                profile_id: r.get(2)?,
+                owner_id: r.get(3)?,
+                hardware_key: r.get(4)?,
+                max_ttl_s: Seconds(r.get::<_, i64>(5)?.max(0) as u64),
+                max_reservation_mcu: MilliCu(r.get(6)?),
+                expires_wall_s: r.get(7)?,
+                consumed_by_lease_id: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+
+    Ok(RuntimeViews {
+        alert: operator_alert(conn, &open, now_wall_s)?,
+        leases: open.iter().map(lease_view).collect(),
+        timelines,
+        settlements,
+        owner_usage,
+        catalog,
+        approvals,
     })
 }
 
