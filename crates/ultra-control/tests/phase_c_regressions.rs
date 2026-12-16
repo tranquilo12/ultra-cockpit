@@ -218,9 +218,13 @@ async fn a_deposit_in_the_settlement_window_holds_the_estimate_and_g11_is_inconc
     harness.orchestrator().step().await;
     harness.stop(&lease).await;
     harness.stop_worker().step().await;
-    harness.clock.advance(1_200);
-    // A grant arrives: the balance is above the start.
+    // A grant arrives in the cooldown, and the last balance is again below the start: the two
+    // ends alone would show a use of 300 mCU.
+    harness.clock.advance(600);
     harness.sim.set_usage(743.0, 0.0, 0);
+    observe_profile(&harness.daemon, PROFILE).await.unwrap();
+    harness.clock.advance(600);
+    harness.sim.set_usage(742.2, 0.0, 0);
     assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
     let settlement = harness.snapshot().settlements[0].clone();
     assert_eq!(settlement.observed_delta_mcu, Some(MilliCu::ZERO));
