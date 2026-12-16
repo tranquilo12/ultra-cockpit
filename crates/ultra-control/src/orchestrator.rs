@@ -382,13 +382,17 @@ pub(crate) async fn measure_burn(
     lease.runtime_id.as_ref()?;
     let from = lease.runtime_first_seen_wall_s?;
     let profile = lease.profile_id.clone();
-    let readings = daemon
-        .ledger_read(move |writer| writer.verified_readings(&profile, &subject, 0, to_wall_s))
+    let window = daemon
+        .ledger_read(move |writer| {
+            writer.verified_readings_from_baseline(&profile, &subject, from, to_wall_s)
+        })
         .await
         .ok()?;
-    let baseline = readings.iter().rposition(|r| r.checked_wall_s <= from)?;
-    let window = &readings[baseline..];
     let (first, latest) = (window.first()?, window.last()?);
+    // Without a reading from before the sighting there is no baseline.
+    if first.checked_wall_s > from {
+        return None;
+    }
     // The runtime did its work until the stop. Its balance change runs until the removal.
     let active_to = lease
         .stop_requested_wall_s

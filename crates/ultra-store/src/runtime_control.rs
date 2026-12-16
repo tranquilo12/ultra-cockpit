@@ -3648,6 +3648,30 @@ impl LedgerWriter {
         Ok(())
     }
 
+    /// The last verified reading at or before `from`, then each one up to `to`, oldest first.
+    ///
+    /// It reads only the rows of that span, so a long history does not slow the writer thread.
+    pub fn verified_readings_from_baseline(
+        &self,
+        profile_id: &str,
+        expected_subject_id: &str,
+        from_wall_s: i64,
+        to_wall_s: i64,
+    ) -> Result<Vec<VerifiedColabReading>, StoreError> {
+        let baseline: Option<i64> = self.conn.query_row(
+            "SELECT MAX(checked_wall_s) FROM colab_checks
+             WHERE profile_id = ?1 AND account_id = ?2 AND success = 1 AND checked_wall_s <= ?3",
+            params![profile_id, expected_subject_id, from_wall_s],
+            |r| r.get(0),
+        )?;
+        self.verified_readings(
+            profile_id,
+            expected_subject_id,
+            baseline.unwrap_or(from_wall_s),
+            to_wall_s,
+        )
+    }
+
     /// Successful verified readings of a profile in `[from, to]`, oldest first.
     pub fn verified_readings(
         &self,
