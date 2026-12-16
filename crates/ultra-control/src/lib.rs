@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod lock;
 pub mod mcp;
 mod monitor;
+pub mod power;
 pub mod pwa;
 pub mod reaper;
 pub mod runtime;
