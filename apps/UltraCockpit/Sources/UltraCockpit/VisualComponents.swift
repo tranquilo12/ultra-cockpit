@@ -439,15 +439,16 @@ struct QuietCapsuleButton: View {
             .foregroundStyle(labelColor)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+            // A continuous capsule with a stroke draws a tick at each end. A circular one does not.
             .background(
                 bgColor,
-                in: Capsule()
+                in: Capsule(style: .circular)
             )
             .overlay(
-                Capsule()
+                Capsule(style: .circular)
                     .strokeBorder(borderColor, lineWidth: 0.85)
             )
-            .contentShape(Capsule())
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(QuietPressButtonStyle(pressedScale: 0.96))
         .disabled(isDisabled)
