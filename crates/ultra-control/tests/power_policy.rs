@@ -120,6 +120,16 @@ fn real_assertion_smoke() {
     backend.release_assertion(id).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn rapid_backend_create_and_drop_never_deadlocks() {
+    use ultra_control::power::MacOsPowerBackend;
+    for _ in 0..20 {
+        let backend = MacOsPowerBackend::new().unwrap();
+        drop(backend);
+    }
+}
+
 struct SubscribedBackend {
     inner: Backend,
     events: Mutex<Option<mpsc::Receiver<PowerEvent>>>,

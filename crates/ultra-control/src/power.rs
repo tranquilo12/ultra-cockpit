@@ -200,7 +200,7 @@ mod macos {
     use std::ptr;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     };
     use std::thread::{self, JoinHandle};
@@ -245,7 +245,7 @@ mod macos {
         fn CFRunLoopGetCurrent() -> CfRef;
         fn CFRunLoopAddSource(run_loop: CfRef, source: CfRef, mode: CfRef);
         fn CFRunLoopRemoveSource(run_loop: CfRef, source: CfRef, mode: CfRef);
-        fn CFRunLoopRun();
+        fn CFRunLoopRunInMode(mode: CfRef, seconds: f64, return_after_source_handled: u8) -> i32;
         fn CFRunLoopStop(run_loop: CfRef);
     }
     struct CfString(CfRef);
@@ -271,6 +271,7 @@ mod macos {
     struct CallbackContext {
         sender: Mutex<Option<mpsc::Sender<PowerEvent>>>,
         root: AtomicU32,
+        stopped: AtomicBool,
     }
     unsafe extern "C" fn callback(
         context: *mut c_void,
@@ -324,6 +325,7 @@ mod macos {
             let context = Arc::new(CallbackContext {
                 sender: Mutex::new(Some(event_tx)),
                 root: AtomicU32::new(0),
+                stopped: AtomicBool::new(false),
             });
             let thread_context = Arc::clone(&context);
             let thread = thread::Builder::new()
@@ -353,6 +355,8 @@ mod macos {
                         let _ = ready_tx.send(Err(-1));
                         return;
                     }
+                    // SAFETY: `context` was just created on this thread and remains valid until teardown.
+                    unsafe { &*context }.root.store(root, Ordering::Release);
                     // SAFETY: The notification port is live on its owning thread.
                     let source = unsafe { IONotificationPortGetRunLoopSource(port) };
                     if source.is_null() {
@@ -374,8 +378,11 @@ mod macos {
                         r
                     };
                     if ready_tx.send(Ok((root, run_loop as usize))).is_ok() {
-                        // SAFETY: This thread owns the installed source and its run loop.
-                        unsafe { CFRunLoopRun() };
+                        // SAFETY: This thread owns the installed source, context, and run loop.
+                        while !unsafe { &*context }.stopped.load(Ordering::Acquire) {
+                            // SAFETY: This thread owns the installed source and its run loop.
+                            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
+                        }
                     }
                     // SAFETY: The run loop has returned, so callbacks cannot run during teardown.
                     unsafe {
@@ -437,6 +444,8 @@ mod macos {
     }
     impl Drop for MacOsPowerBackend {
         fn drop(&mut self) {
+            self.stop_events();
+            self.context.stopped.store(true, Ordering::Release);
             // SAFETY: The retained run loop remains valid until after the thread joins.
             unsafe { CFRunLoopStop(self.run_loop as CfRef) };
             if let Ok(slot) = self.thread.get_mut()
