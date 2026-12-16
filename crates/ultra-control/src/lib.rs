@@ -8,6 +8,7 @@
 //! - IPC v4 runtime control: orchestrator, stop worker and settlement watcher
 
 pub mod adc;
+pub mod attach;
 pub mod colab;
 pub mod collectors;
 pub mod gcp_http;

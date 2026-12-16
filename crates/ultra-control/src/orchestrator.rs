@@ -97,6 +97,10 @@ impl ProviderRuntime {
         &self.provisioner
     }
 
+    pub(crate) fn attacher(&self) -> &ColabAttacher {
+        &self.attacher
+    }
+
     /// A stop client with its own connection pool.
     pub fn new_terminator(&self) -> Result<ColabTerminator, ProviderError> {
         ColabTerminator::new(self.config.clone())

@@ -38,6 +38,7 @@ use ultra_store::{
     StopRecord, StoreError, search_rag_db,
 };
 
+use crate::attach::{AttachError, AttachProxyRegistry};
 use crate::orchestrator::{ProviderRuntime, observe_profile};
 
 /// Immutable, pre-serialized snapshot bundle swapped atomically for lock-free readers.
@@ -289,6 +290,7 @@ pub struct DaemonHandle {
     daemon_instance_id: u64,
     stop_notify: Arc<Notify>,
     orchestrator_notify: Arc<Notify>,
+    attach_proxies: AttachProxyRegistry,
 }
 
 /// What the v4 runtime control needs from its surroundings.
@@ -311,6 +313,23 @@ impl V4Error {
         Self {
             code,
             message: message.into(),
+        }
+    }
+}
+
+impl From<AttachError> for V4Error {
+    fn from(error: AttachError) -> Self {
+        let code = match &error {
+            AttachError::Disabled => "runtime_disabled",
+            AttachError::Rejected(_) => "rejected",
+            AttachError::Ledger(_) => "ledger_error",
+            AttachError::Session(_) | AttachError::Provider(_) | AttachError::Listen(_) => {
+                "connect_failed"
+            }
+        };
+        match error {
+            AttachError::Ledger(error) => error.into(),
+            other => Self::new(code, other.to_string()),
         }
     }
 }
@@ -868,6 +887,7 @@ impl DaemonHandle {
             daemon_instance_id,
             stop_notify: Arc::new(Notify::new()),
             orchestrator_notify: Arc::new(Notify::new()),
+            attach_proxies: AttachProxyRegistry::default(),
         })
     }
 
@@ -896,9 +916,19 @@ impl DaemonHandle {
         self.orchestrator_notify.clone()
     }
 
+    /// A handle for a proxy session. It does not keep the proxies alive, so they stop when the
+    /// last handle of a caller goes.
+    pub(crate) fn detached_from_proxies(&self) -> Self {
+        Self {
+            attach_proxies: AttachProxyRegistry::default(),
+            ..self.clone()
+        }
+    }
+
     /// Stop the writer thread and wait until it closed the ledger. Queued work ahead of this call
     /// still runs; later calls fail.
     pub async fn shutdown(&self) {
+        self.attach_proxies.revoke_all();
         let (reply, rx) = oneshot::channel();
         if self
             .normal_tx
@@ -1005,6 +1035,7 @@ impl DaemonHandle {
                 writer.record_stop_selected(&key, &lease_ids, &reason, now)
             })
             .await?;
+        self.attach_proxies.revoke_leases(&record.affected);
         self.stop_notify.notify_one();
         self.settlement_notify.notify_one();
         Ok(record)
@@ -1084,6 +1115,9 @@ impl DaemonHandle {
                 lease_id,
                 connection_id,
             } => {
+                // Revoke first: a ledger failure must not leave the proxy open.
+                self.attach_proxies
+                    .revoke(&lease_id, connection_id.as_deref());
                 let now = self.now().wall_s;
                 let closed = self
                     .ledger_urgent(move |writer| {
@@ -1227,17 +1261,8 @@ impl DaemonHandle {
                 self.admit_v4(key, request, None).await
             }
             R::ConnectRuntime { lease_id } => {
-                let lease = self
-                    .ledger_read(move |writer| writer.runtime_lease(&lease_id))
-                    .await?;
-                if lease.state != LeaseState::Active || lease.stop_requested_wall_s.is_some() {
-                    return Err(V4Error::new("rejected", "The runtime is not active."));
-                }
-                // The loopback proxy that holds the provider token is a later work unit.
-                Err(V4Error::new(
-                    "connect_unavailable",
-                    "This build has no local runtime proxy. No connection was opened.",
-                ))
+                let view = self.attach_proxies.connect(self, &lease_id).await?;
+                Ok(PublicIpcPayload::ConnectionReady(view))
             }
             R::SetActiveAgyAccount { profile_id } => {
                 let request = IpcRequest::SetActiveAgyAccount { profile_id };
@@ -1353,6 +1378,7 @@ impl DaemonHandle {
                 }
             })
             .await?;
+        self.attach_proxies.revoke_leases(&record.affected);
         self.stop_notify.notify_one();
         self.settlement_notify.notify_one();
         Ok(PublicIpcPayload::StopAccepted {
