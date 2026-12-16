@@ -1329,3 +1329,38 @@ async fn a_shutdown_right_after_a_slow_release_keeps_the_g1_failure() {
         )]
     );
 }
+
+#[tokio::test]
+async fn a_capacity_failure_of_the_create_operation_costs_nothing() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.reserved_lease(3_600).await;
+    let operation = |body: &str| Fault::Reply {
+        status: 200,
+        body: body.into(),
+    };
+    harness.sim.inject_once(
+        Route::CreateRuntime,
+        operation(r#"{"name":"operations/create-x"}"#),
+    );
+    harness.sim.inject_once(
+        Route::GetOperation,
+        operation(r#"{"name":"operations/create-x"}"#),
+    );
+    let mut orchestrator = harness.orchestrator();
+    orchestrator.step().await;
+    // The operation waits for capacity, and then fails with code 8.
+    harness.clock.advance(120);
+    harness.sim.inject(
+        Route::GetOperation,
+        operation(r#"{"name":"operations/create-x","done":true,"error":{"code":8}}"#),
+    );
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+
+    let settlement = harness.snapshot().settlements[0].clone();
+    assert_eq!(settlement.estimated_mcu, MilliCu::ZERO);
+    assert_eq!(settlement.unresolved_mcu, MilliCu::ZERO);
+}

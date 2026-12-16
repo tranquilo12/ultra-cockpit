@@ -270,10 +270,13 @@ CREATE TABLE provider_operations (
     state TEXT NOT NULL CHECK(state IN ('INTENT','SENT','ACCEPTED','SUCCEEDED','FAILED','AMBIGUOUS')),
     definite_non_creating_refusal INTEGER NOT NULL DEFAULT 0
         CHECK(definite_non_creating_refusal IN (0, 1)),
+    -- The accepted create operation ended without capacity, so it made nothing.
+    no_capacity INTEGER NOT NULL DEFAULT 0 CHECK(no_capacity IN (0, 1)),
     http_status INTEGER,
     created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
     updated_wall_s INTEGER NOT NULL CHECK(updated_wall_s >= 0),
-    CHECK(definite_non_creating_refusal = 0 OR (op_kind = 'CREATE' AND state = 'FAILED'))
+    CHECK(definite_non_creating_refusal = 0 OR (op_kind = 'CREATE' AND state = 'FAILED')),
+    CHECK(no_capacity = 0 OR (op_kind = 'CREATE' AND state = 'FAILED'))
 ) STRICT;
 
 CREATE UNIQUE INDEX provider_operations_one_create_per_runtime
@@ -314,6 +317,11 @@ BEGIN
         WHEN NEW.definite_non_creating_refusal > OLD.definite_non_creating_refusal
              AND OLD.state NOT IN ('INTENT','SENT')
             THEN RAISE(ABORT, 'a definite refusal must answer the create request directly')
+        WHEN NEW.no_capacity < OLD.no_capacity
+            THEN RAISE(ABORT, 'a capacity failure is permanent')
+        WHEN NEW.no_capacity > OLD.no_capacity
+             AND NOT (OLD.state = 'ACCEPTED' AND NEW.state = 'FAILED')
+            THEN RAISE(ABORT, 'a capacity failure must end an accepted create')
     END;
 END;
 
@@ -501,9 +509,9 @@ BEGIN
     END;
 END;
 
--- Who holds the lease, what it reserved and when its release was confirmed never change.
--- `runtime_id`, `image_version`, `approval_id`, `stop_requested_wall_s` and `settled_wall_s` are
--- filled in later, so they are not here.
+-- Who holds the lease, what it reserved, when it must end and when its release was confirmed
+-- never change. `runtime_id`, `image_version`, `approval_id`, `stop_requested_wall_s` and
+-- `settled_wall_s` are filled in later, so they are not here.
 CREATE TRIGGER leases_identity_immutable
 BEFORE UPDATE ON leases
 WHEN NEW.profile_id IS NOT OLD.profile_id
@@ -516,6 +524,11 @@ WHEN NEW.profile_id IS NOT OLD.profile_id
   OR NEW.tail_s IS NOT OLD.tail_s
   OR NEW.reserved_mcu IS NOT OLD.reserved_mcu
   OR NEW.created_wall_s IS NOT OLD.created_wall_s
+  OR NEW.rate_max_mcu_h IS NOT OLD.rate_max_mcu_h
+  OR NEW.deadline_wall_s IS NOT OLD.deadline_wall_s
+  OR NEW.deadline_monotonic_ns IS NOT OLD.deadline_monotonic_ns
+  OR NEW.quarantined IS NOT OLD.quarantined
+  OR NEW.sleep_policy IS NOT OLD.sleep_policy
   OR (OLD.release_confirmed_wall_s IS NOT NULL
       AND NEW.release_confirmed_wall_s IS NOT OLD.release_confirmed_wall_s)
 BEGIN

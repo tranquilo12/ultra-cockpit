@@ -33,12 +33,12 @@ fn estimate(lease: &RuntimeLeaseRecord) -> (i64, MilliCu) {
     let duration = lease
         .release_confirmed_wall_s
         .map_or(0, |released| (released - lease.created_wall_s).max(0));
-    // A refused create made nothing, so it used nothing.
-    let refused = lease
-        .create
-        .as_ref()
-        .is_some_and(|create| create.definite_non_creating_refusal);
-    let burn = if refused {
+    // A refused create made nothing, so it used nothing. So did one whose accepted operation
+    // then found no capacity.
+    let made_nothing = lease.create.as_ref().is_some_and(|create| {
+        create.definite_non_creating_refusal || create.confirmed_no_capacity
+    });
+    let burn = if made_nothing {
         0
     } else {
         let product = i128::from(lease.rate_max_mcu_h.0) * i128::from(duration);

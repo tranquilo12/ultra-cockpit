@@ -185,6 +185,31 @@ def check_v6_lease_rules() -> int:
     reject("stop latch", "UPDATE leases SET state = 'STARTING' WHERE lease_id = 'g4'")
     reject("stop latch", "UPDATE leases SET stop_requested_wall_s = NULL WHERE lease_id = 'g4'")
 
+    # What the lease reserved and when it must end never change. A lower rate passes each other
+    # rule, so only the identity rule can refuse it.
+    for change in (
+        "rate_max_mcu_h = rate_max_mcu_h - 1",
+        "deadline_wall_s = 1",
+        "deadline_monotonic_ns = 1",
+        "quarantined = 1",
+        "sleep_policy = 'KEEP_RUNNING'",
+    ):
+        reject("immutable", f"UPDATE leases SET {change} WHERE lease_id = 'g4'")
+
+    # Only an accepted create that then fails can show that the provider had no capacity.
+    conn.execute(
+        "INSERT INTO provider_operations(lease_id, op_kind, request_id, runtime_id, state, "
+        "created_wall_s, updated_wall_s) VALUES ('g4', 'CREATE', 'r2', 'rt2', 'INTENT', 1, 1)"
+    )
+    on_r2 = "UPDATE provider_operations SET {} WHERE request_id = 'r2'"
+    conn.execute(on_r2.format("state = 'SENT'"))
+    reject("capacity failure", on_r2.format("state = 'FAILED', no_capacity = 1"))
+    conn.execute(on_r2.format("state = 'ACCEPTED'"))
+    # The create is still accepted, so nothing says that it failed.
+    reject("capacity failure", on_r2.format("no_capacity = 1"))
+    conn.execute(on_r2.format("state = 'FAILED', no_capacity = 1"))
+    reject("permanent", on_r2.format("no_capacity = 0"))
+
     reject("DELETE forbidden", "DELETE FROM leases")
     reject("DELETE forbidden", "DELETE FROM provider_operations")
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

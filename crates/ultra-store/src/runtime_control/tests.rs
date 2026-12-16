@@ -45,6 +45,8 @@ struct Row<'a> {
     subject: Option<String>,
     accelerator: Accelerator,
     state: &'a str,
+    /// The wall-clock and continuous-clock deadlines, which never change after the insert.
+    deadline: (Option<i64>, Option<i64>),
 }
 
 impl<'a> Row<'a> {
@@ -55,6 +57,7 @@ impl<'a> Row<'a> {
             subject: Some(subject('a')),
             accelerator,
             state,
+            deadline: (None, None),
         }
     }
 
@@ -74,8 +77,9 @@ impl<'a> Row<'a> {
             "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
                 rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
                 release_confirmed_wall_s, settled_wall_s, job_label, profile_id,
-                verified_subject_id, hardware_key)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, 600, 960, ?7, ?8, ?9, ?10, 'test', ?11, ?12, ?13)",
+                verified_subject_id, hardware_key, deadline_wall_s, deadline_monotonic_ns)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, 600, 960, ?7, ?8, ?9, ?10, 'test', ?11, ?12, ?13,
+                ?14, ?15)",
             params![
                 self.id,
                 OWNER,
@@ -90,6 +94,8 @@ impl<'a> Row<'a> {
                 self.profile,
                 self.subject,
                 HardwareSpecKey::from_accelerator(self.accelerator).canonical_key(),
+                self.deadline.0,
+                self.deadline.1,
             ],
         )
     }
@@ -101,10 +107,15 @@ fn simulation() -> LedgerWriter {
 
 /// A simulation ledger with one `RESERVED` L4 lease `l1` and its queued start effect.
 fn reserved() -> LedgerWriter {
+    reserved_until((None, None))
+}
+
+/// [`reserved`] with these deadlines.
+fn reserved_until(deadline: (Option<i64>, Option<i64>)) -> LedgerWriter {
     let w = simulation();
-    Row::new("l1", Accelerator::L4Ada, "RESERVED")
-        .insert(w.raw_connection())
-        .unwrap();
+    let mut row = Row::new("l1", Accelerator::L4Ada, "RESERVED");
+    row.deadline = deadline;
+    row.insert(w.raw_connection()).unwrap();
     w.raw_connection()
         .execute(
             "INSERT INTO effect_outbox(idempotency_key, lease_id, effect_kind, payload_json,
@@ -374,7 +385,7 @@ fn an_upgraded_ledger_over_the_global_cap_can_still_stop_but_not_grow() {
             "UPDATE leases SET rate_max_mcu_h = 7005 WHERE lane = 'TPU'",
             [],
         ),
-        "combined surged rate",
+        "immutable",
     );
 }
 
@@ -599,7 +610,7 @@ fn an_open_lease_needs_a_subject_unless_it_is_quarantined() {
     insert_quarantined_without_subject(conn, "q1");
     refused(
         conn.execute("UPDATE leases SET quarantined = 0", []),
-        "CHECK constraint failed",
+        "immutable",
     );
 }
 
@@ -1828,6 +1839,12 @@ fn lease_identity_reservation_and_release_time_cannot_change() {
         "tail_s = tail_s + 1",
         "reserved_mcu = reserved_mcu - 1",
         "created_wall_s = created_wall_s + 1",
+        // A lower rate passes each other rule, so only the identity rule can refuse it.
+        "rate_max_mcu_h = rate_max_mcu_h - 1",
+        "deadline_wall_s = 1",
+        "deadline_monotonic_ns = 1",
+        "quarantined = 1",
+        "sleep_policy = 'KEEP_RUNNING'",
     ] {
         refused(
             conn.execute(&format!("UPDATE leases SET {set}"), []),
@@ -1837,7 +1854,7 @@ fn lease_identity_reservation_and_release_time_cannot_change() {
     // Values that the daemon learns later stay writable.
     conn.execute(
         "UPDATE leases SET runtime_id = 'rt-1', image_version = 'image-1',
-                deadline_wall_s = 1, stop_requested_wall_s = 2",
+                stop_requested_wall_s = 2",
         [],
     )
     .unwrap();
@@ -1864,19 +1881,11 @@ fn lease_identity_reservation_and_release_time_cannot_change() {
 #[test]
 fn a_create_past_its_deadline_is_voided_before_the_send() {
     // The wall clock, then the continuous clock.
-    for (column, wall_s, monotonic_ns) in [
-        ("deadline_wall_s", T0 + 10, 0),
-        ("deadline_monotonic_ns", T0 + 2, 1_000),
+    for (deadline, column, wall_s, monotonic_ns) in [
+        ((Some(T0 + 10), None), "deadline_wall_s", T0 + 10, 0),
+        ((None, Some(1_000)), "deadline_monotonic_ns", T0 + 2, 1_000),
     ] {
-        let mut w = reserved();
-        let at = if column == "deadline_wall_s" {
-            T0 + 10
-        } else {
-            1_000
-        };
-        w.raw_connection()
-            .execute(&format!("UPDATE leases SET {column} = ?1"), params![at])
-            .unwrap();
+        let mut w = reserved_until(deadline);
         w.record_provider_operation(&create_step("l1", Op::Intent))
             .unwrap();
         assert_eq!(
@@ -1895,16 +1904,16 @@ fn a_create_past_its_deadline_is_voided_before_the_send() {
 
 #[test]
 fn a_create_retry_past_the_deadline_changes_nothing() {
-    let mut w = sent();
+    let mut w = reserved_until((Some(T0 + 20), None));
+    w.record_provider_operation(&create_step("l1", Op::Intent))
+        .unwrap();
+    w.begin_create_send("l1", T0 + 2, 0).unwrap();
     w.record_create_resolution(
         "l1",
         &CreateResolution::Ambiguous { http_status: None },
         T0 + 3,
     )
     .unwrap();
-    w.raw_connection()
-        .execute("UPDATE leases SET deadline_wall_s = ?1", params![T0 + 20])
-        .unwrap();
     assert_eq!(
         w.record_create_retry("l1", T0 + 20, 0).unwrap(),
         CreateSend::PastDeadline

@@ -1571,6 +1571,8 @@ pub struct CreateOperation {
     pub operation_name: Option<String>,
     pub state: ProviderOperationState,
     pub definite_non_creating_refusal: bool,
+    /// The accepted operation ended without capacity, so it made nothing.
+    pub confirmed_no_capacity: bool,
     pub http_status: Option<u16>,
     pub created_wall_s: i64,
     /// Time of the last send of this request, or of its last answer.
@@ -1805,7 +1807,7 @@ pub(crate) fn read_runtime_leases(
                 l.quarantined, c.request_id, c.runtime_id, c.operation_name, c.state,
                 c.definite_non_creating_refusal, c.http_status, c.created_wall_s,
                 c.updated_wall_s, r.first_seen_wall_s, r.absent_confirmations,
-                r.last_absent_check_wall_s
+                r.last_absent_check_wall_s, c.no_capacity
          FROM leases l
          LEFT JOIN provider_operations c ON c.op_id = (
              SELECT MAX(op_id) FROM provider_operations
@@ -1824,6 +1826,7 @@ pub(crate) fn read_runtime_leases(
                 operation_name: r.get(26)?,
                 state: ProviderOperationState::Intent,
                 definite_non_creating_refusal: r.get(28)?,
+                confirmed_no_capacity: r.get(35)?,
                 http_status: r.get(29)?,
                 created_wall_s: r.get(30)?,
                 updated_wall_s: r.get(31)?,
@@ -2801,14 +2804,16 @@ impl LedgerWriter {
             tx.execute(
                 "UPDATE provider_operations SET state = ?2,
                         operation_name = COALESCE(?3, operation_name),
-                        http_status = COALESCE(?4, http_status), updated_wall_s = ?5
+                        http_status = COALESCE(?4, http_status), updated_wall_s = ?5,
+                        no_capacity = MAX(no_capacity, ?6)
                  WHERE request_id = ?1",
                 params![
                     create.request_id,
                     op_state_str(state),
                     operation_name,
                     http_status,
-                    wall_s
+                    wall_s,
+                    matches!(resolution, CreateResolution::NoCapacity)
                 ],
             )?;
         }
