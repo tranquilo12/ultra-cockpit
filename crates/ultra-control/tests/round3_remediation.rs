@@ -5,22 +5,21 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Harness, L4, OWNER, PROFILE, T0, admitted};
+use common::{
+    Harness, L4, OWNER, PROFILE, T0, TPU_RUNTIME, admitted, keep_running_lease, ledger, record,
+    seed_active_tpu_lease, seed_unsent_tpu_lease, text,
+};
 use ultra_contract::{
     CalibrationApprovalRequest, ProviderOperationState, PublicIpcPayload, PublicIpcRequest,
-    PublicIpcResponse, RuntimeApprovalRequest, RuntimeLeaseRequest,
+    PublicIpcResponse,
 };
 use ultra_control::orchestrator::observe_profile;
 use ultra_domain::{
-    Accelerator, HardwareCatalogEntry, HardwareSpecKey, LeaseState, MilliCu, Seconds, SleepPolicy,
-    WorkloadProfile,
+    Accelerator, HardwareCatalogEntry, HardwareSpecKey, LeaseState, MilliCu, Seconds,
 };
 use ultra_provider::canonical_c1_diagnostic_sha256;
 use ultra_provider::simulator::{self, Fault, Route};
-use ultra_store::{
-    LedgerKind, LedgerWriter, OpenMode, ProviderOpKind, ProviderOpState, ProviderOperationRecord,
-    RuntimeLeaseRecord,
-};
+use ultra_store::LedgerWriter;
 
 const LSC: &str = "lsc";
 const PER_SUBJECT: &str = "sim-subject-alpha";
@@ -29,31 +28,6 @@ const OTHER_SUBJECT: &str = "sim-subject-beta";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// A second connection to the ledger of a running daemon.
-fn ledger(harness: &Harness) -> LedgerWriter {
-    LedgerWriter::open_file_with_kind(
-        &harness.db,
-        OpenMode::ExistingOnly,
-        LedgerKind::Simulation,
-        harness.now(),
-    )
-    .unwrap()
-}
-
-fn record(harness: &Harness, lease: &str) -> RuntimeLeaseRecord {
-    ledger(harness).runtime_lease(lease).unwrap()
-}
-
-fn text(harness: &Harness, sql: &str) -> Vec<String> {
-    let writer = ledger(harness);
-    let mut statement = writer.raw_connection().prepare(sql).unwrap();
-    statement
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
-}
 
 fn g11_rows(harness: &Harness, lease: &str) -> Vec<String> {
     text(
@@ -144,41 +118,6 @@ async fn interrupt_after_stop(harness: &Harness) {
     }
 }
 
-/// An admitted L4 lease that keeps running over a sleep.
-async fn keep_running_lease(harness: &Harness) -> String {
-    let approval = harness
-        .send(PublicIpcRequest::ApproveRuntime(RuntimeApprovalRequest {
-            profile_id: PROFILE.into(),
-            owner_id: OWNER.into(),
-            hardware_key: L4.into(),
-            workload: WorkloadProfile::InteractiveCompute,
-            sleep_policy: SleepPolicy::KeepRunning,
-            max_ttl_s: Seconds(3_600),
-            max_reservation_mcu: MilliCu(30_000),
-            expires_wall_s: harness.now() + 3_600,
-        }))
-        .await;
-    let PublicIpcPayload::ApprovalIssued(view) = approval.payload else {
-        panic!("no approval: {approval:?}");
-    };
-    admitted(
-        harness
-            .send(PublicIpcRequest::RequestRuntime(RuntimeLeaseRequest {
-                profile_id: PROFILE.into(),
-                owner_id: OWNER.into(),
-                hardware_key: L4.into(),
-                workload: WorkloadProfile::InteractiveCompute,
-                sleep_policy: SleepPolicy::KeepRunning,
-                ttl_s: Seconds(3_600),
-                tail_s: None,
-                job_label: "keep running".into(),
-                approval_id: Some(view.approval_id),
-                replacing_lease_id: None,
-            }))
-            .await,
-    )
-}
-
 /// A released, not yet settled L4 lease and the ID of its removed runtime.
 async fn settling_lease(harness: &Harness) -> (String, String) {
     let lease = harness.active_lease(3_600).await;
@@ -188,67 +127,6 @@ async fn settling_lease(harness: &Harness) -> (String, String) {
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
     (lease, runtime)
 }
-
-/// A TPU lease of the same account that no create request names yet.
-fn seed_unsent_tpu_lease(writer: &mut LedgerWriter) {
-    let subject = writer
-        .list_accounts()
-        .unwrap()
-        .into_iter()
-        .find(|a| a.profile_id == PROFILE)
-        .and_then(|a| a.verified_subject_id)
-        .unwrap();
-    writer
-        .raw_connection()
-        .execute(
-            &format!(
-                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator,
-                    state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
-                    job_label, profile_id, verified_subject_id, hardware_key, deadline_wall_s)
-                 VALUES ('tpu', 'tpu', '{OWNER}', 'TPU', 'TPU v5e-1', 'RESERVED', 3554, 3600,
-                    960, 7000, {T0}, 'test', '{PROFILE}', '{subject}',
-                    'VARIANT_TPU/V5E1/SHAPE_STANDARD', {})",
-                T0 + 3_600
-            ),
-            [],
-        )
-        .unwrap();
-}
-
-/// [`seed_unsent_tpu_lease`], sighted and active with `runtime`.
-fn seed_active_tpu_lease(writer: &mut LedgerWriter, runtime: &str) {
-    seed_unsent_tpu_lease(writer);
-    writer
-        .record_provider_operation(&ProviderOperationRecord {
-            lease_id: "tpu",
-            op_kind: ProviderOpKind::Create,
-            request_id: "00000000-0000-4000-8000-000000000001",
-            runtime_id: runtime,
-            operation_name: None,
-            state: ProviderOpState::Intent,
-            http_status: None,
-            wall_s: T0,
-        })
-        .unwrap();
-    writer.begin_create_send("tpu", T0, 0).unwrap();
-    writer
-        .record_runtime_observed(
-            "tpu",
-            &ultra_store::ObservedRuntime {
-                runtime_id: runtime.into(),
-                hardware_key: "VARIANT_TPU/V5E1/SHAPE_STANDARD".into(),
-                image_version: Some("sim-image-1".into()),
-                wall_s: T0,
-                read_removal_seq: 0,
-            },
-        )
-        .unwrap();
-    writer
-        .mark_runtime_active("tpu", Some("sim-image-1"), T0)
-        .unwrap();
-}
-
-const TPU_RUNTIME: &str = "uc-fedcba9876543210fedcba9876543210";
 
 // ---------------------------------------------------------------------------
 // B1: the stop and its G11 failure commit together
@@ -651,6 +529,97 @@ async fn a_pending_create_operation_stays_accepted_after_the_quiet_period() {
         .finish_operation(&create.operation_name.unwrap(), None);
     orchestrator.step().await;
     assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ends {
+    Never,
+    WithItsRuntime,
+    WithoutCapacity,
+}
+
+#[tokio::test]
+async fn a_stop_over_an_accepted_create_polls_its_operation_after_the_quiet_period() {
+    for ends in [Ends::Never, Ends::WithItsRuntime, Ends::WithoutCapacity] {
+        let harness = Harness::calibrated().await;
+        harness.sim.set_create_immediately(false);
+        // The provider shows no runtime while its operation is pending.
+        harness.sim.inject(
+            Route::GetRuntime,
+            Fault::Refuse {
+                status: 404,
+                rpc_status: "NOT_FOUND",
+            },
+        );
+        harness.sim.inject(
+            Route::ListRuntimes,
+            Fault::Reply {
+                status: 200,
+                body: "{}".into(),
+            },
+        );
+        // Each attempt also sends a delete, which finds nothing yet.
+        let nothing_to_delete = || {
+            harness.sim.inject_once(
+                Route::DeleteRuntime,
+                Fault::Refuse {
+                    status: 404,
+                    rpc_status: "NOT_FOUND",
+                },
+            );
+        };
+        let lease = harness.reserved_lease(3_600).await;
+        harness.orchestrator().step().await;
+        let operation = record(&harness, &lease)
+            .create
+            .unwrap()
+            .operation_name
+            .unwrap();
+        harness.stop(&lease).await;
+        let mut worker = harness.stop_worker();
+        nothing_to_delete();
+        worker.step().await;
+
+        match ends {
+            Ends::Never => {}
+            Ends::WithItsRuntime => harness.sim.finish_operation(&operation, None),
+            Ends::WithoutCapacity => harness
+                .sim
+                .finish_operation(&operation, Some((8, "no capacity"))),
+        }
+        harness.clock.advance(400);
+        nothing_to_delete();
+        worker.step().await;
+        let after = record(&harness, &lease);
+        let create = after.create.clone().unwrap();
+        match ends {
+            Ends::Never => {
+                assert_eq!(create.state, ProviderOperationState::Accepted, "{ends:?}");
+                assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+                assert_eq!(harness.sim.runtime_names().len(), 1);
+            }
+            Ends::WithItsRuntime => {
+                // The same attempt sights the runtime and deletes it.
+                assert!(after.runtime_id.is_some(), "{ends:?}");
+                assert!(harness.sim.runtime_names().is_empty(), "{ends:?}");
+            }
+            Ends::WithoutCapacity => {
+                assert!(create.confirmed_no_capacity, "{ends:?}: {create:?}");
+            }
+        }
+
+        // The next attempt releases what the provider no longer holds.
+        harness.clock.advance(400);
+        nothing_to_delete();
+        worker.step().await;
+        let released = !matches!(ends, Ends::Never);
+        assert_eq!(
+            harness.state(&lease) == Some(LeaseState::Settling),
+            released,
+            "{ends:?}: {:?}",
+            harness.state(&lease)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

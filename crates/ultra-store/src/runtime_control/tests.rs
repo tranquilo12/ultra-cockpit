@@ -855,7 +855,7 @@ fn only_the_latest_check_counts() {
     let reading = read(&w, T0 + 60).unwrap();
     assert_eq!(reading.balance_mcu, MilliCu(1_400_000));
     assert_eq!(reading.rate_mcu_h, MilliCu(5));
-    assert_eq!(reading.runtimes_listed_count, None);
+    assert_eq!(reading.runtimes_listed_count(), None);
     assert_eq!(read(&w, T0 + 61), None, "too old");
     assert_eq!(read(&w, T0 - 1), None, "from the future");
     assert_eq!(
@@ -2024,7 +2024,7 @@ fn a_create_retry_past_the_deadline_changes_nothing() {
     assert_eq!(updated, T0 + 3);
     assert_eq!(
         w.record_create_retry("l1", T0 + 19, 0).unwrap(),
-        CreateSend::Send
+        CreateSend::Send { removal_seq: 0 }
     );
 }
 
@@ -2392,4 +2392,58 @@ fn a_g4_failure_of_one_image_stays_beside_a_pass_of_another() {
     .unwrap();
     let g4 = snapshot.gates.iter().find(|g| g.gate_id == "G4").unwrap();
     assert_eq!(g4.status, GateStatus::Fail);
+}
+
+// ---------------------------------------------------------------------------
+// Round 4: the atomic G11 stop, the fallback and the sleep flag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_refused_gate_failure_rolls_back_its_whole_stop() {
+    let mut w = sent();
+    let alice = subject('a');
+    // G11 evidence without its hardware key is refused at the insert.
+    let mut failure = evidence("G11", &alice);
+    failure.status = GateStatus::Fail;
+    failure.hardware_key = None;
+    let ids = ["l1".to_string()];
+    let audits = "SELECT COUNT(*) FROM audit_events";
+    let before: i64 = scalar(w.raw_connection(), audits);
+
+    refused(
+        w.record_stop_with_gate_failure("runaway:l1", &ids, "test", T0 + 3, &failure),
+        "partition key",
+    );
+    assert_eq!(lease_state(&w, "l1"), "STARTING");
+    let conn = w.raw_connection();
+    for rows in [
+        "SELECT COUNT(*) FROM leases WHERE stop_requested_wall_s IS NOT NULL",
+        "SELECT COUNT(*) FROM effect_outbox WHERE effect_kind = 'UNASSIGN_RUNTIME'",
+        "SELECT COUNT(*) FROM idempotency_keys WHERE idempotency_key = 'stop:runaway:l1'",
+    ] {
+        assert_eq!(scalar::<i64>(conn, rows), 0, "{rows}");
+    }
+    assert_eq!(scalar::<i64>(conn, audits), before);
+}
+
+#[test]
+fn a_sleep_keeps_the_image_change_that_still_needs_g4() {
+    let mut w = sent();
+    w.raw_connection()
+        .execute_batch("UPDATE leases SET state = 'ACTIVE' WHERE lease_id = 'l1'")
+        .unwrap();
+    assert!(w.mark_lease_image_changed("l1", T0 + 5).unwrap());
+    let changed = "SELECT image_changed_wall_s FROM leases WHERE lease_id = 'l1'";
+    let slept = "SELECT sleep_reconcile_wall_s FROM leases WHERE lease_id = 'l1'";
+    let reconciles = "SELECT COUNT(*) FROM effect_outbox WHERE effect_kind = 'RECONCILE_RUNTIME'";
+
+    for wall_s in [T0 + 400, T0 + 800] {
+        w.record_sleep_or_reboot_interruption("boot", 1, 1, wall_s, 300, false)
+            .unwrap();
+        let conn = w.raw_connection();
+        assert_eq!(scalar::<Option<i64>>(conn, changed), Some(T0 + 5));
+        assert_eq!(scalar::<Option<i64>>(conn, slept), Some(T0 + 400));
+        // A second sleep before the runtime is read again adds no second reconcile.
+        assert_eq!(scalar::<i64>(conn, reconciles), 1);
+    }
 }

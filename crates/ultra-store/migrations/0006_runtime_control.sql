@@ -181,6 +181,8 @@ CREATE TABLE leases_v6 (
     last_removal_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_removal_seq >= 0),
     -- Set while the runtime shows another image than the one that passed G4. It needs a new G4.
     image_changed_wall_s INTEGER,
+    -- Set from a sleep or reboot until the runtime is in use again.
+    sleep_reconcile_wall_s INTEGER,
     -- The lane and the hardware name the same kind of device. `substr` and not `LIKE`: `LIKE`
     -- reads `_` as a wildcard and ignores case.
     CHECK(

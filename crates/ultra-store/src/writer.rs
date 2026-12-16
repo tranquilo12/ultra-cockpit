@@ -1175,7 +1175,8 @@ impl LedgerWriter {
         let mut rate = 0i64;
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT lease_id, lane, state, rate_max_mcu_h, image_changed_wall_s IS NOT NULL
+                "SELECT lease_id, lane, state, rate_max_mcu_h,
+                        image_changed_wall_s IS NOT NULL AND sleep_reconcile_wall_s IS NULL
                  FROM leases
                  WHERE state IN ('RESERVED','STARTING','ACTIVE','STOP_REQUESTED','UNKNOWN') ORDER BY lane",
             )?;
@@ -1206,10 +1207,11 @@ impl LedgerWriter {
         )?;
 
         for lid in &affected {
+            // `image_changed_wall_s` stays: only a new G4 pass answers an image change.
             tx.execute(
-                "UPDATE leases SET state = 'UNKNOWN', image_changed_wall_s = NULL
+                "UPDATE leases SET state = 'UNKNOWN', sleep_reconcile_wall_s = ?2
                  WHERE lease_id = ?1",
-                params![lid],
+                params![lid, wall_s],
             )?;
             enqueue_effect(
                 &tx,

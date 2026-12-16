@@ -37,11 +37,11 @@ use ultra_provider::canonical_c1_diagnostic_sha256;
 use ultra_store::{
     CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerKind,
     LedgerWriter, NewApproval, OutboxStatus, PendingOutboxItem, ProfileReconcile,
-    RuntimeAdmissionRequest, StopRecord, StoreError, search_rag_db,
+    RuntimeAdmissionOutcome, RuntimeAdmissionRequest, StopRecord, StoreError, search_rag_db,
 };
 
 use crate::attach::{AttachError, AttachProxyRegistry, WeakProxyRegistry};
-use crate::orchestrator::{LeaseGateRow, ProviderRuntime, observe_profile};
+use crate::orchestrator::{LeaseGateRow, ProviderRuntime, observe_profile, record_account_read};
 
 const SHUTTING_DOWN: &str = "The daemon is shutting down. Try again after it starts.";
 
@@ -1041,13 +1041,13 @@ impl DaemonHandle {
         lock.lock_owned().await
     }
 
-    /// The count of confirmed removals, for a sighting that a request is about to ask for. An
-    /// unreadable ledger gives 0, which counts as older than each removal.
-    pub(crate) async fn removal_seq(&self) -> i64 {
+    /// The count of confirmed removals, for a sighting that a request is about to ask for. Read
+    /// it before the request: without it, the answer cannot be ordered against a removal.
+    pub(crate) async fn current_removal_seq(&self) -> Result<i64, String> {
         self.ledger_urgent_read(|writer| writer.current_removal_seq())
             .await
             .inspect_err(|error| tracing::warn!(%error, "cannot read the removal count"))
-            .unwrap_or(0)
+            .map_err(|error| format!("Cannot read the removal count: {error}"))
     }
 
     fn admissions_closed(&self) -> bool {
@@ -1252,6 +1252,25 @@ impl DaemonHandle {
         }
         self.note_new_stop(&record.affected);
         self.settlement_notify.notify_one();
+    }
+
+    /// [`Self::stop_leases`] for a stop whose gate failure the ledger refused: new admissions
+    /// then wait until a person reconciles. `lost` says which failure is missing.
+    pub(crate) async fn stop_leases_needing_reconciliation(
+        &self,
+        key: String,
+        lease_ids: Vec<String>,
+        reason: String,
+        lost: String,
+    ) -> Result<StopRecord, StoreError> {
+        let now = self.now().wall_s;
+        let record = self
+            .ledger_urgent(move |writer| {
+                writer.record_stop_needing_reconciliation(&key, &lease_ids, &reason, now, &lost)
+            })
+            .await?;
+        self.after_stop(&record);
+        Ok(record)
     }
 
     /// [`Self::stop_leases`] for a gate failure: the stop and the failure commit together.
@@ -1714,13 +1733,8 @@ impl DaemonHandle {
         if self.admissions_closed() {
             return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
         }
-        // Admission reads the newest check, so make sure that it is recent. A calibration needs
-        // one that is at most 60 s old. A failed read makes admission refuse with its reasons.
-        if let Err(error) = observe_profile(self, &wanted.profile_id).await {
-            tracing::warn!(profile_id = %wanted.profile_id, %error, "read before admission failed");
-        }
-        let now = self.now();
         let policy = self.policy;
+        let now = self.now();
         let request = RuntimeAdmissionRequest {
             idempotency_key: key,
             lease_id: format!("lease-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
@@ -1738,16 +1752,15 @@ impl DaemonHandle {
             now_wall_s: now.wall_s,
             now_monotonic_ns: now.monotonic_ns,
         };
-        // The check on the writer thread is the one that counts: see `close_admissions`.
-        let closed = self.admissions_closed.clone();
-        let outcome = self
-            .ledger(move |writer| {
-                if closed.load(Ordering::SeqCst) {
-                    return Err(StoreError::Domain(SHUTTING_DOWN.into()));
-                }
-                writer.admit_runtime_lease(&policy, &request)
-            })
+        // A repeat of an admitted request gets its first answer, with no new account read.
+        let repeat = request.clone();
+        let replay = self
+            .ledger_read(move |writer| writer.replayed_admission(&repeat))
             .await?;
+        let outcome = match replay {
+            Some(outcome) => outcome,
+            None => self.admit_after_new_read(policy, request).await?,
+        };
         Ok(match outcome.lease_id {
             Some(lease_id) => {
                 self.orchestrator_notify.notify_one();
@@ -1760,6 +1773,45 @@ impl DaemonHandle {
                 decision: outcome.decision,
             },
         })
+    }
+
+    /// Admit on an account read that is made now. A calibration needs one that is at most 60 s
+    /// old.
+    async fn admit_after_new_read(
+        &self,
+        policy: AdmissionPolicy,
+        mut request: RuntimeAdmissionRequest,
+    ) -> Result<RuntimeAdmissionOutcome, V4Error> {
+        match record_account_read(self, &request.profile_id).await {
+            Ok(None) => {}
+            // The stored failed check is now the newest, so admission refuses with its reasons.
+            Ok(Some(issue)) => {
+                tracing::warn!(
+                    profile_id = %request.profile_id, ?issue,
+                    "read before admission failed"
+                );
+            }
+            // Nothing new is stored, so admission would judge an older check.
+            Err(error) => {
+                return Err(V4Error::new(
+                    "observation_not_saved",
+                    format!("The account check was not saved, so nothing was admitted. {error}"),
+                ));
+            }
+        }
+        let now = self.now();
+        request.now_wall_s = now.wall_s;
+        request.now_monotonic_ns = now.monotonic_ns;
+        // The check on the writer thread is the one that counts: see `close_admissions`.
+        let closed = self.admissions_closed.clone();
+        Ok(self
+            .ledger(move |writer| {
+                if closed.load(Ordering::SeqCst) {
+                    return Err(StoreError::Domain(SHUTTING_DOWN.into()));
+                }
+                writer.admit_runtime_lease(&policy, &request)
+            })
+            .await?)
     }
 
     async fn forward_v3(

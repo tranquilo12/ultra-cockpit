@@ -24,7 +24,7 @@ use ultra_store::{
 };
 use uuid::Uuid;
 
-use crate::orchestrator::{record_absence, record_sighting};
+use crate::orchestrator::{PolledCreate, poll_create, record_absence, record_sighting};
 use crate::runtime::DaemonHandle;
 
 const MAX_BACKOFF_S: u64 = 60;
@@ -272,7 +272,9 @@ impl Stopper {
             return self.finish(outbox_id, Attempt::Failed).await;
         };
 
-        let read_removal_seq = self.daemon.removal_seq().await;
+        // Without the count a sighting cannot be ordered against a removal. The delete still
+        // goes out: only the sighting is left out.
+        let read_removal_seq = self.daemon.current_removal_seq().await.ok();
         let lease = match self
             .delete(&lease, &session, &create.runtime_id, &name)
             .await
@@ -280,10 +282,11 @@ impl Stopper {
             Delete::NotSent => return self.finish(outbox_id, Attempt::Failed).await,
             // The provider only accepts a delete of a runtime that it holds. That is a sighting:
             // the create landed, and it cannot produce a second runtime.
-            Delete::Accepted if lease.create_unresolved() => {
-                self.sighted_by_delete(lease, read_removal_seq).await
-            }
-            Delete::Accepted | Delete::Other => lease,
+            Delete::Accepted => match read_removal_seq {
+                Some(seq) if lease.create_unresolved() => self.sighted_by_delete(lease, seq).await,
+                _ => lease,
+            },
+            Delete::Other => lease,
         };
         let absence = self.terminator.verify_absent(&session, &name).await;
         // The clock of now, not of the attempt start: the Mac can sleep while a request is open,
@@ -300,7 +303,7 @@ impl Stopper {
             }
             Absence::Incomplete => Attempt::Failed,
             Absence::Absent if lease.create_unresolved() => {
-                self.wait_out_create(&lease).await;
+                self.wait_out_create(&lease, &session, &name).await;
                 Attempt::Waiting
             }
             Absence::Absent if effect.reappeared => {
@@ -463,7 +466,9 @@ impl Stopper {
         if lease.runtime_id.is_some() {
             return;
         }
-        let read_removal_seq = self.daemon.removal_seq().await;
+        let Ok(read_removal_seq) = self.daemon.current_removal_seq().await else {
+            return;
+        };
         if let Some(provider) = self.daemon.provider()
             && let Ok(Some(runtime)) = provider.provisioner().get_runtime(session, name).await
         {
@@ -471,25 +476,51 @@ impl Stopper {
         }
     }
 
-    /// Absent, but the create can still land. Count the proof of absence; after the quiet period
-    /// a person can confirm it.
-    async fn wait_out_create(&self, lease: &RuntimeLeaseRecord) {
+    /// Absent, but the create can still land. After the quiet period, the named operation of an
+    /// accepted create says more than the absence does. Else count the proof of absence; a
+    /// person can confirm it after that period.
+    async fn wait_out_create(
+        &self,
+        lease: &RuntimeLeaseRecord,
+        session: &VerifiedSession,
+        name: &str,
+    ) {
         let Some(create) = &lease.create else { return };
         let now = self.daemon.now().wall_s;
         if create.state == ProviderOpState::Accepted
             && now - create.updated_wall_s >= OPERATOR_QUIET_PERIOD_S
         {
+            let Some(provider) = self.daemon.provider() else {
+                return;
+            };
+            let read_removal_seq = self.daemon.current_removal_seq().await.ok();
+            let operation = create.operation_name.as_deref();
+            let resolution = match poll_create(&provider, session, operation).await {
+                // The provider still works on it: nothing is unknown, and absence proves
+                // nothing yet.
+                PolledCreate::Pending => return,
+                PolledCreate::Created(runtime) => {
+                    if let Some(seq) = read_removal_seq {
+                        record_sighting(&self.daemon, lease, runtime, seq).await;
+                    }
+                    // The next attempt proves the absence.
+                    let _ = self.delete(lease, session, &create.runtime_id, name).await;
+                    return;
+                }
+                // The absence is confirmed already, so the create made nothing.
+                PolledCreate::NoCapacity => CreateResolution::NoCapacity,
+                PolledCreate::Failed | PolledCreate::Unsettled => {
+                    CreateResolution::Ambiguous { http_status: None }
+                }
+            };
             let id = lease.lease_id.clone();
-            let _ = self
+            if let Err(error) = self
                 .daemon
-                .ledger_urgent(move |writer| {
-                    writer.record_create_resolution(
-                        &id,
-                        &CreateResolution::Ambiguous { http_status: None },
-                        now,
-                    )
-                })
-                .await;
+                .ledger_urgent(move |writer| writer.record_create_resolution(&id, &resolution, now))
+                .await
+            {
+                warn!(%error, "create resolution not saved");
+            }
         }
         record_absence(&self.daemon, lease).await;
     }

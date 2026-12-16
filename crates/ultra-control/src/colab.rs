@@ -14,13 +14,13 @@ use tracing::{info, warn};
 use ultra_contract::CockpitSnapshot;
 use ultra_store::OutboxStatus;
 
-use ultra_domain::{
-    G11Sample, G11Verdict, LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile,
-};
+use ultra_domain::{G11Verdict, LeaseBurnEstimate, LeaseState, MilliCu, WorkloadProfile};
 use ultra_store::{RuntimeLeaseRecord, SettlementWindow};
 
 use crate::collectors::ColabUsageReading;
-use crate::orchestrator::{g11_verdict, is_managed, measure_burn, observe_profile, record_g11};
+use crate::orchestrator::{
+    Burn, g11_verdict, is_managed, measure_burn, observe_profile, record_g11,
+};
 use crate::runtime::DaemonHandle;
 
 /// Shortest time between two account reads that a waiting settlement asks for.
@@ -223,14 +223,14 @@ impl SettlementWatcher {
         info!(?ids, branch = outcome.branch.as_str(), "leases settled");
         // Only a lease that ran alone says something about its own rate.
         if let [lease] = cluster
-            && let Some(mut sample) = measure_burn(daemon, lease, now).await
+            && let Some(mut burn) = measure_burn(daemon, lease, now).await
         {
-            sample.balance_increased |= deposit;
+            burn.sample.balance_increased |= deposit;
             // A runtime that appeared again after the release used units of this window too, so
             // the balance change does not show the rate of the lease.
-            sample.external_activity |= reappeared_removal
+            burn.sample.external_activity |= reappeared_removal
                 .is_some_and(|at| lease.release_confirmed_wall_s.is_some_and(|end| at >= end));
-            renew_g11(daemon, lease, sample).await;
+            renew_g11(daemon, lease, burn).await;
         }
         Some(ids)
     }
@@ -238,8 +238,9 @@ impl SettlementWatcher {
 
 /// An isolated run of at least 600 s with a balance that only fell proves G11 again, or shows
 /// that the plan was too low. A settlement never renews G1: that needs the timed delete.
-async fn renew_g11(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, sample: G11Sample) {
-    let verdict = g11_verdict(lease, &sample);
+async fn renew_g11(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord, burn: Burn) {
+    let verdict = g11_verdict(lease, &burn);
+    let sample = burn.sample;
     let exceeded = matches!(verdict, G11Verdict::Exceeded(_));
     // A failure of this lease stays: a longer window can only dilute it.
     let id = lease.lease_id.clone();

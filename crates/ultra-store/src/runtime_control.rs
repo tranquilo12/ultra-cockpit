@@ -52,14 +52,40 @@ pub fn evidence_hash(parts: &[&str]) -> String {
 
 /// A successful account reading that passed every check of
 /// [`LedgerWriter::latest_verified_colab_reading`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedColabReading {
     pub balance_mcu: MilliCu,
     pub rate_mcu_h: MilliCu,
     pub active_assignments: u32,
     pub checked_wall_s: i64,
+    /// The names of the runtimes that the same check listed. `None` when the list was not read.
+    /// Missing is not empty.
+    pub listed_runtimes: Option<Vec<String>>,
+}
+
+impl VerifiedColabReading {
     /// `None` when the runtime list was not read. Missing is not zero.
-    pub runtimes_listed_count: Option<u32>,
+    pub fn runtimes_listed_count(&self) -> Option<u32> {
+        self.listed_runtimes
+            .as_ref()
+            .map(|list| u32::try_from(list.len()).unwrap_or(u32::MAX))
+    }
+
+    /// True if this check itself listed the runtime with exactly this name. False without a
+    /// list, so a rate is never given to a runtime that the check did not show.
+    pub fn lists(&self, runtime_name: &str) -> bool {
+        self.listed_runtimes
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|name| name == runtime_name))
+    }
+
+    /// True if this check listed a runtime with another name, so its use was not all from
+    /// `runtime_name`.
+    pub fn lists_another(&self, runtime_name: &str) -> bool {
+        self.listed_runtimes
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|name| name != runtime_name))
+    }
 }
 
 /// Check counts of one time window. The caller sets the reliability threshold.
@@ -375,17 +401,16 @@ pub(crate) fn verified_reading_from(
     if check.issue.is_some() || check.account_id.as_deref() != Some(expected_subject_id) {
         return Ok(None);
     }
-    let runtimes_listed_count = check
+    let listed_runtimes = check
         .inventory
         .runtimes
-        .as_ref()
-        .map(|list| u32::try_from(list.len()).unwrap_or(u32::MAX));
+        .map(|list| list.into_iter().map(|runtime| runtime.name).collect());
     Ok(check.reading.map(|reading| VerifiedColabReading {
         balance_mcu: reading.balance_mcu,
         rate_mcu_h: reading.rate_mcu_h,
         active_assignments: reading.active_assignments,
         checked_wall_s,
-        runtimes_listed_count,
+        listed_runtimes,
     }))
 }
 
@@ -1761,6 +1786,8 @@ pub struct RuntimeLeaseRecord {
     pub quarantined: bool,
     /// The runtime showed another image than the one that passed G4, and no new G4 passed yet.
     pub image_changed: bool,
+    /// The Mac slept or restarted, and the runtime is not in use again yet.
+    pub slept: bool,
     pub create: Option<CreateOperation>,
     pub runtime_first_seen_wall_s: Option<i64>,
     pub absent_confirmations: u32,
@@ -1834,7 +1861,11 @@ pub enum CreateResolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateSend {
     /// The record is durable. Send the request now.
-    Send,
+    Send {
+        /// [`LedgerWriter::current_removal_seq`] of the same transaction, so the caller has
+        /// nothing to wait for between its last deadline check and the request.
+        removal_seq: i64,
+    },
     /// The lease passed its deadline. Nothing may go out.
     PastDeadline,
 }
@@ -1916,6 +1947,72 @@ pub struct ApprovalRecord {
     pub revoked_wall_s: Option<i64>,
 }
 
+/// The receipt key of an admission and the hash of what it asks for. The lease ID and the time
+/// are not part of the command: a repeat has new ones.
+fn admission_receipt(
+    request: &RuntimeAdmissionRequest,
+    workload: &str,
+) -> Result<(String, String), StoreError> {
+    let command = serde_json::to_string(&(
+        &request.profile_id,
+        &request.owner_id,
+        &request.hardware_key,
+        workload,
+        sleep_policy_str(request.sleep_policy),
+        request.ttl_s,
+        request.tail_s,
+        &request.job_label,
+        &request.approval_id,
+        &request.diagnostic_sha256,
+    ))?;
+    Ok((
+        format!("admit:{}", request.idempotency_key),
+        hex::encode(Sha256::digest(command.as_bytes())),
+    ))
+}
+
+fn admission_replay_in(
+    conn: &Connection,
+    key: &str,
+    command_sha256: &str,
+) -> Result<Option<RuntimeAdmissionOutcome>, StoreError> {
+    let replay: Option<(String, String)> = conn
+        .query_row(
+            "SELECT command_sha256, response_json FROM idempotency_keys
+             WHERE idempotency_key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((sha, response)) = replay else {
+        return Ok(None);
+    };
+    if sha != command_sha256 {
+        return Err(StoreError::IdempotencyConflict(key.to_string()));
+    }
+    let (lease_id, decision): (String, RuntimeAdmissionDecision) = serde_json::from_str(&response)?;
+    Ok(Some(RuntimeAdmissionOutcome {
+        lease_id: Some(lease_id),
+        decision,
+    }))
+}
+
+fn removal_seq_in(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT removal_seq FROM ledger_state WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// What a stop records in its own transaction, beside the stop itself.
+enum StopNote<'a> {
+    Plain,
+    GateFailure(&'a GateEvidenceRecord<'a>),
+    /// Evidence that the ledger did not take, so a person must reconcile.
+    Unreconciled(&'a str),
+}
+
 const STOP_EFFECT_KINDS: &str = "('UNASSIGN_RUNTIME', 'EMERGENCY_KILL', 'STOP_RUNTIME')";
 
 fn workload_from_str(text: &str) -> Result<WorkloadProfile, StoreError> {
@@ -1975,7 +2072,8 @@ pub(crate) fn read_runtime_leases(
                 l.quarantined, c.request_id, c.runtime_id, c.operation_name, c.state,
                 c.definite_non_creating_refusal, c.http_status, c.created_wall_s,
                 c.updated_wall_s, r.first_seen_wall_s, r.absent_confirmations,
-                r.last_absent_check_wall_s, c.no_capacity, l.image_changed_wall_s IS NOT NULL
+                r.last_absent_check_wall_s, c.no_capacity, l.image_changed_wall_s IS NOT NULL,
+                l.sleep_reconcile_wall_s IS NOT NULL
          FROM leases l
          LEFT JOIN provider_operations c ON c.op_id = (
              SELECT MAX(op_id) FROM provider_operations
@@ -2032,6 +2130,7 @@ pub(crate) fn read_runtime_leases(
                 image_version: r.get(22)?,
                 quarantined: r.get(23)?,
                 image_changed: r.get(36)?,
+                slept: r.get(37)?,
                 create,
                 runtime_first_seen_wall_s: r.get(32)?,
                 absent_confirmations: r.get::<_, Option<u32>>(33)?.unwrap_or(0),
@@ -2227,22 +2326,22 @@ fn record_unowned_runtime_in(
     Ok(removed.is_some())
 }
 
-/// What the account reads say about one hardware key. `None` if no read recorded anything for
-/// this profile and Google account.
-fn account_eligibility_in(
+/// True only if a read of this Google account through this profile said that it can start the
+/// hardware. An account without such an answer can start nothing: the shared catalogue row says
+/// what another account can start.
+fn account_can_start_in(
     conn: &Connection,
     profile_id: &str,
     verified_subject_id: &str,
     hardware_key: &str,
-) -> Result<Option<bool>, StoreError> {
-    let (rows, eligible): (i64, bool) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(hardware_key = ?3 AND eligible = 1), 0)
-         FROM account_hardware_eligibility
-         WHERE profile_id = ?1 AND verified_subject_id = ?2",
+) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM account_hardware_eligibility
+         WHERE profile_id = ?1 AND verified_subject_id = ?2 AND hardware_key = ?3
+           AND eligible = 1)",
         params![profile_id, verified_subject_id, hardware_key],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok((rows > 0).then_some(eligible))
+        |r| r.get(0),
+    )?)
 }
 
 fn upsert_account_eligibility_in(
@@ -2655,6 +2754,16 @@ impl LedgerWriter {
 
     /// Evaluate a runtime request against the live ledger and, on success, hold its reservation
     /// and queue its start, all in one transaction.
+    /// The answer of an earlier admission with the key of this request, if the ledger holds
+    /// one. The same key with another command is refused.
+    pub fn replayed_admission(
+        &self,
+        request: &RuntimeAdmissionRequest,
+    ) -> Result<Option<RuntimeAdmissionOutcome>, StoreError> {
+        let (key, command_sha256) = admission_receipt(request, workload_str(request.workload)?)?;
+        admission_replay_in(&self.conn, &key, &command_sha256)
+    }
+
     pub fn admit_runtime_lease(
         &mut self,
         policy: &AdmissionPolicy,
@@ -2673,42 +2782,13 @@ impl LedgerWriter {
         let ttl = i64::try_from(request.ttl_s.0)
             .map_err(|_| StoreError::Domain("lease TTL is out of range".into()))?;
         let now = request.now_wall_s;
-        let key = format!("admit:{}", request.idempotency_key);
-        let command = serde_json::to_string(&(
-            &request.profile_id,
-            &request.owner_id,
-            &request.hardware_key,
-            workload,
-            sleep_policy_str(request.sleep_policy),
-            request.ttl_s,
-            request.tail_s,
-            &request.job_label,
-            &request.approval_id,
-            &request.diagnostic_sha256,
-        ))?;
-        let command_sha256 = hex::encode(Sha256::digest(command.as_bytes()));
+        let (key, command_sha256) = admission_receipt(request, workload)?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let replay: Option<(String, String)> = tx
-            .query_row(
-                "SELECT command_sha256, response_json FROM idempotency_keys
-                 WHERE idempotency_key = ?1",
-                params![key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((sha, response)) = replay {
-            if sha != command_sha256 {
-                return Err(StoreError::IdempotencyConflict(key));
-            }
-            let (lease_id, decision): (String, RuntimeAdmissionDecision) =
-                serde_json::from_str(&response)?;
-            return Ok(RuntimeAdmissionOutcome {
-                lease_id: Some(lease_id),
-                decision,
-            });
+        if let Some(outcome) = admission_replay_in(&tx, &key, &command_sha256)? {
+            return Ok(outcome);
         }
 
         let (enabled, subject): (bool, Option<String>) = tx
@@ -2776,34 +2856,25 @@ impl LedgerWriter {
         let reliable = reliability.successes >= 1
             && u64::from(reliability.successes) * 5 >= u64::from(reliability.checks) * 4;
 
-        let catalog: Option<(bool, bool, Option<i64>)> = tx
+        let catalog: Option<(bool, Option<i64>)> = tx
             .query_row(
-                "SELECT eligible, allocatable, calibrated_rate_mcu_h FROM hardware_catalog
+                "SELECT allocatable, calibrated_rate_mcu_h FROM hardware_catalog
                  WHERE hardware_key = ?1",
                 params![request.hardware_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        // What this Google account can start. A ledger with no account read holds no such row,
-        // and then the catalogue answers.
-        let account_eligible = account_eligibility_in(
+        let account_can_start = account_can_start_in(
             &tx,
             &request.profile_id,
             &subject_text,
             &request.hardware_key,
         )?;
-        let reservation_rate = if calibration {
+        let reservation_rate = match catalog {
             // A calibration reserves the whole cap, because its rate is not known.
-            if catalog.is_some_and(|(eligible, ..)| account_eligible.unwrap_or(eligible)) {
-                policy.max_combined_rate_mcu_h
-            } else {
-                MilliCu::ZERO
-            }
-        } else {
-            match catalog {
-                Some((_, true, Some(rate))) if account_eligible != Some(false) => MilliCu(rate),
-                _ => MilliCu::ZERO,
-            }
+            Some(_) if calibration && account_can_start => policy.max_combined_rate_mcu_h,
+            Some((true, Some(rate))) if !calibration && account_can_start => MilliCu(rate),
+            _ => MilliCu::ZERO,
         };
 
         let mut leases = Vec::new();
@@ -2881,7 +2952,7 @@ impl LedgerWriter {
         } else {
             CapScope::Global
         };
-        let own_rate = reading.map_or(MilliCu::ZERO, |r| r.rate_mcu_h);
+        let own_rate = reading.as_ref().map_or(MilliCu::ZERO, |r| r.rate_mcu_h);
         let live_rate = if cap_scope == CapScope::Global {
             combined_live_rate_in(&tx, &leases, subject.as_deref(), own_rate, now)?
         } else {
@@ -2895,8 +2966,8 @@ impl LedgerWriter {
         };
         let input = RuntimeAdmissionInput {
             now_wall_s: now,
-            observed_balance_mcu: reading.map_or(MilliCu::ZERO, |r| r.balance_mcu),
-            balance_observed_wall_s: reading.map_or(0, |r| r.checked_wall_s),
+            observed_balance_mcu: reading.as_ref().map_or(MilliCu::ZERO, |r| r.balance_mcu),
+            balance_observed_wall_s: reading.as_ref().map_or(0, |r| r.checked_wall_s),
             expiring_tranche_mcu: MilliCu(expiring),
             oldest_fifo_tranche_age_days: u16::try_from(tranche_age).unwrap_or(u16::MAX),
             unsettled_delayed_charges_mcu: MilliCu(unsettled),
@@ -2915,8 +2986,8 @@ impl LedgerWriter {
             proposed_ttl_s: request.ttl_s,
             requested_tail_s: request.tail_s,
             latest_check_succeeded: reading.is_some(),
-            runtimes_listed_count: reading.and_then(|r| r.runtimes_listed_count),
-            active_assignments: reading.map_or(0, |r| r.active_assignments),
+            runtimes_listed_count: reading.as_ref().and_then(|r| r.runtimes_listed_count()),
+            active_assignments: reading.as_ref().map_or(0, |r| r.active_assignments),
             live_rate_mcu_h: live_rate,
             check_reliability_ok: reliable,
             owner_remaining_mcu: owner_remaining_in(&tx, &request.owner_id, &period)?,
@@ -3196,8 +3267,9 @@ impl LedgerWriter {
             "INFO",
             &format!("Lease {lease_id} -> STARTING: create request sent"),
         )?;
+        let removal_seq = removal_seq_in(&tx)?;
         tx.commit()?;
-        Ok(CreateSend::Send)
+        Ok(CreateSend::Send { removal_seq })
     }
 
     /// Note that an ambiguous create request is about to go out again with the same IDs. The
@@ -3243,8 +3315,9 @@ impl LedgerWriter {
             "WARN",
             &format!("Lease {lease_id}: create request sent again with the same IDs"),
         )?;
+        let removal_seq = removal_seq_in(&tx)?;
         tx.commit()?;
-        Ok(CreateSend::Send)
+        Ok(CreateSend::Send { removal_seq })
     }
 
     /// Record an answer that does not refuse the create directly. An unknown result uses up a
@@ -3580,11 +3653,7 @@ impl LedgerWriter {
     /// The count of confirmed removals. Read it before a provider request, and give it with the
     /// answer: an answer from before a removal cannot bring the removed runtime back.
     pub fn current_removal_seq(&self) -> Result<i64, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT removal_seq FROM ledger_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )?)
+        removal_seq_in(&self.conn)
     }
 
     /// Note a runtime of the account inventory. One that no lease asked for is external.
@@ -3682,7 +3751,7 @@ impl LedgerWriter {
         }
         tx.execute(
             "UPDATE leases SET state = 'ACTIVE', image_version = COALESCE(?2, image_version),
-                    image_changed_wall_s = NULL
+                    image_changed_wall_s = NULL, sleep_reconcile_wall_s = NULL
              WHERE lease_id = ?1",
             params![lease_id, image_version],
         )?;
@@ -3746,14 +3815,22 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<StopRecord, StoreError> {
-        self.record_stop(idempotency_key, lease_ids, false, reason, wall_s, None)
+        self.record_stop(
+            idempotency_key,
+            lease_ids,
+            false,
+            reason,
+            wall_s,
+            StopNote::Plain,
+        )
     }
 
     /// [`Self::record_stop_selected`], with the gate failure that is the reason for the stop, in
     /// one transaction. So no interruption can keep the stop and lose the failure. Give it a key
     /// that only this failure uses: a repeat of a key records nothing.
     ///
-    /// A failure that the ledger refuses is audited, and the stop still commits.
+    /// A failure that the ledger refuses rolls back the whole stop. The caller must then record
+    /// the stop with [`Self::record_stop_needing_reconciliation`].
     pub fn record_stop_with_gate_failure(
         &mut self,
         idempotency_key: &str,
@@ -3768,7 +3845,27 @@ impl LedgerWriter {
             false,
             reason,
             wall_s,
-            Some(failure),
+            StopNote::GateFailure(failure),
+        )
+    }
+
+    /// [`Self::record_stop_selected`] for a stop whose evidence the ledger did not take. In the
+    /// same transaction it holds new admissions until a person reconciles, and audits `lost`.
+    pub fn record_stop_needing_reconciliation(
+        &mut self,
+        idempotency_key: &str,
+        lease_ids: &[String],
+        reason: &str,
+        wall_s: i64,
+        lost: &str,
+    ) -> Result<StopRecord, StoreError> {
+        self.record_stop(
+            idempotency_key,
+            lease_ids,
+            false,
+            reason,
+            wall_s,
+            StopNote::Unreconciled(lost),
         )
     }
 
@@ -3787,7 +3884,7 @@ impl LedgerWriter {
             true,
             reason,
             wall_s,
-            None,
+            StopNote::Plain,
         )
     }
 
@@ -3798,7 +3895,7 @@ impl LedgerWriter {
         all: bool,
         reason: &str,
         wall_s: i64,
-        failure: Option<&GateEvidenceRecord<'_>>,
+        note: StopNote<'_>,
     ) -> Result<StopRecord, StoreError> {
         let mut targets: Vec<String> = ids.to_vec();
         targets.sort_unstable();
@@ -3901,19 +3998,25 @@ impl LedgerWriter {
             )?;
             record.outbox_ids.push(outbox_id);
         }
-        if let Some(failure) = failure {
-            // The savepoint keeps the stop if the evidence is refused.
-            tx.execute_batch("SAVEPOINT gate_failure")?;
-            if let Err(error) = insert_gate_evidence_in(&tx, failure) {
-                tx.execute_batch("ROLLBACK TO gate_failure")?;
-                append_audit_event(
-                    &tx,
-                    wall_s,
-                    "CRITICAL",
-                    &format!("Gate {} failure not saved: {error}", failure.gate_id),
-                )?;
+        match note {
+            StopNote::Plain => {}
+            StopNote::GateFailure(failure) => {
+                insert_gate_evidence_in(&tx, failure)?;
             }
-            tx.execute_batch("RELEASE gate_failure")?;
+            StopNote::Unreconciled(lost) => {
+                tx.execute(
+                    "UPDATE ledger_state SET reconciliation_pending = 1 WHERE id = 1",
+                    [],
+                )?;
+                for lease_id in &targets {
+                    tx.execute(
+                        "UPDATE account_ledger_state SET reconciliation_pending = 1
+                         WHERE profile_id = (SELECT profile_id FROM leases WHERE lease_id = ?1)",
+                        params![lease_id],
+                    )?;
+                }
+                append_audit_event(&tx, wall_s, "CRITICAL", lost)?;
+            }
         }
         append_audit_event(
             &tx,
@@ -4373,39 +4476,6 @@ impl LedgerWriter {
             baseline.unwrap_or(from_wall_s),
             to_wall_s,
         )
-    }
-
-    /// The names of the runtimes that the newest successful verified check in `[from, to]`
-    /// lists. `None` without such a check, or if it has no runtime list.
-    pub fn latest_listed_runtimes(
-        &self,
-        profile_id: &str,
-        expected_subject_id: &str,
-        from_wall_s: i64,
-        to_wall_s: i64,
-    ) -> Result<Option<Vec<String>>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT payload FROM colab_checks
-             WHERE profile_id = ?1 AND account_id = ?2 AND success = 1
-               AND checked_wall_s >= ?3 AND checked_wall_s <= ?4
-             ORDER BY checked_wall_s DESC, seq DESC",
-        )?;
-        let mut rows = stmt.query(params![
-            profile_id,
-            expected_subject_id,
-            from_wall_s,
-            to_wall_s
-        ])?;
-        while let Some(row) = rows.next()? {
-            let check: ColabCheck = serde_json::from_str(&row.get::<_, String>(0)?)?;
-            if check.issue.is_none() && check.account_id.as_deref() == Some(expected_subject_id) {
-                return Ok(check
-                    .inventory
-                    .runtimes
-                    .map(|list| list.into_iter().map(|runtime| runtime.name).collect()));
-            }
-        }
-        Ok(None)
     }
 
     /// Successful verified readings of a profile in `[from, to]`, oldest first.

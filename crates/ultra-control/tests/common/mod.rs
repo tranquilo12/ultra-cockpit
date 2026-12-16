@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 use ultra_contract::{
-    CalibrationApprovalRequest, CockpitSnapshot, HumanAuthProof, PROTOCOL_VERSION_V4,
+    AccountReading, CalibrationApprovalRequest, CockpitSnapshot, ColabAuth, ColabCheck,
+    ColabInventory, ColabStage, ExternalRuntime, HumanAuthProof, PROTOCOL_VERSION_V4,
     PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest, PublicIpcResponse,
     RuntimeApprovalRequest, RuntimeLeaseRequest, RuntimeLeaseV4View, StopStage, StopTimelineView,
 };
@@ -21,7 +22,8 @@ use ultra_engine::{ClockSample, CockpitEngine, SystemClockSource};
 use ultra_provider::simulator::{self, Simulator};
 use ultra_provider::{MockKeychainReader, canonical_c1_diagnostic_sha256};
 use ultra_store::{
-    GATE_POLICY_REV, GateEvidenceRecord, LedgerKind, LedgerWriter, OpenMode, TrustedGateSource,
+    GATE_POLICY_REV, GateEvidenceRecord, LedgerKind, LedgerWriter, OpenMode, ProviderOpKind,
+    ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord, TrustedGateSource,
 };
 use uuid::Uuid;
 
@@ -42,11 +44,15 @@ pub const START_CU: f64 = 742.5;
 /// Time that moves only when a test says so.
 pub struct ManualClock(Mutex<ClockSample>, Mutex<Option<Tripwire>>);
 
-/// Move the clock one time, at the first read after the daemon published an audit event.
+/// Move the clock one time, at a read after the daemon published an audit event.
 struct Tripwire {
     snapshots: watch::Receiver<CockpitSnapshot>,
     event: &'static str,
+    /// Reads after the event that pass before the clock moves.
+    skip: u32,
     advance_s: u64,
+    /// Runs one time, just before the clock moves.
+    hook: Box<dyn FnOnce() + Send>,
 }
 
 impl ManualClock {
@@ -71,14 +77,24 @@ impl ManualClock {
 
     fn trip(&self) {
         let mut tripwire = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = tripwire.as_ref().is_some_and(|wire| {
-            let snapshot = wire.snapshots.borrow();
-            snapshot
-                .recent_events
-                .iter()
-                .any(|event| event.summary.contains(wire.event))
-        });
-        if due && let Some(wire) = tripwire.take() {
+        let Some(wire) = tripwire.as_mut() else {
+            return;
+        };
+        let published = wire
+            .snapshots
+            .borrow()
+            .recent_events
+            .iter()
+            .any(|event| event.summary.contains(wire.event));
+        if !published {
+            return;
+        }
+        if wire.skip > 0 {
+            wire.skip -= 1;
+            return;
+        }
+        if let Some(wire) = tripwire.take() {
+            (wire.hook)();
             self.advance(wire.advance_s);
         }
     }
@@ -115,7 +131,7 @@ impl SystemClockSource for ManualClock {
 }
 
 pub struct Harness {
-    pub sim: Simulator,
+    pub sim: Arc<Simulator>,
     pub clock: Arc<ManualClock>,
     pub keychain: Arc<MockKeychainReader>,
     pub db: PathBuf,
@@ -169,8 +185,14 @@ fn spawn_daemon(
 impl Harness {
     /// One account with a verified identity and one successful account read.
     pub async fn start() -> Self {
-        let sim = Simulator::start().await.unwrap();
+        Self::start_with(|_| {}).await
+    }
+
+    /// [`Self::start`] with faults that are in place before the first account read.
+    pub async fn start_with(faults: impl FnOnce(&Simulator)) -> Self {
+        let sim = Arc::new(Simulator::start().await.unwrap());
         sim.set_usage(START_CU, 0.0, 0);
+        faults(&sim);
         // On the manual clock, so that no test depends on the date of its run.
         sim.set_proxy_expire_wall_s(T0 + 1_000_000);
         let keychain = Arc::new(MockKeychainReader::default());
@@ -210,7 +232,12 @@ impl Harness {
     /// G1 and G11 evidence.
     pub async fn calibrated() -> Self {
         let mut harness = Self::start().await;
-        harness.with_ledger(seed_l4_evidence).await;
+        harness
+            .with_ledger(|writer| {
+                seed_l4_evidence(writer);
+                seed_l4_eligibility(writer);
+            })
+            .await;
         harness
     }
 
@@ -248,11 +275,82 @@ impl Harness {
 
     /// Move the clock by `seconds` at the first time read after `event` is committed.
     pub fn advance_after(&self, event: &'static str, seconds: u64) {
+        self.advance_at(event, 0, seconds, || {});
+    }
+
+    /// Move the clock by `seconds` at time read `skip + 1` after `event` is committed, and run
+    /// `hook` just before.
+    pub fn advance_at(
+        &self,
+        event: &'static str,
+        skip: u32,
+        seconds: u64,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
         *self.clock.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(Tripwire {
             snapshots: self.daemon.subscribe_snapshots(),
             event,
+            skip,
             advance_s: seconds,
+            hook: Box::new(hook),
         });
+    }
+
+    /// Make the ledger refuse the writes that `trigger` names, also for the running daemon.
+    /// `trigger` is the part of a `CREATE TRIGGER` statement before `BEGIN`.
+    pub fn refuse_writes(&self, name: &str, trigger: &str) {
+        ledger(self)
+            .raw_connection()
+            .execute_batch(&format!(
+                "CREATE TRIGGER {name} {trigger} BEGIN SELECT RAISE(ABORT, 'test refuses'); END"
+            ))
+            .unwrap();
+    }
+
+    /// Undo [`Self::refuse_writes`].
+    pub fn allow_writes(&self, name: &str) {
+        ledger(self)
+            .raw_connection()
+            .execute_batch(&format!("DROP TRIGGER {name}"))
+            .unwrap();
+    }
+
+    /// The verified Google subject of [`PROFILE`].
+    pub fn subject(&self) -> String {
+        verified_subject(&ledger(self))
+    }
+
+    /// Store one successful account read of [`PROFILE`] as of now, with one assignment. `None`
+    /// is a read without a runtime list; a list holds the runtimes with these IDs.
+    pub fn record_reading(&self, balance_mcu: i64, rate_mcu_h: i64, listed: Option<&[&str]>) {
+        let now = self.now();
+        let check = ColabCheck {
+            checked_wall_s: now,
+            auth: ColabAuth::Oauth,
+            account_id: Some(self.subject()),
+            stage: ColabStage::Usage,
+            issue: None,
+            reading: Some(AccountReading {
+                observed_wall_s: now,
+                balance_mcu: MilliCu(balance_mcu),
+                rate_mcu_h: MilliCu(rate_mcu_h),
+                active_assignments: 1,
+            }),
+            inventory: ColabInventory {
+                runtimes: listed.map(|ids| {
+                    ids.iter()
+                        .map(|id| ExternalRuntime {
+                            name: format!("runtimes/{id}"),
+                            hardware: "test".into(),
+                        })
+                        .collect()
+                }),
+                ..ColabInventory::default()
+            },
+        };
+        ledger(self)
+            .record_profile_observation_and_reconcile(PROFILE, &check, None)
+            .unwrap();
     }
 
     pub fn provider(&self) -> Arc<ProviderRuntime> {
@@ -295,21 +393,24 @@ impl Harness {
     }
 
     pub async fn send(&self, request: PublicIpcRequest) -> PublicIpcResponse {
+        self.daemon.dispatch_v4(self.envelope(request)).await
+    }
+
+    /// A request with a fresh key and proof. Send a clone of it again to repeat it.
+    pub fn envelope(&self, request: PublicIpcRequest) -> PublicIpcEnvelope {
         let human_auth = Some(HumanAuthProof {
             policy_nonce: Uuid::new_v4().to_string(),
             canonical_request_sha256: request.canonical_request_hash().unwrap(),
             authenticated_wall_s: self.now(),
             biometry_or_passcode: "test".into(),
         });
-        self.daemon
-            .dispatch_v4(PublicIpcEnvelope {
-                protocol_version: PROTOCOL_VERSION_V4,
-                idempotency_key: Uuid::new_v4().to_string(),
-                caller: "test".into(),
-                human_auth,
-                request,
-            })
-            .await
+        PublicIpcEnvelope {
+            protocol_version: PROTOCOL_VERSION_V4,
+            idempotency_key: Uuid::new_v4().to_string(),
+            caller: "test".into(),
+            human_auth,
+            request,
+        }
     }
 
     pub async fn approve_runtime(&self, ttl_s: u64) -> String {
@@ -433,15 +534,32 @@ pub fn admitted(response: PublicIpcResponse) -> String {
     }
 }
 
-/// A calibrated L4 rate and current G1 and G11 evidence for the verified subject.
-pub fn seed_l4_evidence(writer: &mut LedgerWriter) {
-    let subject = writer
+pub fn verified_subject(writer: &LedgerWriter) -> String {
+    writer
         .list_accounts()
         .unwrap()
         .into_iter()
         .find(|a| a.profile_id == PROFILE)
         .and_then(|a| a.verified_subject_id)
+        .unwrap()
+}
+
+/// The account of [`PROFILE`] can start L4, as an account read of it says.
+pub fn seed_l4_eligibility(writer: &mut LedgerWriter) {
+    let subject = verified_subject(writer);
+    writer
+        .upsert_account_hardware_eligibility(
+            PROFILE,
+            &subject,
+            &[(HardwareSpecKey::from_accelerator(Accelerator::L4Ada), true)],
+            T0,
+        )
         .unwrap();
+}
+
+/// A calibrated L4 rate and current G1 and G11 evidence for the verified subject.
+pub fn seed_l4_evidence(writer: &mut LedgerWriter) {
+    let subject = verified_subject(writer);
     let key = HardwareSpecKey::from_accelerator(Accelerator::L4Ada);
     writer
         .upsert_hardware_catalog(
@@ -470,3 +588,124 @@ pub fn seed_l4_evidence(writer: &mut LedgerWriter) {
             .unwrap();
     }
 }
+
+/// A second connection to the ledger of a running daemon.
+pub fn ledger(harness: &Harness) -> LedgerWriter {
+    LedgerWriter::open_file_with_kind(
+        &harness.db,
+        OpenMode::ExistingOnly,
+        LedgerKind::Simulation,
+        harness.now(),
+    )
+    .unwrap()
+}
+
+pub fn record(harness: &Harness, lease: &str) -> RuntimeLeaseRecord {
+    ledger(harness).runtime_lease(lease).unwrap()
+}
+
+pub fn text(harness: &Harness, sql: &str) -> Vec<String> {
+    let writer = ledger(harness);
+    let mut statement = writer.raw_connection().prepare(sql).unwrap();
+    statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// An admitted L4 lease that keeps running over a sleep.
+pub async fn keep_running_lease(harness: &Harness) -> String {
+    let approval = harness
+        .send(PublicIpcRequest::ApproveRuntime(RuntimeApprovalRequest {
+            profile_id: PROFILE.into(),
+            owner_id: OWNER.into(),
+            hardware_key: L4.into(),
+            workload: WorkloadProfile::InteractiveCompute,
+            sleep_policy: SleepPolicy::KeepRunning,
+            max_ttl_s: Seconds(3_600),
+            max_reservation_mcu: MilliCu(30_000),
+            expires_wall_s: harness.now() + 3_600,
+        }))
+        .await;
+    let PublicIpcPayload::ApprovalIssued(view) = approval.payload else {
+        panic!("no approval: {approval:?}");
+    };
+    admitted(
+        harness
+            .send(PublicIpcRequest::RequestRuntime(RuntimeLeaseRequest {
+                profile_id: PROFILE.into(),
+                owner_id: OWNER.into(),
+                hardware_key: L4.into(),
+                workload: WorkloadProfile::InteractiveCompute,
+                sleep_policy: SleepPolicy::KeepRunning,
+                ttl_s: Seconds(3_600),
+                tail_s: None,
+                job_label: "keep running".into(),
+                approval_id: Some(view.approval_id),
+                replacing_lease_id: None,
+            }))
+            .await,
+    )
+}
+
+/// A TPU lease of the same account that no create request names yet.
+pub fn seed_unsent_tpu_lease(writer: &mut LedgerWriter) {
+    let subject = writer
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.profile_id == PROFILE)
+        .and_then(|a| a.verified_subject_id)
+        .unwrap();
+    writer
+        .raw_connection()
+        .execute(
+            &format!(
+                "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator,
+                    state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s,
+                    job_label, profile_id, verified_subject_id, hardware_key, deadline_wall_s)
+                 VALUES ('tpu', 'tpu', '{OWNER}', 'TPU', 'TPU v5e-1', 'RESERVED', 3554, 3600,
+                    960, 7000, {T0}, 'test', '{PROFILE}', '{subject}',
+                    'VARIANT_TPU/V5E1/SHAPE_STANDARD', {})",
+                T0 + 3_600
+            ),
+            [],
+        )
+        .unwrap();
+}
+
+/// [`seed_unsent_tpu_lease`], sighted and active with `runtime`.
+pub fn seed_active_tpu_lease(writer: &mut LedgerWriter, runtime: &str) {
+    seed_unsent_tpu_lease(writer);
+    writer
+        .record_provider_operation(&ProviderOperationRecord {
+            lease_id: "tpu",
+            op_kind: ProviderOpKind::Create,
+            request_id: "00000000-0000-4000-8000-000000000001",
+            runtime_id: runtime,
+            operation_name: None,
+            state: ProviderOpState::Intent,
+            http_status: None,
+            wall_s: T0,
+        })
+        .unwrap();
+    writer.begin_create_send("tpu", T0, 0).unwrap();
+    writer
+        .record_runtime_observed(
+            "tpu",
+            &ultra_store::ObservedRuntime {
+                runtime_id: runtime.into(),
+                hardware_key: "VARIANT_TPU/V5E1/SHAPE_STANDARD".into(),
+                image_version: Some("sim-image-1".into()),
+                wall_s: T0,
+                read_removal_seq: 0,
+            },
+        )
+        .unwrap();
+    writer
+        .mark_runtime_active("tpu", Some("sim-image-1"), T0)
+        .unwrap();
+}
+
+pub const TPU_RUNTIME: &str = "uc-fedcba9876543210fedcba9876543210";
