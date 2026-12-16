@@ -471,8 +471,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
             }
         }
         if has_v6_account_gates {
-            // The newest result of each hardware: a pass of one does not hide a failure, a
-            // pending result or an expired pass of another.
+            // The newest result of each hardware, and for G4 of each image: a pass of one does
+            // not hide a failure, a pending result or an expired pass of another.
             let mut stmt = conn.prepare_cached(
                 "SELECT g.profile_id, g.gate_id, g.status, g.expires_wall_s
                  FROM account_gate_audit_seq g
@@ -485,7 +485,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
                        AND ag.verified_subject_id != ''
                        AND COALESCE(ag.evidence_hash, '') != ''
                        AND ag.verified_subject_id = aa.verified_subject_id
-                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key
+                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key,
+                         CASE ag.gate_id WHEN 'G4' THEN COALESCE(ag.image_version, '') END
                  ) m ON g.seq = m.max_seq",
             )?;
             let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {
@@ -804,8 +805,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
     }
     if has_accounts_table {
         if has_v6_account_gates {
-            // The newest result of each account and hardware, then the worst of those for each
-            // gate. A newer pass of one hardware does not hide a failure of another.
+            // The newest result of each account and hardware (and for G4 of each image), then the
+            // worst of those for each gate. A newer pass of one does not hide a failure of another.
             let mut stmt = conn.prepare_cached(
                 "SELECT g.gate_id, g.seq, g.status, g.evidence_summary, g.detail, g.verified_wall_s, g.expires_wall_s
                  FROM account_gate_audit_seq g
@@ -820,7 +821,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
                        AND ag.verified_subject_id != ''
                        AND COALESCE(ag.evidence_hash, '') != ''
                        AND ag.verified_subject_id = aa.verified_subject_id
-                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key
+                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key,
+                         CASE ag.gate_id WHEN 'G4' THEN COALESCE(ag.image_version, '') END
                  ) m ON g.seq = m.max_seq",
             )?;
             let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {

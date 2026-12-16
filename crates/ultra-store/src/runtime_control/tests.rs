@@ -2192,3 +2192,39 @@ fn a_person_closes_a_quarantined_migrated_lease_and_frees_its_lane() {
             .unwrap();
     }
 }
+
+#[test]
+fn a_g4_failure_of_one_image_stays_beside_a_pass_of_another() {
+    let mut w = simulation();
+    let alice = subject('a');
+    w.raw_connection()
+        .execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+            [&alice],
+        )
+        .unwrap();
+    for (image, status) in [("image-a", GateStatus::Fail), ("image-b", GateStatus::Pass)] {
+        let mut row = evidence("G4", &alice);
+        row.status = status;
+        row.image_version = Some(image);
+        row.policy_rev = GATE_POLICY_REV;
+        row.expires_wall_s = Some(T0 + 3_600);
+        w.record_gate_evidence_v6(&row).unwrap();
+    }
+    let snapshot = crate::snapshot::read_snapshot_from_conn(
+        w.raw_connection(),
+        1,
+        T0 + 10,
+        true,
+        ultra_contract::DoctorReport {
+            checked_wall_s: T0 + 10,
+            all_passed: true,
+            mac_loopback_ok: true,
+            checks: vec![],
+        },
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    let g4 = snapshot.gates.iter().find(|g| g.gate_id == "G4").unwrap();
+    assert_eq!(g4.status, GateStatus::Fail);
+}
