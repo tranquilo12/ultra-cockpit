@@ -84,9 +84,9 @@ struct LaunchCalibrationView: View {
     private func accountPicker(_ title: String, selection: Binding<String>) -> some View {
         Picker(title, selection: selection) {
             ForEach(accounts) { item in
-                let state = item.duplicateOfProfileId.map { "duplicate of \($0)" }
-                    ?? CC.short(item.profile.verifiedSubjectId)
-                Text("\(item.profile.displayLabel) · \(state)")
+                let suffix = item.duplicateOfProfileId.map { " · duplicate of \($0)" }
+                    ?? (item.profile.verifiedSubjectId.map { !$0.isEmpty } == true ? "" : " · unverified")
+                Text("\(item.profile.displayLabel)\(suffix)")
                     .tag(item.profile.profileId)
             }
         }

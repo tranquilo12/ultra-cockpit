@@ -105,14 +105,12 @@ extension View {
 /// A `Layout` settles in one pass, so the first drawing already obeys the limit.
 struct HudColumn: Layout {
     var maxHeight: CGFloat
-    /// A very long header must not hide the body completely.
-    var minBodyHeight: CGFloat = 64
 
     private func heights(width: CGFloat, _ subviews: Subviews) -> [CGFloat] {
         let proposal = ProposedViewSize(width: width, height: nil)
         let natural = subviews.map { $0.sizeThatFits(proposal).height }
         guard natural.count == 3 else { return natural }
-        let room = max(minBodyHeight, maxHeight - natural[0] - natural[2])
+        let room = max(0, maxHeight - natural[0] - natural[2])
         return [natural[0], min(natural[1], room), natural[2]]
     }
 

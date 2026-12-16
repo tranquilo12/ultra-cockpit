@@ -555,6 +555,17 @@ struct PopoverView: View {
         .scrollBounceBehavior(.basedOnSize)
         // A scroll bar would take 15 pt from the right edge. The footer shows that more follows.
         .scrollIndicators(.never)
+        .mask {
+            if hasMoreBelow {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 14)
+                }
+            } else {
+                Color.black
+            }
+        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.containerSize.height < geometry.contentSize.height - 8
         } action: { _, more in

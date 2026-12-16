@@ -287,7 +287,7 @@ final class VisualMatrixTests: XCTestCase {
             let height = ceil(measured.size.height)
             XCTAssertGreaterThan(height, 0, "\(scene.name) reported no size")
             // The HUD must fit a 13 inch screen.
-            XCTAssertLessThanOrEqual(height, 720, "\(scene.name) is too tall for the screen")
+            XCTAssertLessThanOrEqual(height, HudMetrics.maxHeight, "\(scene.name) is too tall for the screen")
             window.setContentSize(CGSize(width: 408, height: height))
             try await self.settle()
             try self.write(host, to: url, dark: dark)
