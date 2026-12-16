@@ -37,6 +37,109 @@ pub struct ExecutionOutput {
     pub result: Option<String>,
 }
 
+/// A bounded response from the runtime proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyHttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// A frame that can cross the runtime proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyWsMessage {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+/// A WebSocket that keeps its upstream address and credentials private.
+pub struct ProxyWebSocket {
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl ProxyWebSocket {
+    /// Connect to a local proxy for an offline client.
+    pub async fn connect_loopback(ws_url: &str) -> Result<Self, ProviderError> {
+        let url = Url::parse(ws_url).map_err(|_| ProviderError::InvalidArgument("loopback URL"))?;
+        if !ws_url.starts_with("ws://127.0.0.1:")
+            || url.scheme() != "ws"
+            || url.host_str() != Some("127.0.0.1")
+            || url.port().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ProviderError::InvalidArgument("loopback URL"));
+        }
+        let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .map_err(|e| ws_error(&e))?;
+        Ok(Self { socket })
+    }
+
+    /// Send a frame.
+    pub async fn send(&mut self, msg: ProxyWsMessage) -> Result<(), ProviderError> {
+        let frame = match msg {
+            ProxyWsMessage::Text(text) => Message::Text(text.into()),
+            ProxyWsMessage::Binary(bytes) => Message::Binary(bytes.into()),
+            ProxyWsMessage::Ping(bytes) => Message::Ping(bytes.into()),
+            ProxyWsMessage::Pong(bytes) => Message::Pong(bytes.into()),
+            ProxyWsMessage::Close => Message::Close(None),
+        };
+        self.socket.send(frame).await.map_err(|e| ws_error(&e))
+    }
+
+    /// Receive the next frame.
+    pub async fn recv(&mut self) -> Result<Option<ProxyWsMessage>, ProviderError> {
+        loop {
+            let Some(frame) = self.socket.next().await else {
+                return Ok(None);
+            };
+            match frame.map_err(|e| ws_error(&e))? {
+                Message::Text(text) => return Ok(Some(ProxyWsMessage::Text(text.to_string()))),
+                Message::Binary(bytes) => return Ok(Some(ProxyWsMessage::Binary(bytes.to_vec()))),
+                Message::Ping(bytes) => return Ok(Some(ProxyWsMessage::Ping(bytes.to_vec()))),
+                Message::Pong(bytes) => return Ok(Some(ProxyWsMessage::Pong(bytes.to_vec()))),
+                Message::Close(_) => return Ok(Some(ProxyWsMessage::Close)),
+                Message::Frame(_) => continue,
+            }
+        }
+    }
+
+    /// Close the connection.
+    pub async fn close(&mut self) -> Result<(), ProviderError> {
+        self.socket.close(None).await.map_err(|e| ws_error(&e))
+    }
+}
+
+fn unsafe_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "origin"
+            | "authorization"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "cookie"
+            | "set-cookie"
+            | "x-colab-runtime-proxy-token"
+            | "x-colab-client-agent"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
 /// The Jupyter server of one runtime. Only an attacher creates it.
 #[derive(Debug, Clone)]
 pub struct JupyterClient {
@@ -84,6 +187,152 @@ impl JupyterClient {
             .request(method, self.url(path))
             .header(TOKEN_HEADER, self.token_header()?)
             .header(AGENT_HEADER, CLIENT_AGENT))
+    }
+
+    fn proxy_url(&self, path_and_query: &str) -> Result<Url, ProviderError> {
+        let bad = || ProviderError::InvalidArgument("proxy path");
+        if !path_and_query.starts_with('/')
+            || path_and_query.starts_with("//")
+            || path_and_query.contains("://")
+            || path_and_query.contains(['@', '#', '\\', '\r', '\n'])
+            || path_and_query.chars().any(char::is_control)
+        {
+            return Err(bad());
+        }
+        let path = path_and_query.split('?').next().ok_or_else(bad)?;
+        let lower = path.to_ascii_lowercase();
+        if path.split('/').any(|part| part == "." || part == "..")
+            || ["%2e", "%2f", "%5c", "%25", "%40"]
+                .iter()
+                .any(|v| lower.contains(v))
+            || path_and_query.to_ascii_lowercase().contains("%0d")
+            || path_and_query.to_ascii_lowercase().contains("%0a")
+        {
+            return Err(bad());
+        }
+        let mut root = self.base.clone();
+        root.set_query(None);
+        root.set_fragment(None);
+        let joined = format!("{}{}", root.as_str().trim_end_matches('/'), path_and_query);
+        let url = Url::parse(&joined).map_err(|_| bad())?;
+        if url.origin() != self.base.origin() {
+            return Err(bad());
+        }
+        Ok(url)
+    }
+
+    /// Forward an HTTP request without exposing the runtime credential.
+    pub async fn forward_http(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<ProxyHttpReply, ProviderError> {
+        let url = self.proxy_url(path_and_query)?;
+        let connection_headers: Vec<String> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+            .flat_map(|(_, value)| value.split(',').map(|s| s.trim().to_ascii_lowercase()))
+            .collect();
+        let mut request = self.http.request(method, url);
+        for (name, value) in headers {
+            if unsafe_header(name) || connection_headers.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| ProviderError::InvalidArgument("header"))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| ProviderError::InvalidArgument("header"))?;
+            request = request.header(name, value);
+        }
+        let mut response = request
+            .header(TOKEN_HEADER, self.token_header()?)
+            .header(AGENT_HEADER, CLIENT_AGENT)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        let status = response.status().as_u16();
+        let connection_headers: Vec<String> = response
+            .headers()
+            .get_all("connection")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()))
+            .collect();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                if unsafe_header(name.as_str())
+                    || connection_headers.contains(&name.as_str().to_ascii_lowercase())
+                {
+                    return None;
+                }
+                value
+                    .to_str()
+                    .ok()
+                    .map(|v| (name.to_string(), v.to_string()))
+            })
+            .collect();
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| ProviderError::Transport)?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_EXECUTION_BYTES {
+                return Err(ProviderError::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(ProxyHttpReply {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Open a WebSocket without exposing the runtime credential.
+    pub async fn connect_websocket(
+        &self,
+        path_and_query: &str,
+    ) -> Result<ProxyWebSocket, ProviderError> {
+        let mut url = self.proxy_url(path_and_query)?;
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(name, _)| name != TOKEN_QUERY)
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        {
+            let mut query = url.query_pairs_mut();
+            for (name, value) in pairs {
+                query.append_pair(&name, &value);
+            }
+            query.append_pair(TOKEN_QUERY, self.token.expose());
+        }
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|()| ProviderError::WebSocket)?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| ProviderError::WebSocket)?;
+        request
+            .headers_mut()
+            .insert(AGENT_HEADER, HeaderValue::from_static(CLIENT_AGENT));
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BODY_BYTES))
+            .max_frame_size(Some(MAX_BODY_BYTES));
+        let connect = connect_async_with_config(request, Some(limits), true)
+            .with_subscriber(NoSubscriber::default());
+        let (socket, _) = tokio::time::timeout(self.step_timeout, connect)
+            .await
+            .map_err(|_| ProviderError::Timeout)?
+            .map_err(|e| ws_error(&e))?;
+        Ok(ProxyWebSocket { socket })
     }
 
     /// Start a Python kernel and return its ID.
@@ -296,5 +545,143 @@ impl Collector {
             });
         }
         Ok(self.output)
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use axum::{Router, body::Bytes, extract::Request, routing::any};
+
+    fn client(base: &str) -> JupyterClient {
+        JupyterClient::new(
+            Client::new(),
+            &ConnectionInfo {
+                url: base.into(),
+                token: SecretProxyToken::new("test-secret"),
+                expire_time: String::new(),
+                expire_wall_s: 0,
+                endpoint: None,
+                runtime_version: None,
+            },
+            &EndpointConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn proxy_paths_reject_authority_and_traversal() {
+        let client = client("http://127.0.0.1:1234/base");
+        for path in [
+            "api/x",
+            "//evil/a",
+            "/../secret",
+            "/%2e%2e/x",
+            "/%252e%252e/x",
+            "/%2f/x",
+            "/a@b",
+            "/a%40b",
+            "/a\r\nb",
+            "/a%0db",
+            "/https://evil",
+        ] {
+            assert!(client.proxy_url(path).is_err(), "accepted {path}");
+        }
+        assert_eq!(
+            client.proxy_url("/api/kernels?x=1").unwrap().as_str(),
+            "http://127.0.0.1:1234/base/api/kernels?x=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_relay_replaces_token_and_transfers_frames() {
+        async fn upstream(
+            uri: axum::http::Uri,
+            headers: axum::http::HeaderMap,
+            ws: axum::extract::ws::WebSocketUpgrade,
+        ) -> impl axum::response::IntoResponse {
+            assert_eq!(
+                uri.to_string(),
+                "/base/api/kernels/k/channels?x=1&colab-runtime-proxy-token=test-secret"
+            );
+            assert!(!headers.contains_key("origin"));
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["x-colab-client-agent"], CLIENT_AGENT);
+            ws.on_upgrade(|mut socket| async move {
+                if let Some(Ok(frame)) = socket.recv().await {
+                    let _ = socket.send(frame).await;
+                }
+            })
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(upstream)))
+                .await
+                .unwrap();
+        });
+        let mut ws = client(&format!("http://{address}/base"))
+            .connect_websocket("/api/kernels/k/channels?x=1&colab-runtime-proxy-token=wrong")
+            .await
+            .unwrap();
+        ws.send(ProxyWsMessage::Text("hello".into())).await.unwrap();
+        assert_eq!(
+            ws.recv().await.unwrap(),
+            Some(ProxyWsMessage::Text("hello".into()))
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_relay_filters_headers_and_supplies_credential() {
+        async fn upstream(request: Request) -> (axum::http::HeaderMap, Bytes) {
+            assert_eq!(request.uri().to_string(), "/base/api/test?x=1");
+            assert_eq!(
+                request.headers()["x-colab-runtime-proxy-token"],
+                "test-secret"
+            );
+            assert!(!request.headers().contains_key("authorization"));
+            assert!(!request.headers().contains_key("x-nominated"));
+            assert_eq!(request.headers()["x-safe"], "yes");
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "x-colab-runtime-proxy-token",
+                "should-not-leak".parse().unwrap(),
+            );
+            headers.insert("x-reply", "ok".parse().unwrap());
+            (headers, Bytes::from_static(b"reply"))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(upstream)))
+                .await
+                .unwrap();
+        });
+        let result = client(&format!("http://{address}/base"))
+            .forward_http(
+                Method::POST,
+                "/api/test?x=1",
+                &[
+                    ("authorization".into(), "stolen".into()),
+                    ("x-colab-runtime-proxy-token".into(), "wrong".into()),
+                    ("connection".into(), "x-nominated".into()),
+                    ("x-nominated".into(), "remove".into()),
+                    ("x-safe".into(), "yes".into()),
+                ],
+                b"test".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, b"reply");
+        assert!(result.headers.contains(&("x-reply".into(), "ok".into())));
+        assert!(
+            !result
+                .headers
+                .iter()
+                .any(|(name, _)| name.contains("token"))
+        );
+        task.abort();
     }
 }

@@ -43,7 +43,7 @@ pub use calibration::{
 };
 pub use config::EndpointConfig;
 pub use error::ProviderError;
-pub use jupyter::{ExecutionOutput, JupyterClient};
+pub use jupyter::{ExecutionOutput, JupyterClient, ProxyHttpReply, ProxyWebSocket, ProxyWsMessage};
 pub use observer::{ColabObserver, Observer};
 pub use provisioner::{ColabProvisioner, Provisioner};
 pub use secret::{SecretProxyToken, SecretToken};
