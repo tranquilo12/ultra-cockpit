@@ -2,7 +2,23 @@
 //!
 //! No database connections, no network stacks, and no business mutations live here.
 
+pub mod public_snapshot;
 pub mod shm;
+pub mod v4;
+
+pub use public_snapshot::{
+    PublicAccountView, PublicAuditSummary, PublicColabServiceView, PublicDoctorCheckView,
+    PublicDoctorSummary, PublicGateView, PublicLeaseView, PublicOwnerBudgetView,
+    PublicServiceView, PublicSettlementView, PublicSnapshot,
+};
+pub use v4::{
+    AccountUpsertRequest, ApprovalKind, ApprovalSummaryView, CalibrationApprovalRequest,
+    HardwareCatalogItemView, HumanAuthProof, InternalDaemonCommand, IpcTier,
+    OwnerMonthlyUsageView, PROTOCOL_VERSION_V4, ProviderOperationState, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeApprovalRequest,
+    RuntimeConnectionView, RuntimeLeaseRequest, RuntimeLeaseV4View, SettlementRecordView,
+    StopStage, StopStageEventView, StopTimelineView,
+};
 
 use std::sync::Arc;
 

@@ -1,0 +1,105 @@
+{
+  "protocol_version": 4,
+  "daemon_instance_id": 17429726349691885448,
+  "snapshot_seq": 42,
+  "captured_wall_s": 1797000100,
+  "ledger_age_s": 5,
+  "daemon_connected": true,
+  "admission_state": "Blocked",
+  "reconciliation_pending": false,
+  "active_leases": [
+    {
+      "lease_id": "lease-0001",
+      "profile_id": "per",
+      "owner_id": "vox",
+      "lane": "Gpu",
+      "hardware_key": "VARIANT_GPU/L4/SHAPE_STANDARD",
+      "state": "Active",
+      "rate_max_mcu_h": 2977,
+      "reserved_mcu": 7443,
+      "ttl_s": 3600,
+      "tail_s": 5400,
+      "created_wall_s": 1797000000,
+      "release_confirmed_wall_s": null
+    }
+  ],
+  "accounts": [
+    {
+      "profile_id": "per",
+      "alias": "Personal",
+      "short_code": "PER",
+      "enabled": true,
+      "duplicate_of_profile_id": null,
+      "colab_balance_recorded": true,
+      "colab_available_mcu": 1400000,
+      "colab_floor_mcu": 80000,
+      "combined_rate_mcu_h": 2977,
+      "max_combined_rate_mcu_h": 18000,
+      "active_lease_count": 1,
+      "reconciliation_pending": false,
+      "stale": false,
+      "observed_wall_s": 1797000095,
+      "g1_passed": true,
+      "g11_passed": false
+    },
+    {
+      "profile_id": "lsc",
+      "alias": "LSC",
+      "short_code": "LSC",
+      "enabled": false,
+      "duplicate_of_profile_id": "per",
+      "colab_balance_recorded": false,
+      "colab_available_mcu": 0,
+      "colab_floor_mcu": 80000,
+      "combined_rate_mcu_h": 0,
+      "max_combined_rate_mcu_h": 18000,
+      "active_lease_count": 0,
+      "reconciliation_pending": true,
+      "stale": true,
+      "observed_wall_s": null,
+      "g1_passed": false,
+      "g11_passed": false
+    }
+  ],
+  "owners": [
+    {
+      "owner_id": "vox",
+      "colab_used_mcu": 1000,
+      "colab_reserved_mcu": 7443,
+      "colab_remaining_mcu": 91557,
+      "colab_limit_mcu": 100000,
+      "gcp_used_uusd": 25000,
+      "gcp_limit_uusd": 3000000,
+      "flow_video_used": 1,
+      "flow_video_limit": 100,
+      "flow_music_used": 2,
+      "flow_music_limit": 200
+    }
+  ],
+  "gates": [{ "gate_id": "G1", "status": "Pass", "verified_wall_s": 1797000000 }],
+  "doctor": {
+    "checked_wall_s": 1797000100,
+    "all_passed": false,
+    "mac_loopback_ok": true,
+    "checks": [{ "check_id": "bin-uv", "category": "toolchain", "ok": false }]
+  },
+  "settlement": {
+    "cooldown_remaining_s": 600,
+    "awaiting_balance_refresh": true,
+    "pending_command_count": 1
+  },
+  "services": [{ "service_id": "cockpit-mcp", "ok": true, "checked_wall_s": 1797000090 }],
+  "colab_services": {
+    "colaboratory_enabled": true,
+    "notebook_enabled": false,
+    "billing_budgets_enabled": false,
+    "colab_cli_installed": true,
+    "checked_wall_s": 1797000090
+  },
+  "audit": {
+    "event_count": 2,
+    "attention_count": 1,
+    "latest_event_id": 8,
+    "latest_wall_s": 1797000060
+  }
+}

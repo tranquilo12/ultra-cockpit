@@ -1,0 +1,22 @@
+{
+  "protocol_version": 4,
+  "idempotency_key": "6f1c2a7e-0d2b-4b8a-9a3f-2f0d1c5b7e41",
+  "caller": "ultra-cockpit-menubar",
+  "human_auth": {
+    "policy_nonce": "nonce-0001",
+    "canonical_request_sha256": "cbeda3df6329aaa71cbacdf97fe2935a31bc7eed48dd2b2ff7ba8070632cbbf4",
+    "authenticated_wall_s": 1797000000,
+    "biometry_or_passcode": "biometry"
+  },
+  "request": {
+    "ApproveCalibration": {
+      "profile_id": "lsc",
+      "owner_id": "vox",
+      "hardware_key": "VARIANT_GPU/H100/SHAPE_STANDARD",
+      "diagnostic_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "max_ttl_s": 900,
+      "max_reservation_mcu": 31500,
+      "expires_wall_s": 1797000900
+    }
+  }
+}

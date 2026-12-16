@@ -1,0 +1,13 @@
+{
+  "lease_id": "lease-0007",
+  "events": [
+    { "stage": "StopRequested", "wall_s": 1797000100 },
+    { "stage": "StopRecorded", "wall_s": 1797000100 },
+    { "stage": "RemovalConfirmed", "wall_s": 1797000130 },
+    { "stage": "PostCooldownObserved", "wall_s": 1797001340 }
+  ],
+  "provider_acceptance_not_observed": true,
+  "attempts": 2,
+  "manual_action_required": false,
+  "cooldown_remaining_s": null
+}

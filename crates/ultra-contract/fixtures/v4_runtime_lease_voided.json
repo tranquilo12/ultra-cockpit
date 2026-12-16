@@ -1,0 +1,23 @@
+{
+  "lease_id": "lease-0009",
+  "profile_id": "lsc",
+  "owner_id": "vox",
+  "lane": "Gpu",
+  "hardware_key": "VARIANT_GPU/H100/SHAPE_STANDARD",
+  "workload": "InteractiveCompute",
+  "state": "Voided",
+  "sleep_policy": "StopOnSleep",
+  "rate_max_mcu_h": 18000,
+  "reserved_mcu": 0,
+  "ttl_s": 3600,
+  "tail_s": 960,
+  "created_wall_s": 1797000000,
+  "deadline_wall_s": 1797003600,
+  "stop_requested_wall_s": null,
+  "release_confirmed_wall_s": null,
+  "quarantined": false,
+  "verified_subject_id": "subject-0001",
+  "runtime_id": null,
+  "image_version": null,
+  "job_label": "capacity refusal"
+}
