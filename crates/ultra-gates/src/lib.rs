@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ultra_contract::{DoctorCheckView, DoctorReport};
+use ultra_contract::{DoctorCheckView, DoctorReport, GateStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
@@ -1344,10 +1344,189 @@ pub fn synthetic_doctor_report(wall_s: i64, all_ok: bool) -> DoctorReport {
     }
 }
 
+/// Who wrote a gate result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateEvidenceSource {
+    DaemonInternal,
+    CalibrationExecutor,
+    /// A result from before evidence was partitioned, or from an unverified caller.
+    LegacyUntrusted,
+}
+
+/// The partition that one gate result belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateEvidenceMetadata {
+    pub verified_subject_id: Option<String>,
+    pub hardware_key: Option<String>,
+    pub image_version: Option<String>,
+    pub policy_rev: u32,
+    pub expires_wall_s: Option<i64>,
+    pub evidence_hash: String,
+    pub source: GateEvidenceSource,
+}
+
+/// True if a gate result still counts for this subject, hardware, image and policy revision.
+///
+/// G1 and G11 are bound to a hardware key and G4 to an image version. An unknown gate ID is
+/// refused, so that a misspelled ID cannot skip those bindings.
+#[allow(clippy::too_many_arguments)]
+pub fn is_evidence_current(
+    gate_id: &str,
+    status: GateStatus,
+    meta: &GateEvidenceMetadata,
+    expected_subject: &str,
+    expected_hardware_key: Option<&str>,
+    expected_image_version: Option<&str>,
+    current_policy_rev: u32,
+    now_wall_s: i64,
+) -> bool {
+    let bound = |recorded: &Option<String>, expected: Option<&str>| {
+        expected.is_some_and(|e| !e.is_empty() && recorded.as_deref() == Some(e))
+    };
+    let partition_matches = match gate_id {
+        "G1" | "G11" => bound(&meta.hardware_key, expected_hardware_key),
+        "G4" => bound(&meta.image_version, expected_image_version),
+        "G2" | "G3" | "G5" | "G6" | "G7" | "G8" | "G9" | "G10" | "G12" => true,
+        _ => false,
+    };
+    partition_matches
+        && status == GateStatus::Pass
+        && meta.source != GateEvidenceSource::LegacyUntrusted
+        && bound(&meta.verified_subject_id, Some(expected_subject))
+        && meta.policy_rev == current_policy_rev
+        && !meta.expires_wall_s.is_some_and(|exp| now_wall_s >= exp)
+        && !meta.evidence_hash.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    const NOW: i64 = 1_796_000_000;
+    const L4: &str = "VARIANT_GPU/L4/SHAPE_STANDARD";
+    const IMAGE: &str = "image-7";
+
+    fn evidence() -> GateEvidenceMetadata {
+        GateEvidenceMetadata {
+            verified_subject_id: Some("alice".into()),
+            hardware_key: Some(L4.into()),
+            image_version: Some(IMAGE.into()),
+            policy_rev: 2,
+            expires_wall_s: Some(NOW + 60),
+            evidence_hash: "hash".into(),
+            source: GateEvidenceSource::DaemonInternal,
+        }
+    }
+
+    fn current(gate_id: &str, meta: &GateEvidenceMetadata) -> bool {
+        is_evidence_current(
+            gate_id,
+            GateStatus::Pass,
+            meta,
+            "alice",
+            Some(L4),
+            Some(IMAGE),
+            2,
+            NOW,
+        )
+    }
+
+    fn changed(mutate: impl FnOnce(&mut GateEvidenceMetadata)) -> GateEvidenceMetadata {
+        let mut meta = evidence();
+        mutate(&mut meta);
+        meta
+    }
+
+    #[test]
+    fn evidence_counts_for_its_own_partition() {
+        for gate in [
+            "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12",
+        ] {
+            assert!(current(gate, &evidence()), "{gate}");
+        }
+        let calibrated = changed(|m| m.source = GateEvidenceSource::CalibrationExecutor);
+        assert!(current("G11", &calibrated));
+        assert!(current("G1", &changed(|m| m.expires_wall_s = None)));
+    }
+
+    #[test]
+    fn evidence_from_another_partition_is_refused() {
+        for meta in [
+            changed(|m| m.verified_subject_id = None),
+            changed(|m| m.verified_subject_id = Some("bob".into())),
+            changed(|m| m.policy_rev = 1),
+            changed(|m| m.policy_rev = 3),
+            changed(|m| m.expires_wall_s = Some(NOW)),
+            changed(|m| m.expires_wall_s = Some(NOW - 1)),
+            changed(|m| m.evidence_hash = String::new()),
+            changed(|m| m.source = GateEvidenceSource::LegacyUntrusted),
+        ] {
+            assert!(!current("G2", &meta), "{meta:?}");
+        }
+        for status in [GateStatus::Fail, GateStatus::Stale, GateStatus::Pending] {
+            assert!(!is_evidence_current(
+                "G2",
+                status,
+                &evidence(),
+                "alice",
+                None,
+                None,
+                2,
+                NOW
+            ));
+        }
+        let anonymous = changed(|m| m.verified_subject_id = Some(String::new()));
+        assert!(!is_evidence_current(
+            "G2",
+            GateStatus::Pass,
+            &anonymous,
+            "",
+            None,
+            None,
+            2,
+            NOW
+        ));
+        for unknown in ["", "G0", "G13", "g11", "G11 "] {
+            assert!(!current(unknown, &evidence()), "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn hardware_and_image_bindings_are_required() {
+        let other_hardware =
+            changed(|m| m.hardware_key = Some("VARIANT_TPU/V5E1/SHAPE_STANDARD".into()));
+        let no_hardware = changed(|m| m.hardware_key = None);
+        for gate in ["G1", "G11"] {
+            assert!(!current(gate, &other_hardware));
+            assert!(!current(gate, &no_hardware));
+            assert!(!is_evidence_current(
+                gate,
+                GateStatus::Pass,
+                &no_hardware,
+                "alice",
+                None,
+                Some(IMAGE),
+                2,
+                NOW
+            ));
+        }
+        let other_image = changed(|m| m.image_version = Some("image-8".into()));
+        let no_image = changed(|m| m.image_version = None);
+        assert!(!current("G4", &other_image));
+        assert!(!current("G4", &no_image));
+        assert!(!is_evidence_current(
+            "G4",
+            GateStatus::Pass,
+            &no_image,
+            "alice",
+            Some(L4),
+            None,
+            2,
+            NOW
+        ));
+        assert!(current("G9", &no_image));
+    }
 
     #[test]
     fn libproc_detects_loopback_and_wildcard_tcp_listeners() {
