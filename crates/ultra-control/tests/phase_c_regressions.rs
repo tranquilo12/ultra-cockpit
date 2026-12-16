@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use ultra_contract::{
-    ApprovalKind, ColabIssue, PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest,
-    RuntimeLeaseRequest,
+    AccountReading, ApprovalKind, ColabAuth, ColabCheck, ColabInventory, ColabIssue, ColabStage,
+    PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
 };
 use ultra_control::collectors::collect_account;
 use ultra_control::orchestrator::observe_profile;
@@ -1655,4 +1655,93 @@ async fn a_refresh_after_a_new_sign_in_uses_the_new_credential() {
             .and_then(|check| check.issue);
         assert_eq!(issue, Some(ColabIssue::Rejected), "{label}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// One rate cap over all accounts counts the live burn of each
+// ---------------------------------------------------------------------------
+
+/// A successful check of the `lsc` account, which is another Google account than `per`.
+fn record_lsc_rate(writer: &mut LedgerWriter, rate_mcu_h: i64) {
+    let check = ColabCheck {
+        checked_wall_s: T0,
+        auth: ColabAuth::Oauth,
+        account_id: Some("b".repeat(64)),
+        stage: ColabStage::Usage,
+        issue: None,
+        reading: Some(AccountReading {
+            observed_wall_s: T0,
+            balance_mcu: MilliCu(500_000),
+            rate_mcu_h: MilliCu(rate_mcu_h),
+            active_assignments: 1,
+        }),
+        inventory: ColabInventory::default(),
+    };
+    writer.record_colab_check_for_profile("lsc", &check).unwrap();
+}
+
+#[tokio::test]
+async fn the_live_burn_of_another_account_counts_against_the_one_rate_cap() {
+    // 15,023 + 2,977 mCU/h is the cap of 18,000 mCU/h.
+    for (external, admits) in [(15_023, true), (15_024, false), (17_000, false)] {
+        let mut harness = Harness::calibrated().await;
+        harness
+            .with_ledger(move |writer| record_lsc_rate(writer, external))
+            .await;
+        let approval = harness.approve_runtime(600).await;
+        let response = harness
+            .send(Harness::runtime_request(&approval, 600))
+            .await;
+        match response.payload {
+            PublicIpcPayload::RuntimeAdmitted { .. } => assert!(admits, "{external}"),
+            PublicIpcPayload::RuntimeRejected { decision } => {
+                assert!(!admits, "{external}: {:?}", decision.reasons);
+                assert!(
+                    decision.reasons.iter().any(|reason| matches!(
+                        reason,
+                        AdmissionBlockReason::CombinedRateExceeded { .. }
+                    )),
+                    "{external}: {:?}",
+                    decision.reasons
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The burn that a Cockpit lease of the other account explains is not counted again beside
+/// the planned rate of that lease.
+#[tokio::test]
+async fn the_burn_of_a_lease_of_another_account_counts_one_time() {
+    let mut harness = Harness::calibrated().await;
+    harness
+        .with_ledger(|writer| {
+            record_lsc_rate(writer, 3_554);
+            writer
+                .raw_connection()
+                .execute(
+                    &format!(
+                        "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane,
+                            accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu,
+                            created_wall_s, job_label, profile_id, verified_subject_id,
+                            hardware_key)
+                         VALUES ('other', 'other', '{OWNER}', 'TPU', 'TPU v5e-1', 'ACTIVE', 3554,
+                            3600, 960, 7000, {T0}, 'test', 'lsc', '{}',
+                            'VARIANT_TPU/V5E1/SHAPE_STANDARD')",
+                        "b".repeat(64)
+                    ),
+                    [],
+                )
+                .unwrap();
+        })
+        .await;
+    let approval = harness.approve_runtime(600).await;
+    let response = harness
+        .send(Harness::runtime_request(&approval, 600))
+        .await;
+    let PublicIpcPayload::RuntimeAdmitted { decision, .. } = response.payload else {
+        panic!("{:?}", response.payload);
+    };
+    assert_eq!(decision.combined_rate_mcu_h, MilliCu(3_554 + 2_977));
 }

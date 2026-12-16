@@ -1623,8 +1623,15 @@ fn lists_again(
     read_started_wall_s: i64,
     wall_s: i64,
 ) -> bool {
-    w.record_unowned_runtime(profile, &subject(who), "rt-1", L4, read_started_wall_s, wall_s)
-        .unwrap()
+    w.record_unowned_runtime(
+        profile,
+        &subject(who),
+        "rt-1",
+        L4,
+        read_started_wall_s,
+        wall_s,
+    )
+    .unwrap()
 }
 
 #[test]

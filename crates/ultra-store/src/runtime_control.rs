@@ -3,7 +3,7 @@
 //!
 //! Every write is one `BEGIN IMMEDIATE` transaction. The connection keeps `synchronous = FULL`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -386,6 +386,61 @@ pub(crate) fn verified_reading_from(
         checked_wall_s,
         runtimes_listed_count,
     }))
+}
+
+/// The live rate that admission judges when one cap holds for all accounts.
+///
+/// The domain rule counts each active lease by its planned rate. It adds the live rate, less the
+/// planned rates of the requester's own active leases. So the burn that no active lease explains
+/// is summed here over each enabled Google account, from its newest fresh reading. Without such
+/// burn, the requester's own rate stays.
+fn combined_live_rate_in(
+    conn: &Connection,
+    leases: &[RuntimeLeaseSummary],
+    subject: Option<&str>,
+    own_rate: MilliCu,
+    now_wall_s: i64,
+    max_age_s: u64,
+) -> Result<MilliCu, StoreError> {
+    let planned = |account: &str| {
+        leases
+            .iter()
+            .filter(|lease| {
+                lease.state == LeaseState::Active
+                    && lease.verified_subject_id.as_deref() == Some(account)
+            })
+            .fold(0_i64, |sum, lease| {
+                sum.saturating_add(lease.rate_max_mcu_h.0.max(0))
+            })
+    };
+    // Two profiles can be signed into one Google account. Count it one time.
+    let mut newest: HashMap<String, VerifiedColabReading> = HashMap::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT profile_id, verified_subject_id FROM accounts
+         WHERE enabled = 1 AND verified_subject_id IS NOT NULL",
+    )?;
+    let accounts =
+        statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in accounts {
+        let (profile, account) = row?;
+        let Some(reading) = verified_reading_in(conn, &profile, &account, now_wall_s, max_age_s)?
+        else {
+            continue;
+        };
+        let kept = newest.entry(account).or_insert(reading);
+        if reading.checked_wall_s > kept.checked_wall_s {
+            *kept = reading;
+        }
+    }
+    let unplanned = newest.iter().fold(0_i64, |sum, (account, reading)| {
+        sum.saturating_add(reading.rate_mcu_h.0.saturating_sub(planned(account)).max(0))
+    });
+    if unplanned == 0 {
+        return Ok(own_rate);
+    }
+    Ok(MilliCu(
+        unplanned.saturating_add(subject.map_or(0, planned)),
+    ))
 }
 
 fn reliability_in(
@@ -2463,6 +2518,25 @@ impl LedgerWriter {
                 })
             });
 
+        let cap_scope = if cap_scope == "PER_VERIFIED_SUBJECT" {
+            CapScope::PerVerifiedSubject
+        } else {
+            CapScope::Global
+        };
+        let own_rate = reading.map_or(MilliCu::ZERO, |r| r.rate_mcu_h);
+        let live_rate = if cap_scope == CapScope::Global {
+            combined_live_rate_in(
+                &tx,
+                &leases,
+                subject.as_deref(),
+                own_rate,
+                now,
+                policy.max_balance_age_s.0,
+            )?
+        } else {
+            own_rate
+        };
+
         let period = budget_period_utc(now);
         let subject_remaining = match &subject {
             Some(subject) => subject_early_remaining_in(&tx, subject, &period)?,
@@ -2481,11 +2555,7 @@ impl LedgerWriter {
             reconciliation_pending: global_reconciliation
                 || account_reconciliation
                 || stop_effects_in(&tx)?.iter().any(|effect| effect.reappeared),
-            cap_scope: if cap_scope == "PER_VERIFIED_SUBJECT" {
-                CapScope::PerVerifiedSubject
-            } else {
-                CapScope::Global
-            },
+            cap_scope,
             verified_subject_id: subject.clone(),
             owner_id: request.owner_id.clone(),
             hardware_key: spec.clone(),
@@ -2496,7 +2566,7 @@ impl LedgerWriter {
             latest_check_succeeded: reading.is_some(),
             runtimes_listed_count: reading.and_then(|r| r.runtimes_listed_count),
             active_assignments: reading.map_or(0, |r| r.active_assignments),
-            live_rate_mcu_h: reading.map_or(MilliCu::ZERO, |r| r.rate_mcu_h),
+            live_rate_mcu_h: live_rate,
             check_reliability_ok: reliable,
             owner_remaining_mcu: owner_remaining_in(&tx, &request.owner_id, &period)?,
             subject_early_remaining_mcu: subject_remaining,
