@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
     Harness, PROFILE, TPU_RUNTIME, admitted, keep_running_lease, ledger, record,
-    seed_active_tpu_lease, seed_l4_evidence, text,
+    seed_active_tpu_lease, seed_l4_evidence, seed_unsent_tpu_lease, text,
 };
-use ultra_contract::{PublicIpcPayload, PublicIpcRequest, PublicIpcResponse};
+use ultra_contract::{
+    ProviderOperationState, PublicIpcPayload, PublicIpcRequest, PublicIpcResponse,
+};
 use ultra_control::orchestrator::observe_profile;
 use ultra_domain::LeaseState;
 use ultra_provider::simulator::{Fault, Route};
@@ -280,55 +282,67 @@ async fn a_calibration_without_a_listed_reading_proves_no_rate() {
 
 #[tokio::test]
 async fn an_unlisted_rate_above_plan_stops_a_production_lease_without_blaming_g11() {
-    for with_settling in [false, true] {
-        let mut harness = Harness::calibrated().await;
-        let lease = harness.active_lease(3_600).await;
-        if with_settling {
-            harness
-                .with_ledger(|writer| {
-                    seed_active_tpu_lease(writer, TPU_RUNTIME);
-                    writer
-                        .raw_connection()
-                        .execute_batch(
-                            "UPDATE leases
-                             SET state = 'RELEASE_CONFIRMED',
-                                 release_confirmed_wall_s = created_wall_s + 1
-                             WHERE lease_id = 'tpu';
-                             UPDATE leases SET state = 'SETTLING' WHERE lease_id = 'tpu';",
-                        )
-                        .unwrap();
-                })
-                .await;
+    for listed in [None, Some(&[][..])] {
+        for with_settling in [false, true] {
+            let mut harness = Harness::calibrated().await;
+            let lease = harness.active_lease(3_600).await;
+            if with_settling {
+                harness
+                    .with_ledger(|writer| {
+                        seed_active_tpu_lease(writer, TPU_RUNTIME);
+                        writer
+                            .raw_connection()
+                            .execute_batch(
+                                "UPDATE leases
+                                 SET state = 'RELEASE_CONFIRMED',
+                                     release_confirmed_wall_s = created_wall_s + 1
+                                 WHERE lease_id = 'tpu';
+                                 UPDATE leases SET state = 'SETTLING' WHERE lease_id = 'tpu';",
+                            )
+                            .unwrap();
+                    })
+                    .await;
+            }
+            harness.clock.advance(20);
+            harness.record_reading(742_400, 9_000, listed);
+            judge_stored_readings(&harness).await;
+            assert_eq!(
+                harness.state(&lease),
+                Some(LeaseState::StopRequested),
+                "listed: {listed:?}, with_settling: {with_settling}"
+            );
+            assert_eq!(
+                g11_rows(&harness, &lease),
+                Vec::<String>::new(),
+                "listed: {listed:?}, with_settling: {with_settling}"
+            );
         }
-        harness.clock.advance(20);
-        harness.record_reading(742_400, 9_000, None);
-        judge_stored_readings(&harness).await;
-        assert_eq!(
-            harness.state(&lease),
-            Some(LeaseState::StopRequested),
-            "with_settling: {with_settling}"
-        );
-        assert_eq!(
-            g11_rows(&harness, &lease),
-            Vec::<String>::new(),
-            "with_settling: {with_settling}"
-        );
     }
 }
 
 #[tokio::test]
 async fn an_unlisted_rate_above_cap_stops_a_calibration_without_blaming_g11() {
-    let harness = Harness::start().await;
-    let approval = harness.approve_calibration().await;
-    let lease = admitted(harness.start_calibration(&approval).await);
-    harness.orchestrator().step().await;
-    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    for listed in [None, Some(&[][..])] {
+        let harness = Harness::start().await;
+        let approval = harness.approve_calibration().await;
+        let lease = admitted(harness.start_calibration(&approval).await);
+        harness.orchestrator().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Active));
 
-    harness.clock.advance(20);
-    harness.record_reading(742_400, 18_001, None);
-    judge_stored_readings(&harness).await;
-    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
-    assert_eq!(g11_rows(&harness, &lease), Vec::<String>::new());
+        harness.clock.advance(20);
+        harness.record_reading(742_400, 18_001, listed);
+        judge_stored_readings(&harness).await;
+        assert_eq!(
+            harness.state(&lease),
+            Some(LeaseState::StopRequested),
+            "listed: {listed:?}"
+        );
+        assert_eq!(
+            g11_rows(&harness, &lease),
+            Vec::<String>::new(),
+            "listed: {listed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -348,6 +362,85 @@ async fn an_unrelated_runtime_above_cap_stops_a_calibration_without_blaming_g11(
     judge_stored_readings(&harness).await;
     assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
     assert_eq!(g11_rows(&harness, &lease), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_balance_drop_without_a_listed_runtime_stops_without_blaming_g11() {
+    for (assignments, listed) in [(0, None), (1, None), (1, Some(&[][..]))] {
+        let harness = Harness::calibrated().await;
+        let lease = harness.active_lease(3_600).await;
+        harness.clock.advance(700);
+        harness.record_reading_with_assignments(741_900, 1_000, assignments, listed);
+        judge_stored_readings(&harness).await;
+        assert_eq!(
+            harness.state(&lease),
+            Some(LeaseState::StopRequested),
+            "assignments: {assignments}, listed: {listed:?}"
+        );
+        assert_eq!(
+            g11_rows(&harness, &lease),
+            Vec::<String>::new(),
+            "assignments: {assignments}, listed: {listed:?}"
+        );
+
+        harness.stop_worker().step().await;
+        harness.clock.advance(1_200);
+        harness.sim.set_usage(741.9, 0.0, 0);
+        assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+        assert_eq!(
+            g11_rows(&harness, &lease),
+            Vec::<String>::new(),
+            "assignments: {assignments}, listed: {listed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_healthy_run_followed_by_unlisted_use_before_settlement_does_not_blame_g11() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let runtime = runtime_of(&harness, &lease);
+    harness.clock.advance(700);
+    harness.record_reading(742_300, 1_500, Some(&[&runtime]));
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+
+    harness.clock.advance(600);
+    harness.record_reading_with_assignments(740_000, 12_000, 1, None);
+    harness.clock.advance(600);
+    harness.sim.set_usage(740.0, 0.0, 0);
+    assert_eq!(harness.settle().await, std::slice::from_ref(&lease));
+    assert!(
+        !g11_rows(&harness, &lease)
+            .iter()
+            .any(|row| row.starts_with("FAIL")),
+        "rows: {:?}",
+        g11_rows(&harness, &lease)
+    );
+}
+
+#[tokio::test]
+async fn an_unsighted_lease_on_the_other_lane_does_not_widen_the_live_limit_when_unlisted() {
+    let mut harness = Harness::calibrated().await;
+    let gpu = harness.active_lease(3_600).await;
+    harness.with_ledger(seed_unsent_tpu_lease).await;
+    harness.clock.advance(20);
+    harness.record_reading(742_400, 5_000, None);
+    judge_stored_readings(&harness).await;
+    assert_eq!(harness.state(&gpu), Some(LeaseState::StopRequested));
+    assert_eq!(g11_rows(&harness, &gpu), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn two_active_lanes_without_a_runtime_list_both_stop_above_their_sum() {
+    let (harness, gpu) = two_active_lanes().await;
+    harness.clock.advance(20);
+    harness.record_reading(742_400, 7_000, None);
+    judge_stored_readings(&harness).await;
+    for lease in [gpu.as_str(), "tpu"] {
+        assert_eq!(harness.state(lease), Some(LeaseState::StopRequested), "{lease}");
+        assert_eq!(g11_rows(&harness, lease), Vec::<String>::new(), "{lease}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +481,63 @@ async fn an_unreadable_removal_count_does_not_hold_back_a_delete() {
     harness.stop(&lease).await;
     harness.stop_worker().step().await;
     assert!(harness.sim.runtime_names().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_removal_count_defers_stop_worker_reads_after_delete() {
+    let harness = Harness::calibrated().await;
+    harness.sim.set_create_immediately(false);
+    harness.sim.inject(
+        Route::GetRuntime,
+        Fault::Refuse {
+            status: 404,
+            rpc_status: "NOT_FOUND",
+        },
+    );
+    harness.sim.inject(
+        Route::ListRuntimes,
+        Fault::Reply {
+            status: 200,
+            body: "{}".into(),
+        },
+    );
+    let lease = harness.reserved_lease(3_600).await;
+    harness.orchestrator().step().await;
+    assert_eq!(
+        record(&harness, &lease).create.unwrap().state,
+        ProviderOperationState::Accepted
+    );
+
+    harness.clock.advance(400);
+    harness.stop(&lease).await;
+    ledger(&harness)
+        .raw_connection()
+        .execute_batch("ALTER TABLE ledger_state RENAME COLUMN removal_seq TO removal_seq_gone")
+        .unwrap();
+    let deletes = harness.sim.requests_for(Route::DeleteRuntime).len();
+    let gets = harness.sim.requests_for(Route::GetRuntime).len();
+    let lists = harness.sim.requests_for(Route::ListRuntimes).len();
+    let ops = harness.sim.requests_for(Route::GetOperation).len();
+
+    harness.stop_worker().step().await;
+    assert_eq!(
+        harness.sim.requests_for(Route::DeleteRuntime).len(),
+        deletes + 1
+    );
+    assert_eq!(harness.sim.requests_for(Route::GetRuntime).len(), gets);
+    assert_eq!(harness.sim.requests_for(Route::ListRuntimes).len(), lists);
+    assert_eq!(harness.sim.requests_for(Route::GetOperation).len(), ops);
+    assert_eq!(
+        record(&harness, &lease).create.unwrap().state,
+        ProviderOperationState::Accepted
+    );
+    assert_eq!(
+        ledger(&harness)
+            .runtime_lease(&lease)
+            .unwrap()
+            .absent_confirmations,
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------

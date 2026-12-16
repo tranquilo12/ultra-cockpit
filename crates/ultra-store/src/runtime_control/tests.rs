@@ -2447,3 +2447,30 @@ fn a_sleep_keeps_the_image_change_that_still_needs_g4() {
         assert_eq!(scalar::<i64>(conn, reconciles), 1);
     }
 }
+
+#[test]
+fn a_stop_on_sleep_lease_that_slept_cannot_become_active() {
+    let mut w = sent();
+    w.record_runtime_observed(
+        "l1",
+        &ObservedRuntime {
+            runtime_id: "rt-1".into(),
+            hardware_key: HardwareSpecKey::from_accelerator(Accelerator::L4Ada).canonical_key(),
+            image_version: Some("image-1".into()),
+            wall_s: T0 + 3,
+            read_removal_seq: 0,
+        },
+    )
+    .unwrap();
+    w.record_sleep_or_reboot_interruption("boot", 1, 1, T0 + 400, 300, false)
+        .unwrap();
+    assert!(
+        w.mark_runtime_active("l1", Some("image-1"), T0 + 405)
+            .is_err()
+    );
+    let state: String = scalar(
+        w.raw_connection(),
+        "SELECT state FROM leases WHERE lease_id = 'l1'",
+    );
+    assert_eq!(state, "UNKNOWN");
+}

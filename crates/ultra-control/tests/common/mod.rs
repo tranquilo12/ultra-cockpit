@@ -323,6 +323,18 @@ impl Harness {
     /// Store one successful account read of [`PROFILE`] as of now, with one assignment. `None`
     /// is a read without a runtime list; a list holds the runtimes with these IDs.
     pub fn record_reading(&self, balance_mcu: i64, rate_mcu_h: i64, listed: Option<&[&str]>) {
+        self.record_reading_with_assignments(balance_mcu, rate_mcu_h, 1, listed);
+    }
+
+    /// Store one successful account read of [`PROFILE`] as of now with an explicit assignment
+    /// count.
+    pub fn record_reading_with_assignments(
+        &self,
+        balance_mcu: i64,
+        rate_mcu_h: i64,
+        active_assignments: u32,
+        listed: Option<&[&str]>,
+    ) {
         let now = self.now();
         let check = ColabCheck {
             checked_wall_s: now,
@@ -334,7 +346,7 @@ impl Harness {
                 observed_wall_s: now,
                 balance_mcu: MilliCu(balance_mcu),
                 rate_mcu_h: MilliCu(rate_mcu_h),
-                active_assignments: 1,
+                active_assignments,
             }),
             inventory: ColabInventory {
                 runtimes: listed.map(|ids| {

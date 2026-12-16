@@ -3742,6 +3742,7 @@ impl LedgerWriter {
         let lease = lease_in(&tx, lease_id)?;
         if lease.stop_requested_wall_s.is_some()
             || lease.runtime_id.is_none()
+            || (lease.slept && lease.sleep_policy == SleepPolicy::StopOnSleep)
             || !matches!(lease.state, LeaseState::Starting | LeaseState::Unknown)
         {
             return Err(StoreError::Domain(format!(

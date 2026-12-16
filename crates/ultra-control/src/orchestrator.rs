@@ -425,6 +425,9 @@ pub(crate) struct Burn {
     /// A reading from while the runtime was up lists it. Without one, nothing shows that the
     /// use of the account came from this runtime, so it can prove no rate.
     listed: bool,
+    /// A reading since the first sighting shows an assignment but does not list this runtime, so
+    /// the balance change can hold the use of another one.
+    unowned: bool,
 }
 
 /// The burn of one lease from the verified readings up to `to_wall_s`.
@@ -477,6 +480,9 @@ pub(crate) async fn measure_burn(
         .collect();
     Some(Burn {
         listed: !own.is_empty(),
+        unowned: window.iter().any(|r| {
+            r.checked_wall_s >= from && r.active_assignments > 0 && !r.lists(&name)
+        }),
         sample: G11Sample {
             active_s: seconds(from, active_to),
             window_s: seconds(window_from, window_to),
@@ -503,6 +509,17 @@ pub(crate) fn g11_verdict(lease: &RuntimeLeaseRecord, burn: &Burn) -> G11Verdict
     match evaluate_g11_sample(&burn.sample, planned) {
         // A balance change can still show a rate above the plan, but it proves none.
         G11Verdict::Proven(_) if !burn.listed => G11Verdict::NotMeasurable,
+        // Without proof that this runtime owned the balance change, only a listed live rate
+        // above the plan can blame G11.
+        G11Verdict::Exceeded(rate)
+            if (!burn.listed || burn.unowned) && rate > burn.sample.live_rate_max_mcu_h =>
+        {
+            if planned.is_some_and(|plan| burn.sample.live_rate_max_mcu_h > plan) {
+                G11Verdict::Exceeded(burn.sample.live_rate_max_mcu_h)
+            } else {
+                G11Verdict::NotMeasurable
+            }
+        }
         verdict => verdict,
     }
 }
@@ -1365,11 +1382,7 @@ impl Orchestrator {
         }
         readings
             .iter()
-            .any(|r| {
-                is_shared(r)
-                    || r.lists_another(&name)
-                    || (r.listed_runtimes.is_none() && r.rate_mcu_h > cap)
-            })
+            .any(|r| is_shared(r) || r.lists_another(&name) || r.rate_mcu_h > cap)
             .then_some(None)
     }
 
@@ -1445,6 +1458,14 @@ impl Orchestrator {
                     .stop_for_rate(lease, rate, "the runtime burns faster than its plan")
                     .await;
             }
+            // The same balance change without proof of its owner still stops the spend.
+            if let G11Verdict::Exceeded(_) =
+                evaluate_g11_sample(&burn.sample, Some(lease.rate_max_mcu_h))
+            {
+                return self
+                    .stop(lease, "the account burns faster than this lease plan")
+                    .await;
+            }
         }
         // Without another running lease, an unlisted live rate above the plan still stops the
         // spend, without writing a G11 failure that no list proved.
@@ -1496,7 +1517,7 @@ impl Orchestrator {
             .await
             .is_ok_and(|readings| {
                 readings.last().is_some_and(|r| {
-                    r.listed_runtimes.is_none()
+                    r.runtimes_listed_count().is_none_or(|n| n == 0)
                         && !is_shared(r)
                         && r.rate_mcu_h > lease.rate_max_mcu_h
                 })

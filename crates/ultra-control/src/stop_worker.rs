@@ -288,6 +288,11 @@ impl Stopper {
             },
             Delete::Other => lease,
         };
+        // The delete already went out. Without the removal count, defer provider reads and their
+        // ledger updates until the count is readable again.
+        if read_removal_seq.is_none() {
+            return self.finish(outbox_id, Attempt::Failed).await;
+        }
         let absence = self.terminator.verify_absent(&session, &name).await;
         // The clock of now, not of the attempt start: the Mac can sleep while a request is open,
         // and the teardown time and the cooldown start come from this value.
@@ -493,16 +498,16 @@ impl Stopper {
             let Some(provider) = self.daemon.provider() else {
                 return;
             };
-            let read_removal_seq = self.daemon.current_removal_seq().await.ok();
+            let Ok(read_removal_seq) = self.daemon.current_removal_seq().await else {
+                return;
+            };
             let operation = create.operation_name.as_deref();
             let resolution = match poll_create(&provider, session, operation).await {
                 // The provider still works on it: nothing is unknown, and absence proves
                 // nothing yet.
                 PolledCreate::Pending => return,
                 PolledCreate::Created(runtime) => {
-                    if let Some(seq) = read_removal_seq {
-                        record_sighting(&self.daemon, lease, runtime, seq).await;
-                    }
+                    record_sighting(&self.daemon, lease, runtime, read_removal_seq).await;
                     // The next attempt proves the absence.
                     let _ = self.delete(lease, session, &create.runtime_id, name).await;
                     return;
