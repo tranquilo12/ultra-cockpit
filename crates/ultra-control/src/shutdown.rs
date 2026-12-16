@@ -2,7 +2,6 @@
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::warn;
 
 use crate::runtime::DaemonHandle;
 
@@ -17,8 +16,8 @@ pub struct DaemonTasks {
     pub workers: Vec<JoinHandle<()>>,
 }
 
-/// Refuse new connections and new leases, close the proxies, end the workers, count the open
-/// leases on the writer thread and close the ledger.
+/// Refuse new connections and new leases, finish the IPC requests, close the proxies, end the
+/// workers, then count the open leases in the last job of the writer thread.
 ///
 /// Returns that count, or `None` if the ledger could not be read. No lease can appear after the
 /// count: each admission job ran before it, or saw that admissions are closed.
@@ -37,11 +36,5 @@ pub async fn drain_and_close(daemon: DaemonHandle, tasks: DaemonTasks) -> Option
     for worker in tasks.workers {
         let _ = worker.await;
     }
-    let open = daemon
-        .open_lease_count()
-        .await
-        .inspect_err(|error| warn!(%error, "cannot count the open leases"))
-        .ok();
-    daemon.shutdown().await;
-    open
+    daemon.shutdown_and_count_open().await
 }

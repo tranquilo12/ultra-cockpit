@@ -17,6 +17,7 @@
 //! changes.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use tokio::task::{JoinError, JoinSet};
 use tracing::{info, warn};
 use ultra_contract::{
     IPC_MAGIC, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, IpcTier, MAX_IPC_FRAME_BYTES,
@@ -46,6 +48,8 @@ pub const HUMAN_NONCE_TTL: Duration = Duration::from_secs(300);
 /// The most nonces that the daemon remembers at one time.
 pub const HUMAN_NONCE_CAPACITY: usize = 4_096;
 const MAX_NONCE_BYTES: usize = 128;
+/// Longest time for one write to a peer while the server shuts down.
+const REPLY_GRACE: Duration = Duration::from_secs(2);
 
 // A nonce must stay known for longer than its proof can pass the age check.
 const _: () = assert!(HUMAN_NONCE_TTL.as_secs() > 2 * HUMAN_PROOF_MAX_AGE_S);
@@ -295,21 +299,24 @@ async fn serve(
         nonces: Mutex::new(HumanNonceCache::default()),
     });
 
+    let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    let _ = std::fs::remove_file(socket_path);
-                    return Ok(());
+                    break;
                 }
             }
+            // Drop each finished task, so that the set holds only open connections.
+            Some(ended) = clients.join_next() => note_client_end(ended),
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
                         let d = daemon.clone();
                         let g = gate.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, expected_uid, d, g).await {
+                        let stop = shutdown.clone();
+                        clients.spawn(async move {
+                            if let Err(e) = handle_client(stream, expected_uid, d, g, stop).await {
                                 warn!("IPC client error: {e}");
                             }
                         });
@@ -318,6 +325,40 @@ async fn serve(
                 }
             }
         }
+    }
+    drop(listener);
+    let _ = std::fs::remove_file(socket_path);
+    // A request that the daemon took runs to its end: it can change what is still open.
+    while let Some(ended) = clients.join_next().await {
+        note_client_end(ended);
+    }
+    Ok(())
+}
+
+fn note_client_end(ended: Result<(), JoinError>) {
+    if let Err(error) = ended {
+        warn!(%error, "an IPC client task did not finish");
+    }
+}
+
+/// Resolves when the server shuts down. A sender that is dropped asks for no shutdown.
+async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Write to the peer. In a shutdown, a peer that does not read gets [`REPLY_GRACE`].
+async fn unless_stuck(
+    shutdown: &mut watch::Receiver<bool>,
+    write: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    tokio::select! {
+        written = write => written,
+        () = async {
+            stopping(shutdown).await;
+            tokio::time::sleep(REPLY_GRACE).await;
+        } => Err(std::io::ErrorKind::TimedOut.into()),
     }
 }
 
@@ -461,6 +502,7 @@ async fn stream_snapshots<R, W>(
     since_seq: u64,
     wire: Wire,
     is_postcard: bool,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
     R: AsyncReadExt + Unpin,
@@ -470,11 +512,12 @@ where
     let initial = daemon.latest_snapshot_bundle();
     if initial.snapshot.snapshot_seq > since_seq {
         let frame = snapshot_frame(&initial, wire, is_postcard).map_err(std::io::Error::other)?;
-        send(writer, &frame).await?;
+        unless_stuck(shutdown, send(writer, &frame)).await?;
     }
     let mut eof_buf = [0u8; 1];
     loop {
         tokio::select! {
+            () = stopping(shutdown) => return Ok(()),
             changed = seq_rx.changed() => {
                 if changed.is_err() {
                     return Ok(());
@@ -482,7 +525,7 @@ where
                 let bundle = daemon.latest_snapshot_bundle();
                 let frame = snapshot_frame(&bundle, wire, is_postcard)
                     .map_err(std::io::Error::other)?;
-                send(writer, &frame).await?;
+                unless_stuck(shutdown, send(writer, &frame)).await?;
             }
             read_res = reader.read(&mut eof_buf) => {
                 match read_res {
@@ -494,11 +537,71 @@ where
     }
 }
 
+/// What the next bytes of a connection are.
+enum Next {
+    Closed,
+    Blank,
+    /// The framing is broken. Send this and close the connection.
+    Broken(IpcResponse),
+    Request {
+        is_postcard: bool,
+        is_v4: bool,
+        decoded: Result<Incoming, String>,
+    },
+}
+
+/// Read one request.
+async fn read_request<R: AsyncReadExt + Unpin>(reader: &mut BufReader<R>) -> std::io::Result<Next> {
+    let buf = reader.fill_buf().await?;
+    if buf.is_empty() {
+        return Ok(Next::Closed);
+    }
+    let is_postcard = buf[0] == IPC_MAGIC[0];
+    let broken =
+        |code: &str, message: &str| Ok(Next::Broken(v3_error(String::new(), code, message.into())));
+    let (is_v4, decoded) = if is_postcard {
+        let mut hdr = [0u8; 6];
+        reader.read_exact(&mut hdr).await?;
+        if hdr[0..2] != IPC_MAGIC {
+            return broken("bad_frame", "invalid binary IPC magic");
+        }
+        let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+        if len == 0 || len > MAX_IPC_FRAME_BYTES {
+            return broken("frame_too_large", "binary IPC frame out of bounds");
+        }
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).await?;
+        Incoming::from_postcard(&payload)
+    } else {
+        let mut line = String::new();
+        let n = reader
+            .take(MAX_IPC_FRAME_BYTES as u64)
+            .read_line(&mut line)
+            .await?;
+        if n == 0 {
+            return Ok(Next::Closed);
+        }
+        if line.len() >= MAX_IPC_FRAME_BYTES && !line.ends_with('\n') {
+            return broken("frame_too_large", "JSON line exceeds 1 MiB limit");
+        }
+        if line.trim().is_empty() {
+            return Ok(Next::Blank);
+        }
+        Incoming::from_json(&line)
+    };
+    Ok(Next::Request {
+        is_postcard,
+        is_v4,
+        decoded,
+    })
+}
+
 async fn handle_client(
     stream: UnixStream,
     expected_uid: u32,
     daemon: DaemonHandle,
     gate: Arc<PeerGate>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let cred = stream.peer_cred()?;
     if cred.uid() != expected_uid {
@@ -518,59 +621,24 @@ async fn handle_client(
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
 
     loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            break;
-        }
-
-        let is_postcard = buf[0] == IPC_MAGIC[0];
-        let (is_v4, decoded) = if is_postcard {
-            let mut hdr = [0u8; 6];
-            reader.read_exact(&mut hdr).await?;
-            if hdr[0..2] != IPC_MAGIC {
-                let error = v3_error(
-                    String::new(),
-                    "bad_frame",
-                    "invalid binary IPC magic".into(),
-                );
-                reply_v3(&mut writer, error, false).await?;
+        // A shutdown ends the wait for a request, but not the work on one.
+        let next = tokio::select! {
+            biased;
+            () = stopping(&mut shutdown) => break,
+            next = read_request(&mut reader) => next?,
+        };
+        let (is_postcard, is_v4, decoded) = match next {
+            Next::Closed => break,
+            Next::Blank => continue,
+            Next::Broken(error) => {
+                unless_stuck(&mut shutdown, reply_v3(&mut writer, error, false)).await?;
                 break;
             }
-            let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-            if len == 0 || len > MAX_IPC_FRAME_BYTES {
-                let error = v3_error(
-                    String::new(),
-                    "frame_too_large",
-                    "binary IPC frame out of bounds".into(),
-                );
-                reply_v3(&mut writer, error, false).await?;
-                break;
-            }
-            let mut payload = vec![0u8; len];
-            reader.read_exact(&mut payload).await?;
-            Incoming::from_postcard(&payload)
-        } else {
-            let mut line = String::new();
-            let n = (&mut reader)
-                .take(MAX_IPC_FRAME_BYTES as u64)
-                .read_line(&mut line)
-                .await?;
-            if n == 0 {
-                break;
-            }
-            if line.len() >= MAX_IPC_FRAME_BYTES && !line.ends_with('\n') {
-                let error = v3_error(
-                    String::new(),
-                    "frame_too_large",
-                    "JSON line exceeds 1 MiB limit".into(),
-                );
-                reply_v3(&mut writer, error, false).await?;
-                break;
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            Incoming::from_json(&line)
+            Next::Request {
+                is_postcard,
+                is_v4,
+                decoded,
+            } => (is_postcard, is_v4, decoded),
         };
 
         let incoming = match decoded {
@@ -583,10 +651,12 @@ async fn handle_client(
                 };
                 if is_v4 {
                     let error = v4_error(String::new(), code, message);
-                    reply_v4(&mut writer, error, is_postcard).await?;
+                    let reply = reply_v4(&mut writer, error, is_postcard);
+                    unless_stuck(&mut shutdown, reply).await?;
                 } else {
                     let error = v3_error(String::new(), code, message);
-                    reply_v3(&mut writer, error, is_postcard).await?;
+                    let reply = reply_v3(&mut writer, error, is_postcard);
+                    unless_stuck(&mut shutdown, reply).await?;
                 }
                 continue;
             }
@@ -603,13 +673,15 @@ async fn handle_client(
                             since_seq,
                             Wire::V3,
                             is_postcard,
+                            &mut shutdown,
                         )
                         .await;
                     }
                     // Fast zero-copy path for binary GetSnapshot.
                     if is_postcard && matches!(envelope.request, IpcRequest::GetSnapshot) {
                         let bundle = daemon.latest_snapshot_bundle();
-                        send(&mut writer, &bundle.ipc_snapshot_postcard).await?;
+                        let reply = send(&mut writer, &bundle.ipc_snapshot_postcard);
+                        unless_stuck(&mut shutdown, reply).await?;
                         continue;
                     }
                     if !is_v3_read_only(&envelope.request) {
@@ -618,12 +690,14 @@ async fn handle_client(
                             "v3_write_disabled",
                             "IPC v3 write requests are disabled. Use signed IPC v4.".into(),
                         );
-                        reply_v3(&mut writer, error, is_postcard).await?;
+                        let reply = reply_v3(&mut writer, error, is_postcard);
+                        unless_stuck(&mut shutdown, reply).await?;
                         continue;
                     }
                 }
                 let response = daemon.dispatch(*envelope).await;
-                reply_v3(&mut writer, response, is_postcard).await?;
+                let reply = reply_v3(&mut writer, response, is_postcard);
+                unless_stuck(&mut shutdown, reply).await?;
             }
             Incoming::V4(envelope) => {
                 if let PublicIpcRequest::Subscribe { since_seq } = envelope.request {
@@ -634,6 +708,7 @@ async fn handle_client(
                         since_seq,
                         Wire::V4,
                         is_postcard,
+                        &mut shutdown,
                     )
                     .await;
                 }
@@ -645,7 +720,8 @@ async fn handle_client(
                         refusal.message.into(),
                     ),
                 };
-                reply_v4(&mut writer, response, is_postcard).await?;
+                let reply = reply_v4(&mut writer, response, is_postcard);
+                unless_stuck(&mut shutdown, reply).await?;
             }
         }
     }

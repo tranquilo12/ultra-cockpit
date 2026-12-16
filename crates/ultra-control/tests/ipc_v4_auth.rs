@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{ManualClock, OWNER, T0};
+use common::{Harness, ManualClock, OWNER, PROFILE, T0};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,8 +29,10 @@ use ultra_control::peer_auth::{
     AuditToken, MacOsPeerVerifier, PeerAuthError, PeerVerifier, SignedPeer, check_requirement,
 };
 use ultra_control::runtime::{DaemonHandle, RuntimeServices};
+use ultra_control::shutdown::{DaemonTasks, drain_and_close};
 use ultra_domain::{Accelerator, AdmissionPolicy, MicroUsd, MilliCu, Seconds};
 use ultra_engine::{CockpitEngine, SystemClockSource};
+use ultra_provider::simulator::{Fault, Route};
 use ultra_store::{LedgerKind, LedgerWriter, OpenMode};
 use uuid::Uuid;
 
@@ -718,4 +720,72 @@ async fn v3_mutating_requests_are_refused_on_the_socket() {
             );
         }
     }
+}
+
+/// A runtime of a settled lease is back, and the daemon gets the termination signal while a
+/// signed client reads the account. The count must hold what that read finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_the_request_that_finds_a_reappeared_runtime() {
+    let harness = Harness::calibrated().await;
+    let lease = harness.active_lease(3_600).await;
+    let runtime = harness.lease(&lease).unwrap().runtime_id.unwrap();
+    harness.stop(&lease).await;
+    harness.stop_worker().step().await;
+    harness.clock.advance(1_200);
+    harness.settle().await;
+    assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
+
+    let dir = scratch();
+    let socket = dir.join("d.sock");
+    let (ipc_shutdown, receiver) = watch::channel(false);
+    let (path, daemon) = (socket.clone(), harness.daemon.clone());
+    let verifier = MockVerifier::new(Signature::Cli);
+    let ipc = tokio::spawn(async move {
+        serve_unix_ipc_with_verifier(&path, daemon, receiver, verifier)
+            .await
+            .unwrap();
+    });
+    while UnixStream::connect(&socket).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Neither an idle connection, half a request nor a subscription holds up the shutdown.
+    let _idle = UnixStream::connect(&socket).await.unwrap();
+    let _partial = connect(&socket, b"{\"protocol_version\":").await;
+    let subscribe = envelope(PublicIpcRequest::Subscribe { since_seq: 0 }, None);
+    let _subscriber = connect(&socket, &json_line(&subscribe)).await;
+
+    harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
+    harness.sim.inject_once(
+        Route::ListRuntimes,
+        Fault::Delay(Duration::from_millis(600)),
+    );
+    let lists = harness.sim.requests_for(Route::ListRuntimes).len();
+    let refresh = envelope(
+        PublicIpcRequest::RefreshColabAccount {
+            profile_id: PROFILE.into(),
+        },
+        None,
+    );
+    let mut client = connect(&socket, &json_line(&refresh)).await;
+    while harness.sim.requests_for(Route::ListRuntimes).len() == lists {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let tasks = DaemonTasks {
+        ipc_shutdown,
+        ipc,
+        listeners: Vec::new(),
+        worker_shutdown: watch::channel(false).0,
+        workers: Vec::new(),
+    };
+    // The client reads while the daemon ends, as the menu bar app does: a snapshot does not fit
+    // the buffer of the socket.
+    let shutdown = tokio::time::timeout(
+        Duration::from_secs(5),
+        drain_and_close(harness.daemon.clone(), tasks),
+    );
+    let (open, reply) = tokio::join!(shutdown, read_json::<PublicIpcResponse>(&mut client));
+    assert_eq!(open.expect("a connection held up the shutdown"), Some(1));
+    assert!(reply.ok, "{:?}", reply.payload);
+    std::fs::remove_dir_all(dir).unwrap();
 }

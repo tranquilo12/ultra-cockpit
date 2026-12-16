@@ -237,8 +237,9 @@ enum ActorMsg {
         publish: bool,
         job: LedgerJob,
     },
+    /// The last job of the writer thread. It counts the open work, then closes the ledger.
     Shutdown {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Option<usize>>,
     },
     Command {
         envelope: IpcEnvelope,
@@ -367,6 +368,24 @@ impl From<StoreError> for V4Error {
 
 fn stopped() -> StoreError {
     StoreError::Domain("the daemon stopped".into())
+}
+
+/// Leases that are not released and not void. A released lease whose removed runtime appeared
+/// again counts until that runtime is deleted.
+fn open_work(writer: &LedgerWriter) -> Result<usize, StoreError> {
+    let mut open: HashSet<String> = writer
+        .runtime_leases()?
+        .into_iter()
+        .map(|lease| lease.lease_id)
+        .collect();
+    open.extend(
+        writer
+            .pending_stop_effects()?
+            .into_iter()
+            .filter(|effect| effect.reappeared)
+            .map(|effect| effect.lease_id),
+    );
+    Ok(open.len())
 }
 
 fn now_wall_s() -> i64 {
@@ -633,7 +652,12 @@ impl DaemonHandle {
                         let now = writer_clock.sample();
                         match msg {
                             ActorMsg::Shutdown { reply } => {
-                                shutdown_reply = Some(reply);
+                                let open = open_work(engine.writer_mut())
+                                    .inspect_err(|error| {
+                                        tracing::warn!(%error, "cannot count the open leases");
+                                    })
+                                    .ok();
+                                shutdown_reply = Some((reply, open));
                                 break;
                             }
                             ActorMsg::Ledger { publish, job } => {
@@ -902,8 +926,8 @@ impl DaemonHandle {
                     // Close the ledger before the caller of `shutdown` continues.
                     drop(engine);
                     drop(publisher);
-                    if let Some(reply) = shutdown_reply {
-                        let _ = reply.send(());
+                    if let Some((reply, open)) = shutdown_reply {
+                        let _ = reply.send(open);
                     }
                 });
             })
@@ -981,25 +1005,9 @@ impl DaemonHandle {
         self.attach_proxies.revoke_all();
     }
 
-    /// Leases that are not released and not void, as the ledger holds them now. A released lease
-    /// whose removed runtime appeared again counts until that runtime is deleted.
+    /// The open work as the ledger holds it now.
     pub async fn open_lease_count(&self) -> Result<usize, StoreError> {
-        self.ledger_read(|writer| {
-            let mut open: HashSet<String> = writer
-                .runtime_leases()?
-                .into_iter()
-                .map(|lease| lease.lease_id)
-                .collect();
-            open.extend(
-                writer
-                    .pending_stop_effects()?
-                    .into_iter()
-                    .filter(|effect| effect.reappeared)
-                    .map(|effect| effect.lease_id),
-            );
-            Ok(open.len())
-        })
-        .await
+        self.ledger_read(|writer| open_work(writer)).await
     }
 
     /// Record the nonce of an accepted approval proof. False if the ledger already holds it.
@@ -1045,16 +1053,19 @@ impl DaemonHandle {
     /// Stop the writer thread and wait until it closed the ledger. Queued work ahead of this call
     /// still runs; later calls fail.
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_and_count_open().await;
+    }
+
+    /// [`Self::shutdown`], with the count of the open work from the last step of the writer
+    /// thread. `None` if the ledger could not be read.
+    pub async fn shutdown_and_count_open(&self) -> Option<usize> {
         self.attach_proxies.revoke_all();
         let (reply, rx) = oneshot::channel();
-        if self
-            .normal_tx
+        self.normal_tx
             .send(ActorMsg::Shutdown { reply })
             .await
-            .is_ok()
-        {
-            let _ = rx.await;
-        }
+            .ok()?;
+        rx.await.ok().flatten()
     }
 
     async fn ledger_job<T: Send + 'static>(
