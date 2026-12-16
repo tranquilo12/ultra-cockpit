@@ -176,7 +176,16 @@ struct QuietProgressBar: View {
 
 // MARK: - Quiet HUD Tab Switch (Usage | Services | Checks)
 
-private struct SegmentAnchorKey: PreferenceKey {
+private struct TabSegmentAnchorKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
+private struct ScopeSegmentAnchorKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? = nil
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
         if let next = nextValue() {
@@ -197,7 +206,7 @@ struct HudTabSwitch: View {
             }
         }
         .padding(2.5)
-        .backgroundPreferenceValue(SegmentAnchorKey.self) { anchor in
+        .backgroundPreferenceValue(TabSegmentAnchorKey.self) { anchor in
             GeometryReader { proxy in
                 if let anchor {
                     let rect = proxy[anchor]
@@ -242,7 +251,7 @@ struct HudTabSwitch: View {
                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
                     }
                 }
-                .anchorPreference(key: SegmentAnchorKey.self, value: .bounds) { bounds in
+                .anchorPreference(key: TabSegmentAnchorKey.self, value: .bounds) { bounds in
                     selected ? bounds : nil
                 }
                 .contentShape(Rectangle())
@@ -279,7 +288,7 @@ struct AccountScopeSwitch: View {
             }
         }
         .padding(2.5)
-        .backgroundPreferenceValue(SegmentAnchorKey.self) { anchor in
+        .backgroundPreferenceValue(ScopeSegmentAnchorKey.self) { anchor in
             GeometryReader { proxy in
                 if let anchor {
                     let rect = proxy[anchor]
@@ -335,7 +344,7 @@ struct AccountScopeSwitch: View {
                         .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05))
                 }
             }
-            .anchorPreference(key: SegmentAnchorKey.self, value: .bounds) { bounds in
+            .anchorPreference(key: ScopeSegmentAnchorKey.self, value: .bounds) { bounds in
                 selected ? bounds : nil
             }
             .contentShape(Rectangle())

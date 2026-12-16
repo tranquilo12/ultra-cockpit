@@ -139,23 +139,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openHUD() {
-        // Hydrate observable HUD properties BEFORE measuring fittingSize on first or subsequent opens.
+        // Hydrate observable HUD properties BEFORE layout on first or subsequent opens.
         store.isPopoverOpen = true
         let (panel, host) = ensureHudPanel()
 
-        host.layoutSubtreeIfNeeded()
-        let fit = host.fittingSize
-        let measuredSize = NSSize(
-            width: max(408, ceil(fit.width)),
-            height: max(200, ceil(fit.height))
-        )
-        lastMeasuredContentSize = measuredSize
-        host.activeContentHeight = measuredSize.height
-
         // Allocate the transparent backing canvas ONCE with full vertical headroom so switching
         // tabs, accounts, or expanding accordions triggers ZERO WindowServer frame reallocations.
-        let targetFrame = anchoredCanvasFrame(minContentSize: measuredSize)
+        // Never overwrite `lastMeasuredContentSize` / `activeContentHeight` with `host.fittingSize`
+        // (which returns `.zero` when `sizingOptions == []`); `.onGeometryChange` is the single source of truth.
+        let minSize = NSSize(
+            width: max(408, ceil(lastMeasuredContentSize.width)),
+            height: max(200, ceil(lastMeasuredContentSize.height))
+        )
+        let targetFrame = anchoredCanvasFrame(minContentSize: minSize)
         panel.setFrame(targetFrame, display: false)
+        host.layoutSubtreeIfNeeded()
         panel.alphaValue = 0.0
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -241,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func visiblePanelFrame(for panel: NSPanel) -> NSRect {
         let contentH = lastMeasuredContentSize.height > 0
-            ? min(panel.frame.height, ceil(lastMeasuredContentSize.height))
+            ? min(panel.frame.height, ceil(lastMeasuredContentSize.height) + 16)
             : panel.frame.height
         return NSRect(
             x: panel.frame.origin.x,
