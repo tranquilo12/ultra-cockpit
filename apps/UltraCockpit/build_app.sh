@@ -132,6 +132,32 @@ verify_release() {
   done
 }
 
+# --- Ledger schema -----------------------------------------------------------
+
+# The schema version that the sources of this build write.
+source_schema_version() {
+  local version
+  version="$(sed -n 's/^pub const CURRENT_SCHEMA_VERSION: i64 = \([0-9][0-9]*\);$/\1/p' \
+    "$REPO_ROOT/crates/ultra-store/src/migrations.rs")"
+  [[ "$version" =~ ^[0-9]+$ ]] || die "cannot read CURRENT_SCHEMA_VERSION"
+  echo "$version"
+}
+
+# The highest ledger schema that an installed release can open. A release records it. An older
+# release does not, so read the migration names that its daemon carries.
+release_schema_version() {
+  local release="$1" version=""
+  if [[ -f "$release/schema_version" ]]; then
+    version="$(tr -d '[:space:]' <"$release/schema_version")"
+  else
+    version="$(LC_ALL=C grep -a -o -E \
+      '000[0-9]_(initial|live_telemetry|frontier_indexes|colab_monitor|multi_account|runtime_control)' \
+      "$release/ultra-daemon" | cut -c1-4 | sort -u | tail -n 1 | sed 's/^0*//')" || version=""
+  fi
+  [[ "$version" =~ ^[0-9]+$ ]] || die "cannot tell the schema version of release: $release"
+  echo "$version"
+}
+
 # --- Activation --------------------------------------------------------------
 
 # `mv -h` renames over the old link in one step and does not follow it into its directory.
@@ -282,7 +308,7 @@ trap on_exit EXIT
 # --- Rollback ----------------------------------------------------------------
 
 rollback() {
-  local release="$STATE_DIR/releases/$ROLLBACK_ID" schema_rows safety
+  local release="$STATE_DIR/releases/$ROLLBACK_ID" schema_rows backup_schema release_schema safety
 
   [[ -d "$release" ]] || die "release is not installed: $release"
   # sqlite3 creates a missing file and then reports it as "ok", so examine the file first.
@@ -294,6 +320,12 @@ rollback() {
     die "backup is not a cockpit ledger: $RESTORE_BACKUP"
   [[ "$schema_rows" -gt 0 ]] || die "backup is not a cockpit ledger: $RESTORE_BACKUP"
   verify_release "$release"
+  # A daemon refuses a ledger that is newer than its build, so check before anything stops.
+  backup_schema="$(sql "$RESTORE_BACKUP" 'SELECT MAX(version) FROM schema_migrations;')" ||
+    die "cannot read the schema version of the backup: $RESTORE_BACKUP"
+  release_schema="$(release_schema_version "$release")"
+  [[ "$backup_schema" -le "$release_schema" ]] || die \
+    "rollback refused: the backup has schema $backup_schema, and $ROLLBACK_ID supports $release_schema"
   assert_no_open_leases
 
   AGENTS_STOPPED=1
@@ -374,6 +406,14 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/ultra-daemon" "$CARGO_TARGET_DIR/release/ultra" "$WORK_DIR/"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/UltraCockpit"
 chmod +x "$APP_DIR/Contents/MacOS/UltraCockpit"
+# A rollback compares this with the schema of the ledger that it restores. With --skip-rust the
+# binaries can be older than the sources, so read their own migration names then.
+if [[ "$SKIP_RUST" -eq 0 ]]; then
+  SCHEMA_VERSION="$(source_schema_version)"
+else
+  SCHEMA_VERSION="$(release_schema_version "$WORK_DIR")"
+fi
+echo "$SCHEMA_VERSION" >"$WORK_DIR/schema_version"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
