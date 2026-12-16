@@ -15,6 +15,10 @@ DB_PATH="$STATE_DIR/cockpit.db"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 DAEMON_LABEL="local.ultra-cockpit.daemon"
 MENUBAR_LABEL="local.ultra-cockpit.menubar"
+# A daemon drains its accepted requests when it ends, so launchd gives it longer than the 20 s
+# default. The waits of this script are longer than that, so that launchd ends it first.
+EXIT_TIMEOUT_S=30
+STOP_WAIT_S=35
 TEAM_ID="G79P94VFF2"
 # Apple Development certificate of team G79P94VFF2.
 DEFAULT_SIGN_IDENTITY="2892CAA0B06A388DFCBE876A5121388B4AE0909F"
@@ -196,42 +200,52 @@ agent_pid() {
 }
 
 stop_agent() {
-  local label="$1"
+  local label="$1" deadline
   agent_loaded "$label" || return 0
   launchctl bootout "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
-  for _ in $(seq 1 50); do
-    agent_loaded "$label" || return 0
+  deadline=$((SECONDS + STOP_WAIT_S))
+  while agent_loaded "$label"; do
+    ((SECONDS < deadline)) || die "LaunchAgent is still loaded after $STOP_WAIT_S s: $label"
     sleep 0.1
   done
-  die "LaunchAgent is still loaded after 5 s: $label"
 }
 
 # The menu bar app can start the daemon, so it stops first.
 stop_agents() {
-  local pid
+  local pid deadline
   pid="$(agent_pid "$DAEMON_LABEL")"
   stop_agent "$MENUBAR_LABEL"
   stop_agent "$DAEMON_LABEL"
   if [[ -n "$pid" ]]; then
-    for _ in $(seq 1 50); do
-      kill -0 "$pid" 2>/dev/null || return 0
+    deadline=$((SECONDS + STOP_WAIT_S))
+    while kill -0 "$pid" 2>/dev/null; do
+      ((SECONDS < deadline)) || die "ultra-daemon (pid $pid) did not exit within $STOP_WAIT_S s"
       sleep 0.1
     done
-    die "ultra-daemon (pid $pid) did not exit within 5 s"
   fi
 }
 
-# Catches a daemon that launchd does not manage, also an old one without the ledger lock.
+# Catches a daemon that launchd does not manage, also an old one without the ledger lock. A
+# daemon that still drains gets the same time as one that launchd stops.
 assert_ledger_closed() {
-  local holders
-  holders="$(/usr/sbin/lsof -t -- "$DB_PATH" 2>/dev/null || true)"
-  [[ -z "$holders" ]] || die "cockpit.db is still open by pid: ${holders//$'\n'/ }"
+  local holders deadline=$((SECONDS + STOP_WAIT_S))
+  while true; do
+    holders="$(/usr/sbin/lsof -t -- "$DB_PATH" 2>/dev/null || true)"
+    [[ -n "$holders" ]] || return 0
+    ((SECONDS < deadline)) || break
+    sleep 0.1
+  done
+  die "cockpit.db is still open after $STOP_WAIT_S s by pid: ${holders//$'\n'/ }"
 }
 
 install_agent() {
   local label="$1"
   local plist="$LAUNCH_AGENTS_DIR/$label.plist"
   sed -e "s|/Users/shriramsunder|$HOME|g" "$REPO_ROOT/launchd/$label.plist" >"$plist"
+  # The daemon finishes its accepted requests before it ends. launchd kills it after this time.
+  if [[ "$label" == "$DAEMON_LABEL" ]]; then
+    plutil -replace ExitTimeOut -integer "$EXIT_TIMEOUT_S" "$plist"
+  fi
   launchctl bootstrap "gui/$UID_NUM" "$plist"
   launchctl kickstart -k "gui/$UID_NUM/$label"
 }
@@ -278,11 +292,12 @@ assert_no_open_leases() {
     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('runtimes','effect_outbox');")" ||
     die "cannot read the ledger schema; rollback refused"
   if [[ "$v6_tables" == "2" ]]; then
-    # A delete that failed is retried, so each row that is not acknowledged counts.
+    # A delete that failed is retried, so each row that is not acknowledged counts. These are
+    # the three kinds of stop effect that the daemon acts on.
     query+=" + (SELECT COUNT(*) FROM effect_outbox
                 WHERE status IN ('PENDING','DISPATCHED','FAILED')
-                  AND effect_kind IN ('STOP_RUNTIME','EMERGENCY_KILL'))
-             + (SELECT COUNT(*) FROM runtimes WHERE lease_id IS NOT NULL AND state = 'STOPPING')"
+                  AND effect_kind IN ('STOP_RUNTIME','EMERGENCY_KILL','UNASSIGN_RUNTIME'))
+             + (SELECT COUNT(*) FROM runtimes WHERE state = 'STOPPING')"
   fi
   count="$(sql -cmd '.timeout 5000' "$DB_PATH" "$query;")" ||
     die "cannot read the lease table; rollback refused"
@@ -307,8 +322,9 @@ on_exit() {
     echo "[recover] Starting the installed LaunchAgents again..." >&2
     for label in "$DAEMON_LABEL" "$MENUBAR_LABEL"; do
       plist="$LAUNCH_AGENTS_DIR/$label.plist"
-      if [[ -f "$plist" ]]; then
-        launchctl bootstrap "gui/$UID_NUM" "$plist" >/dev/null 2>&1 || true
+      if [[ -f "$plist" ]] && ! agent_loaded "$label"; then
+        launchctl bootstrap "gui/$UID_NUM" "$plist" ||
+          echo "[recover] FAILED to start $label. Start it: launchctl bootstrap gui/$UID_NUM $plist" >&2
       fi
     done
     if [[ -n "$SAFETY_BACKUP" ]]; then
