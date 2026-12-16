@@ -284,10 +284,10 @@ fn check_from(auth: ColabAuth, wall_s: i64, account: &AccountCheck) -> ColabChec
 }
 
 /// Read one account through the provider and record the result: the check, the hardware
-/// eligibility and runtimes that no lease asked for.
+/// eligibility, runtimes that no lease asked for and removed runtimes that appeared again.
 ///
-/// A failed read is recorded as a failed check, so call this only when the runtime control
-/// features are in use.
+/// A failed read is recorded as a failed check. The scheduled account check also uses this, so
+/// it runs with and without an open lease.
 pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<(), String> {
     let provider = daemon
         .provider()

@@ -24,7 +24,8 @@ pub use runtime_control::{
     ObservedRuntime, ProviderOpKind, ProviderOpState, ProviderOperationRecord, ReleaseEvidence,
     ResolutionBranch, RuntimeAdmissionOutcome, RuntimeAdmissionRequest, RuntimeLeaseRecord,
     STOP_ALERT_FAILURES, SettlementOutcome, SettlementWindow, StopEffect, StopRecord,
-    SubjectRemovals, TrustedGateSource, VerifiedColabReading, budget_period_utc, evidence_hash, lease_gate_detail,
+    SubjectRemovals, TrustedGateSource, VerifiedColabReading, budget_period_utc, evidence_hash,
+    lease_gate_detail,
 };
 pub use snapshot::{
     InMemoryTelemetry, LedgerReader, read_snapshot_with_in_memory_telemetry, search_rag_db,
