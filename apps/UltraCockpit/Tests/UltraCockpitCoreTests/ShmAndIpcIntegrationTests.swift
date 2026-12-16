@@ -42,8 +42,11 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             flags: UInt8(ULTRA_SHM_ACCOUNT_FLAG_ENABLED)
         )
         let emptySlot = UltraAccountShmCopy()
+        // Above Int64.max: the identifier must stay unsigned through C and Swift.
+        let instanceId: UInt64 = 0xF1E2_D3C4_B5A6_9788
         var copy = UltraShmCopy(
             daemon_pid: UInt32(getpid()),
+            daemon_instance_id: instanceId,
             snapshot_seq: 99,
             captured_wall_s: now,
             ledger_age_s: 3,
@@ -60,6 +63,7 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
             active_lease_count: 1,
             outbox_pending_count: 0,
             account_count: 2,
+            ledger_age_known: 1,
             accounts: (perSlot, lscSlot, emptySlot, emptySlot)
         )
 
@@ -85,6 +89,22 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
         XCTAssertEqual(got?.accounts[1].colabAvailableMcu, 1_000_000)
         XCTAssertEqual(got?.accounts[1].liveRateMcuH, 12_880)
         XCTAssertEqual(got?.accounts[1].activeAssignments, 1)
+        XCTAssertEqual(got?.daemonInstanceId, instanceId)
+        XCTAssertEqual(got?.ledgerAgeS, 3)
+        XCTAssertEqual(got?.ledgerAgeKnown, true)
+
+        // An unknown age is a separate state from an age of 0 seconds.
+        copy.ledger_age_known = 0
+        copy.ledger_age_s = 0
+        ultra_shm_write_test_page(mapped, &copy, 16)
+        let unknownAge = reader.readConsistent()
+        XCTAssertEqual(unknownAge?.ledgerAgeKnown, false)
+        XCTAssertEqual(unknownAge?.ledgerAgeS, 0)
+        XCTAssertEqual(unknownAge?.daemonInstanceId, instanceId)
+
+        // A writer that starts again (odd) after a good page hides the page again.
+        ultra_shm_write_test_page(mapped, &copy, 17)
+        XCTAssertNil(reader.readConsistent())
     }
 
     func testLiveTempDaemonPushSubscribeAndStatusShmRoundtrip() throws {
@@ -144,7 +164,7 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(ready, "Timed out waiting for temp ultra-daemon socket")
 
-        // 1. Verify status.shm reads Rust's StatusShmWriter v2 layout accurately (pre-seeded PER & LSC)
+        // 1. Verify status.shm reads Rust's StatusShmWriter v3 layout accurately (pre-seeded PER & LSC)
         let shmClient = StatusShmClient(path: shmPath)
         let shmCopy = shmClient.readConsistent()
         XCTAssertNotNil(shmCopy)
@@ -153,6 +173,11 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
         XCTAssertTrue(shmCopy?.isLive() ?? false)
         XCTAssertEqual(shmCopy?.accounts.count, 2)
         XCTAssertEqual(shmCopy?.accounts.map(\.shortCode), ["PER", "LSC"])
+        let liveInstanceId = try XCTUnwrap(shmCopy?.daemonInstanceId)
+        XCTAssertNotEqual(liveInstanceId, 0)
+        // A new ledger has seeded accounts but no reading, so its age is unknown, not 0 seconds.
+        XCTAssertEqual(shmCopy?.ledgerAgeKnown, false)
+        XCTAssertEqual(shmCopy?.ledgerAgeS, 0)
 
         // 2. Verify persistent Subscribe stream receives initial snapshot + pushed update on mutation
         let initialExp = expectation(description: "Initial Subscribe snapshot")
@@ -237,7 +262,11 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
         XCTAssertFalse(try client.sendCommand(.confirmRelease(leaseId: "external", confirmedWallS: 1)).ok)
         XCTAssertFalse(try client.sendCommand(.finalizeSettlement(leaseId: "external")).ok)
         XCTAssertFalse(try client.sendCommand(.clearReconciliation(note: "test")).ok)
-        XCTAssertFalse(try XCTUnwrap(shmClient.readConsistent()).colabBalanceRecorded)
+        let afterCommands = try XCTUnwrap(shmClient.readConsistent())
+        XCTAssertFalse(afterCommands.colabBalanceRecorded)
+        XCTAssertEqual(afterCommands.daemonInstanceId, liveInstanceId)
+        // A manual balance is not an account reading.
+        XCTAssertEqual(afterCommands.ledgerAgeKnown, false)
     }
 
     func testDispatchSourcePushSubscriberReconnectsCleanlyAfterDaemonRestartAndStopsDeterministic() throws {
@@ -371,6 +400,13 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
 
         wait(for: [initialExp], timeout: 3.0)
 
+        // One mapping across the restart, as the menu bar holds it.
+        let shmClient = StatusShmClient(path: shmPath)
+        let firstStart = try XCTUnwrap(shmClient.readConsistent())
+        XCTAssertEqual(firstStart.daemonPid, UInt32(proc1.processIdentifier))
+        XCTAssertNotEqual(firstStart.daemonInstanceId, 0)
+        XCTAssertEqual(firstStart.ledgerAgeKnown, false)
+
         proc1.terminate()
         proc1.waitUntilExit()
         try? FileManager.default.removeItem(atPath: sockPath)
@@ -379,6 +415,12 @@ final class ShmAndIpcIntegrationTests: XCTestCase {
 
         proc2 = try spawnDaemon()
         wait(for: [reconnectExp], timeout: 5.0)
+
+        let secondStart = try XCTUnwrap(shmClient.readConsistent())
+        XCTAssertEqual(secondStart.daemonPid, UInt32(try XCTUnwrap(proc2).processIdentifier))
+        XCTAssertNotEqual(secondStart.daemonInstanceId, 0)
+        XCTAssertNotEqual(secondStart.daemonInstanceId, firstStart.daemonInstanceId)
+        XCTAssertEqual(secondStart.ledgerAgeKnown, false)
 
         let client = UnixIpcClient(socketPath: sockPath)
         let ack = try client.sendCommand(

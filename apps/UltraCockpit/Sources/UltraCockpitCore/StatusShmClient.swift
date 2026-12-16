@@ -38,9 +38,13 @@ public struct AccountShmStatus: Equatable, Sendable {
 
 public struct ShmStatus: Equatable, Sendable {
     public let daemonPid: UInt32
+    /// Non-zero and new for each daemon instance. A change means that the daemon restarted.
+    public let daemonInstanceId: UInt64
     public let snapshotSeq: UInt64
     public let capturedWallS: Int64
     public let ledgerAgeS: UInt64
+    /// `false` when `ledgerAgeS` is not a real age, for example with an empty history.
+    public let ledgerAgeKnown: Bool
     public let combinedRateMcuH: Int64
     public let maxCombinedRateMcuH: Int64
     public let colabAvailableMcu: Int64
@@ -125,9 +129,11 @@ public final class StatusShmClient {
         }
         return ShmStatus(
             daemonPid: raw.daemon_pid,
+            daemonInstanceId: raw.daemon_instance_id,
             snapshotSeq: raw.snapshot_seq,
             capturedWallS: raw.captured_wall_s,
             ledgerAgeS: raw.ledger_age_s,
+            ledgerAgeKnown: raw.ledger_age_known != 0,
             combinedRateMcuH: raw.combined_rate_mcu_h,
             maxCombinedRateMcuH: raw.max_combined_rate_mcu_h,
             colabAvailableMcu: raw.colab_available_mcu,

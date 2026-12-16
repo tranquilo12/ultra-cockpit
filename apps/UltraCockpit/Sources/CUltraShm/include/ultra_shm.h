@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define ULTRA_SHM_MAGIC 0x554C545241534831ULL
-#define ULTRA_SHM_VERSION 2U
+#define ULTRA_SHM_VERSION 3U
 #define ULTRA_SHM_PAGE_BYTES 4096U
 #define ULTRA_SHM_MAX_ACCOUNTS 4U
 
@@ -28,6 +28,7 @@ typedef struct {
 
 typedef struct {
     uint32_t daemon_pid;
+    uint64_t daemon_instance_id;
     uint64_t snapshot_seq;
     int64_t captured_wall_s;
     uint64_t ledger_age_s;
@@ -44,6 +45,7 @@ typedef struct {
     uint8_t active_lease_count;
     uint8_t outbox_pending_count;
     uint8_t account_count;
+    uint8_t ledger_age_known;
     UltraAccountShmCopy accounts[ULTRA_SHM_MAX_ACCOUNTS];
 } UltraShmCopy;
 

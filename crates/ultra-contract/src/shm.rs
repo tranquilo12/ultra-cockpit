@@ -4,15 +4,17 @@
 //! per-account CU status slots from any local process without socket round-trips or SQLite queries.
 
 use std::ffi::CString;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{AdmissionBannerState, CockpitSnapshot, SocketEvidenceState};
 
 pub const SHM_MAGIC: u64 = 0x554C_5452_4153_4831; // "ULTRASH1"
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_VERSION: u32 = 3;
 pub const SHM_PAGE_BYTES: usize = 4096;
 pub const SHM_MAX_ACCOUNTS: usize = 4;
 
@@ -39,6 +41,8 @@ pub struct StatusShmPage {
     pub version: AtomicU32,
     pub daemon_pid: AtomicU32,
     pub seqlock: AtomicU64,
+    /// Non-zero and new for each daemon instance. A change means that the daemon restarted.
+    pub daemon_instance_id: AtomicU64,
     pub snapshot_seq: AtomicU64,
     pub captured_wall_s: AtomicI64,
     pub ledger_age_s: AtomicU64,
@@ -55,14 +59,22 @@ pub struct StatusShmPage {
     pub active_lease_count: AtomicU8,
     pub outbox_pending_count: AtomicU8,
     pub account_count: AtomicU8,
-    pub _pad0: u8,
+    /// `1` if `ledger_age_s` is a real age. `0` if it is unknown, for example with an empty history.
+    pub ledger_age_known: AtomicU8,
     pub accounts: [AccountShmSlot; SHM_MAX_ACCOUNTS],
-    _reserved: [u8; SHM_PAGE_BYTES - 232],
+    _reserved: [u8; SHM_PAGE_BYTES - 240],
 }
 
+// Keep this list equal to the `_Static_assert` list in `CUltraShm/ultra_shm.c`.
 const _: () = assert!(std::mem::size_of::<StatusShmPage>() == SHM_PAGE_BYTES);
-const _: () = assert!(std::mem::offset_of!(StatusShmPage, account_count) == 102);
-const _: () = assert!(std::mem::offset_of!(StatusShmPage, accounts) == 104);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, seqlock) == 16);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, daemon_instance_id) == 24);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, gcp_hourly_uusd) == 96);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, admission_state) == 104);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, outbox_pending_count) == 109);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, account_count) == 110);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, ledger_age_known) == 111);
+const _: () = assert!(std::mem::offset_of!(StatusShmPage, accounts) == 112);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccountShmCopy {
@@ -91,6 +103,7 @@ impl AccountShmCopy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusShmCopy {
     pub daemon_pid: u32,
+    pub daemon_instance_id: u64,
     pub snapshot_seq: u64,
     pub captured_wall_s: i64,
     pub ledger_age_s: u64,
@@ -107,6 +120,7 @@ pub struct StatusShmCopy {
     pub active_lease_count: u8,
     pub outbox_pending_count: u8,
     pub account_count: u8,
+    pub ledger_age_known: bool,
     pub accounts: [AccountShmCopy; SHM_MAX_ACCOUNTS],
 }
 
@@ -152,8 +166,53 @@ fn encode_short_code(code: &str) -> [u8; 4] {
     out
 }
 
+fn clear_slot(slot: &AccountShmSlot) {
+    slot.colab_available_mcu.store(0, Ordering::Relaxed);
+    slot.live_rate_mcu_h.store(0, Ordering::Relaxed);
+    slot.observed_wall_s.store(0, Ordering::Relaxed);
+    for dst in &slot.short_code {
+        dst.store(0, Ordering::Relaxed);
+    }
+    slot.balance_recorded.store(0, Ordering::Relaxed);
+    slot.stale.store(1, Ordering::Relaxed);
+    slot.active_assignments.store(0, Ordering::Relaxed);
+    slot.flags.store(0, Ordering::Relaxed);
+}
+
+/// Non-zero identifier for one daemon instance: `/dev/urandom`, else a clock, pid and counter mix.
+fn new_daemon_instance_id() -> u64 {
+    urandom_u64()
+        .filter(|&id| id != 0)
+        .unwrap_or_else(fallback_instance_id)
+}
+
+fn urandom_u64() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn fallback_instance_id() -> u64 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ call.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // splitmix64 finalizer: spreads the few changing input bits over the whole word.
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)).max(1)
+}
+
 pub struct StatusShmWriter {
     ptr: NonNull<StatusShmPage>,
+    daemon_instance_id: u64,
 }
 
 // SAFETY: `StatusShmWriter` owns the mmap region exclusively on the writer side and updates
@@ -162,7 +221,21 @@ unsafe impl Send for StatusShmWriter {}
 unsafe impl Sync for StatusShmWriter {}
 
 impl StatusShmWriter {
+    /// Open the page for one daemon instance, with a new random `daemon_instance_id`.
     pub fn open_or_create(path: &Path) -> std::io::Result<Self> {
+        Self::open_or_create_with_instance(path, new_daemon_instance_id())
+    }
+
+    /// Open the page with a caller-supplied instance identifier.
+    ///
+    /// `0` means "no instance". It is rejected with `InvalidInput`, and no file is touched.
+    pub fn open_or_create_with_instance(path: &Path, instance_id: u64) -> std::io::Result<Self> {
+        if instance_id == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "daemon_instance_id must not be 0",
+            ));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -209,16 +282,16 @@ impl StatusShmWriter {
         let Some(ptr) = NonNull::new(mapped.cast::<StatusShmPage>()) else {
             return Err(std::io::Error::other("mmap returned null"));
         };
-        let writer = Self { ptr };
-        let page = writer.page();
-        page.magic.store(SHM_MAGIC, Ordering::Relaxed);
-        page.version.store(SHM_VERSION, Ordering::Relaxed);
-        page.daemon_pid.store(std::process::id(), Ordering::Relaxed);
-        let cur = page.seqlock.load(Ordering::Relaxed);
-        if (cur & 1) != 0 {
-            page.seqlock.store(cur.wrapping_add(1), Ordering::Release);
-        }
+        let writer = Self {
+            ptr,
+            daemon_instance_id: instance_id,
+        };
+        writer.reset_page();
         Ok(writer)
+    }
+
+    pub fn daemon_instance_id(&self) -> u64 {
+        self.daemon_instance_id
     }
 
     fn page(&self) -> &StatusShmPage {
@@ -226,7 +299,8 @@ impl StatusShmWriter {
         unsafe { self.ptr.as_ref() }
     }
 
-    pub fn publish(&self, snap: &CockpitSnapshot) {
+    /// Mark the seqlock odd. This also recovers from an odd value left by a dead writer.
+    fn begin_write(&self) -> u64 {
         let p = self.page();
         let prev = p.seqlock.load(Ordering::Relaxed);
         let odd = if (prev & 1) == 0 {
@@ -236,14 +310,91 @@ impl StatusShmWriter {
         };
         p.seqlock.store(odd, Ordering::Release);
         fence(Ordering::Release);
+        odd
+    }
 
+    fn end_write(&self, odd: u64) {
+        fence(Ordering::Release);
+        self.page()
+            .seqlock
+            .store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    fn store_identity(&self) {
+        let p = self.page();
         p.magic.store(SHM_MAGIC, Ordering::Relaxed);
         p.version.store(SHM_VERSION, Ordering::Relaxed);
         p.daemon_pid.store(std::process::id(), Ordering::Relaxed);
+        p.daemon_instance_id
+            .store(self.daemon_instance_id, Ordering::Relaxed);
+    }
+
+    /// Replace the page of an earlier daemon (of any layout version) with fail-closed values.
+    ///
+    /// Until the first publish, readers see `Blocked`, an unknown ledger age and
+    /// `captured_wall_s == 0`, so the page is not live. A zero page alone would decode as `Allow`.
+    fn reset_page(&self) {
+        let p = self.page();
+        let odd = self.begin_write();
+        self.store_identity();
+        for field in [&p.snapshot_seq, &p.ledger_age_s] {
+            field.store(0, Ordering::Relaxed);
+        }
+        for field in [
+            &p.captured_wall_s,
+            &p.combined_rate_mcu_h,
+            &p.max_combined_rate_mcu_h,
+            &p.colab_available_mcu,
+            &p.colab_floor_mcu,
+            &p.gcp_spent_uusd,
+            &p.gcp_hourly_uusd,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+        for field in [
+            &p.reconciliation_pending,
+            &p.colab_balance_recorded,
+            &p.active_lease_count,
+            &p.outbox_pending_count,
+            &p.account_count,
+            &p.ledger_age_known,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+        p.admission_state.store(
+            encode_admission(AdmissionBannerState::Blocked),
+            Ordering::Relaxed,
+        );
+        p.colab_socket_evidence.store(
+            encode_socket(SocketEvidenceState::Unknown),
+            Ordering::Relaxed,
+        );
+        p.accounts.iter().for_each(clear_slot);
+        self.end_write(odd);
+    }
+
+    /// Publish a snapshot. The ledger age is known only if the snapshot has a reading for it.
+    pub fn publish(&self, snap: &CockpitSnapshot) {
+        self.publish_with_age_known(snap, snap.known_ledger_age_s().is_some());
+    }
+
+    /// Publish a snapshot with an explicit statement about `ledger_age_s`.
+    ///
+    /// With `ledger_age_known == false` the page stores an age of `0`.
+    pub fn publish_with_age_known(&self, snap: &CockpitSnapshot, ledger_age_known: bool) {
+        let p = self.page();
+        let odd = self.begin_write();
+
+        self.store_identity();
         p.snapshot_seq.store(snap.snapshot_seq, Ordering::Relaxed);
         p.captured_wall_s
             .store(snap.captured_wall_s, Ordering::Relaxed);
-        p.ledger_age_s.store(snap.ledger_age_s, Ordering::Relaxed);
+        p.ledger_age_s.store(
+            if ledger_age_known { snap.ledger_age_s } else { 0 },
+            Ordering::Relaxed,
+        );
+        p.ledger_age_known
+            .store(u8::from(ledger_age_known), Ordering::Relaxed);
         p.combined_rate_mcu_h
             .store(snap.combined_rate_mcu_h.0, Ordering::Relaxed);
         p.max_combined_rate_mcu_h
@@ -283,26 +434,10 @@ impl StatusShmWriter {
         p.account_count.store(count as u8, Ordering::Relaxed);
         for (idx, slot) in p.accounts.iter().enumerate() {
             if let Some(acct) = snap.accounts.get(idx) {
-                let current_reading = acct.monitor.as_ref().and_then(|m| {
-                    if m.stale || m.storage_error {
-                        return None;
-                    }
-                    let c = m.check.as_ref()?;
-                    if c.issue.is_some() {
-                        return None;
-                    }
-                    c.reading.as_ref()
-                });
+                let current_reading = acct.current_reading();
                 let stale = acct.monitor.as_ref().is_none_or(|m| m.stale);
                 let live_rate = current_reading.map_or(0, |r| r.rate_mcu_h.0);
-                let observed_wall = current_reading
-                    .map(|r| r.observed_wall_s)
-                    .or_else(|| {
-                        acct.monitor
-                            .as_ref()
-                            .and_then(|m| m.history.first().map(|r| r.observed_wall_s))
-                    })
-                    .unwrap_or(0);
+                let observed_wall = acct.newest_observation_wall_s().unwrap_or(0);
                 let assignments = current_reading
                     .map_or(0, |r| r.active_assignments.min(u32::from(u8::MAX)) as u8);
                 let code = encode_short_code(&acct.profile.short_code);
@@ -327,21 +462,11 @@ impl StatusShmWriter {
                     .store(assignments, Ordering::Relaxed);
                 slot.flags.store(flags, Ordering::Relaxed);
             } else {
-                slot.colab_available_mcu.store(0, Ordering::Relaxed);
-                slot.live_rate_mcu_h.store(0, Ordering::Relaxed);
-                slot.observed_wall_s.store(0, Ordering::Relaxed);
-                for dst in &slot.short_code {
-                    dst.store(0, Ordering::Relaxed);
-                }
-                slot.balance_recorded.store(0, Ordering::Relaxed);
-                slot.stale.store(1, Ordering::Relaxed);
-                slot.active_assignments.store(0, Ordering::Relaxed);
-                slot.flags.store(0, Ordering::Relaxed);
+                clear_slot(slot);
             }
         }
 
-        fence(Ordering::Release);
-        p.seqlock.store(odd.wrapping_add(1), Ordering::Release);
+        self.end_write(odd);
     }
 }
 
@@ -444,6 +569,7 @@ impl StatusShmReader {
             }
             let copy = StatusShmCopy {
                 daemon_pid: p.daemon_pid.load(Ordering::Relaxed),
+                daemon_instance_id: p.daemon_instance_id.load(Ordering::Relaxed),
                 snapshot_seq: p.snapshot_seq.load(Ordering::Relaxed),
                 captured_wall_s: p.captured_wall_s.load(Ordering::Relaxed),
                 ledger_age_s: p.ledger_age_s.load(Ordering::Relaxed),
@@ -462,6 +588,7 @@ impl StatusShmReader {
                 active_lease_count: p.active_lease_count.load(Ordering::Relaxed),
                 outbox_pending_count: p.outbox_pending_count.load(Ordering::Relaxed),
                 account_count,
+                ledger_age_known: p.ledger_age_known.load(Ordering::Relaxed) != 0,
                 accounts,
             };
             fence(Ordering::Acquire);
@@ -488,10 +615,30 @@ impl Drop for StatusShmReader {
 mod tests {
     use super::*;
     use crate::{
-        AccountProfileView, AccountSnapshotView, AllowanceSummaryView, ColabAuth, DoctorReport,
-        PROTOCOL_VERSION, SettlementStatusView,
+        AccountProfileView, AccountReading, AccountSnapshotView, AllowanceSummaryView, ColabAuth,
+        ColabMonitor, DoctorReport, PROTOCOL_VERSION, SettlementStatusView,
     };
+    use std::path::PathBuf;
     use ultra_domain::{FlowCredits, MicroUsd, MilliCu};
+
+    /// One directory for each test, because the tests run in parallel threads of one process.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ultra-shm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn with_history(snap: &mut CockpitSnapshot, account: usize) {
+        snap.accounts[account].monitor = Some(Box::new(ColabMonitor {
+            history: vec![AccountReading {
+                observed_wall_s: 1_797_000_095,
+                balance_mcu: MilliCu(1_400_000),
+                rate_mcu_h: MilliCu::ZERO,
+                active_assignments: 0,
+            }],
+            ..ColabMonitor::default()
+        }));
+    }
 
     fn sample_snapshot(seq: u64) -> CockpitSnapshot {
         CockpitSnapshot {
@@ -629,7 +776,7 @@ mod tests {
 
     #[test]
     fn mmap_seqlock_roundtrip_is_exact() {
-        let dir = std::env::temp_dir().join(format!("ultra-shm-test-{}", std::process::id()));
+        let dir = temp_dir("roundtrip");
         let path = dir.join("status.shm");
         let writer = StatusShmWriter::open_or_create(&path).unwrap();
         let reader = StatusShmReader::open_ro(&path).unwrap();
@@ -647,6 +794,100 @@ mod tests {
         assert_eq!(got.accounts[0].colab_available_mcu, 1_400_000);
         assert_eq!(got.accounts[1].short_code_str(), "LSC");
         assert_eq!(got.accounts[1].colab_available_mcu, 1_000_000);
+        assert_eq!(got.daemon_instance_id, writer.daemon_instance_id());
+        assert_ne!(got.daemon_instance_id, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_id_is_new_for_each_writer_and_zero_is_rejected() {
+        let dir = temp_dir("instance");
+        let path = dir.join("status.shm");
+        let err = StatusShmWriter::open_or_create_with_instance(&path, 0)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!path.exists());
+
+        let first = StatusShmWriter::open_or_create(&path)
+            .unwrap()
+            .daemon_instance_id();
+        let second = StatusShmWriter::open_or_create(&path)
+            .unwrap()
+            .daemon_instance_id();
+        assert!(first != 0 && second != 0 && first != second);
+        assert_ne!(fallback_instance_id(), fallback_instance_id());
+
+        let explicit = StatusShmWriter::open_or_create_with_instance(&path, u64::MAX).unwrap();
+        let reader = StatusShmReader::open_ro(&path).unwrap();
+        assert_eq!(reader.read_consistent().unwrap().daemon_instance_id, u64::MAX);
+        assert_eq!(explicit.daemon_instance_id(), u64::MAX);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_age_is_known_only_with_a_reading_of_the_primary_account() {
+        let dir = temp_dir("age");
+        let path = dir.join("status.shm");
+        let writer = StatusShmWriter::open_or_create(&path).unwrap();
+        let reader = StatusShmReader::open_ro(&path).unwrap();
+        let read = || {
+            let got = reader.read_consistent().unwrap();
+            (got.ledger_age_known, got.ledger_age_s)
+        };
+
+        // Seeded accounts and a recorded balance flag, but no history: the age is unknown.
+        let mut snap = sample_snapshot(1);
+        writer.publish(&snap);
+        assert_eq!(read(), (false, 0));
+
+        // History of a non-primary account does not give the age of the primary account.
+        with_history(&mut snap, 1);
+        writer.publish(&snap);
+        assert_eq!(read(), (false, 0));
+
+        with_history(&mut snap, 0);
+        writer.publish(&snap);
+        assert_eq!(read(), (true, 5));
+
+        writer.publish_with_age_known(&snap, false);
+        assert_eq!(read(), (false, 0));
+        writer.publish_with_age_known(&sample_snapshot(2), true);
+        assert_eq!(read(), (true, 5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_replaces_an_old_or_torn_page_with_fail_closed_values() {
+        let dir = temp_dir("reopen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("status.shm");
+        // All ones: an odd seqlock and arbitrary bytes at every offset, as an old layout can leave.
+        std::fs::write(&path, [0xFF_u8; SHM_PAGE_BYTES]).unwrap();
+
+        let writer = StatusShmWriter::open_or_create(&path).unwrap();
+        let reader = StatusShmReader::open_ro(&path).unwrap();
+        let assert_fail_closed = |instance_id: u64| {
+            let got = reader.read_consistent().unwrap();
+            assert_eq!(got.daemon_instance_id, instance_id);
+            assert_eq!(got.admission_state, AdmissionBannerState::Blocked);
+            assert_eq!(got.colab_socket_evidence, SocketEvidenceState::Unknown);
+            assert_eq!(got.captured_wall_s, 0);
+            assert!(!got.ledger_age_known);
+            assert!(!got.colab_balance_recorded);
+            assert_eq!(got.account_count, 0);
+            assert!(got.accounts.iter().all(|a| a.stale && !a.enabled));
+        };
+        assert_fail_closed(writer.daemon_instance_id());
+
+        // A restarted daemon does not expose the last snapshot of the earlier daemon.
+        writer.publish(&sample_snapshot(7));
+        drop(writer);
+        let restarted = StatusShmWriter::open_or_create(&path).unwrap();
+        assert_fail_closed(restarted.daemon_instance_id());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -478,6 +478,44 @@ pub struct CockpitSnapshot {
     pub accounts: Vec<AccountSnapshotView>,
 }
 
+impl AccountSnapshotView {
+    /// The reading of the latest check, if the monitor is current and the check had no issue.
+    pub(crate) fn current_reading(&self) -> Option<&AccountReading> {
+        let monitor = self.monitor.as_ref()?;
+        if monitor.stale || monitor.storage_error {
+            return None;
+        }
+        let check = monitor.check.as_ref()?;
+        if check.issue.is_some() {
+            return None;
+        }
+        check.reading.as_ref()
+    }
+
+    /// Time of the current reading, else of the newest reading in the history.
+    pub(crate) fn newest_observation_wall_s(&self) -> Option<i64> {
+        self.current_reading()
+            .or_else(|| self.monitor.as_ref()?.history.first())
+            .map(|r| r.observed_wall_s)
+    }
+}
+
+impl CockpitSnapshot {
+    /// `ledger_age_s`, or `None` if no reading supports it.
+    ///
+    /// The ledger takes the age from the history of the `per` account, else of the first account.
+    /// Without history it stores `0`, which does not mean "fresh".
+    pub fn known_ledger_age_s(&self) -> Option<u64> {
+        let primary = self
+            .accounts
+            .iter()
+            .find(|a| a.profile.profile_id == DEFAULT_PROFILE_ID)
+            .or_else(|| self.accounts.first())?;
+        let history = &primary.monitor.as_ref()?.history;
+        (!history.is_empty()).then_some(self.ledger_age_s)
+    }
+}
+
 /// Explicit kill-switch lifecycle outcomes (Astral TUI ergonomics spec).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KillOutcome {

@@ -30,6 +30,7 @@ typedef struct __attribute__((aligned(64))) {
     _Atomic uint32_t version;
     _Atomic uint32_t daemon_pid;
     _Atomic uint64_t seqlock;
+    _Atomic uint64_t daemon_instance_id;
     _Atomic uint64_t snapshot_seq;
     _Atomic int64_t captured_wall_s;
     _Atomic uint64_t ledger_age_s;
@@ -46,18 +47,21 @@ typedef struct __attribute__((aligned(64))) {
     _Atomic uint8_t active_lease_count;
     _Atomic uint8_t outbox_pending_count;
     _Atomic uint8_t account_count;
-    uint8_t pad0;
+    _Atomic uint8_t ledger_age_known;
     UltraAccountShmSlot accounts[ULTRA_SHM_MAX_ACCOUNTS];
-    uint8_t reserved[ULTRA_SHM_PAGE_BYTES - 232];
+    uint8_t reserved[ULTRA_SHM_PAGE_BYTES - 240];
 } UltraShmPage;
 
+// Keep this list equal to the `assert!` list in `crates/ultra-contract/src/shm.rs`.
 _Static_assert(sizeof(UltraShmPage) == ULTRA_SHM_PAGE_BYTES, "UltraShmPage must be exactly 4096 bytes");
 _Static_assert(offsetof(UltraShmPage, seqlock) == 16, "seqlock offset mismatch");
-_Static_assert(offsetof(UltraShmPage, gcp_hourly_uusd) == 88, "gcp_hourly_uusd offset mismatch");
-_Static_assert(offsetof(UltraShmPage, admission_state) == 96, "admission_state offset mismatch");
-_Static_assert(offsetof(UltraShmPage, outbox_pending_count) == 101, "outbox_pending_count offset mismatch");
-_Static_assert(offsetof(UltraShmPage, account_count) == 102, "account_count offset mismatch");
-_Static_assert(offsetof(UltraShmPage, accounts) == 104, "accounts offset mismatch");
+_Static_assert(offsetof(UltraShmPage, daemon_instance_id) == 24, "daemon_instance_id offset mismatch");
+_Static_assert(offsetof(UltraShmPage, gcp_hourly_uusd) == 96, "gcp_hourly_uusd offset mismatch");
+_Static_assert(offsetof(UltraShmPage, admission_state) == 104, "admission_state offset mismatch");
+_Static_assert(offsetof(UltraShmPage, outbox_pending_count) == 109, "outbox_pending_count offset mismatch");
+_Static_assert(offsetof(UltraShmPage, account_count) == 110, "account_count offset mismatch");
+_Static_assert(offsetof(UltraShmPage, ledger_age_known) == 111, "ledger_age_known offset mismatch");
+_Static_assert(offsetof(UltraShmPage, accounts) == 112, "accounts offset mismatch");
 
 int ultra_shm_read_consistent(const void *mapped_page, UltraShmCopy *out) {
     if (mapped_page == NULL || out == NULL) {
@@ -79,6 +83,7 @@ int ultra_shm_read_consistent(const void *mapped_page, UltraShmCopy *out) {
         UltraShmCopy copy;
         memset(&copy, 0, sizeof(copy));
         copy.daemon_pid = atomic_load_explicit(&p->daemon_pid, memory_order_relaxed);
+        copy.daemon_instance_id = atomic_load_explicit(&p->daemon_instance_id, memory_order_relaxed);
         copy.snapshot_seq = atomic_load_explicit(&p->snapshot_seq, memory_order_relaxed);
         copy.captured_wall_s = atomic_load_explicit(&p->captured_wall_s, memory_order_relaxed);
         copy.ledger_age_s = atomic_load_explicit(&p->ledger_age_s, memory_order_relaxed);
@@ -96,6 +101,7 @@ int ultra_shm_read_consistent(const void *mapped_page, UltraShmCopy *out) {
         copy.outbox_pending_count = atomic_load_explicit(&p->outbox_pending_count, memory_order_relaxed);
         uint8_t count = atomic_load_explicit(&p->account_count, memory_order_relaxed);
         copy.account_count = count > ULTRA_SHM_MAX_ACCOUNTS ? ULTRA_SHM_MAX_ACCOUNTS : count;
+        copy.ledger_age_known = atomic_load_explicit(&p->ledger_age_known, memory_order_relaxed);
         for (uint32_t i = 0; i < ULTRA_SHM_MAX_ACCOUNTS; i++) {
             const UltraAccountShmSlot *slot = &p->accounts[i];
             UltraAccountShmCopy *dst = &copy.accounts[i];
@@ -134,6 +140,7 @@ void ultra_shm_write_test_page(void *mapped_page, const UltraShmCopy *src, uint6
     atomic_store_explicit(&p->magic, ULTRA_SHM_MAGIC, memory_order_relaxed);
     atomic_store_explicit(&p->version, ULTRA_SHM_VERSION, memory_order_relaxed);
     atomic_store_explicit(&p->daemon_pid, src->daemon_pid, memory_order_relaxed);
+    atomic_store_explicit(&p->daemon_instance_id, src->daemon_instance_id, memory_order_relaxed);
     atomic_store_explicit(&p->snapshot_seq, src->snapshot_seq, memory_order_relaxed);
     atomic_store_explicit(&p->captured_wall_s, src->captured_wall_s, memory_order_relaxed);
     atomic_store_explicit(&p->ledger_age_s, src->ledger_age_s, memory_order_relaxed);
@@ -151,6 +158,7 @@ void ultra_shm_write_test_page(void *mapped_page, const UltraShmCopy *src, uint6
     atomic_store_explicit(&p->outbox_pending_count, src->outbox_pending_count, memory_order_relaxed);
     uint8_t count = src->account_count > ULTRA_SHM_MAX_ACCOUNTS ? ULTRA_SHM_MAX_ACCOUNTS : src->account_count;
     atomic_store_explicit(&p->account_count, count, memory_order_relaxed);
+    atomic_store_explicit(&p->ledger_age_known, src->ledger_age_known, memory_order_relaxed);
     for (uint32_t i = 0; i < ULTRA_SHM_MAX_ACCOUNTS; i++) {
         UltraAccountShmSlot *slot = &p->accounts[i];
         const UltraAccountShmCopy *a = &src->accounts[i];
