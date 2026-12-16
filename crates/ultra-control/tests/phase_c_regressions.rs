@@ -165,9 +165,7 @@ async fn a_sleep_during_the_delete_counts_in_the_teardown_and_settlement_keeps_t
 #[tokio::test]
 async fn a_production_runtime_that_burns_faster_than_its_plan_is_stopped() {
     // The plan is 2,977 mCU/h: first a live rate, then a balance change over 700 s.
-    for (advance_s, balance, rate, burned) in
-        [(20, 742.4, 3.0, 3_000), (700, 741.9, 2.0, 3_086)]
-    {
+    for (advance_s, balance, rate, burned) in [(20, 742.4, 3.0, 3_000), (700, 741.9, 2.0, 3_086)] {
         let mut harness = Harness::calibrated().await;
         let lease = harness.active_lease(3_600).await;
         harness.clock.advance(advance_s);
@@ -257,7 +255,11 @@ async fn a_calibration_that_runs_away_is_stopped_at_once() {
         } else {
             LeaseState::Active
         };
-        assert_eq!(harness.state(&lease), Some(expected), "{rate} {assignments}");
+        assert_eq!(
+            harness.state(&lease),
+            Some(expected),
+            "{rate} {assignments}"
+        );
     }
 }
 
@@ -546,7 +548,10 @@ async fn an_unfinished_upload_ends_with_its_session() {
         .expect("the request stayed open");
     // A status or a close: each ends the upload.
     let text = String::from_utf8_lossy(&reply[..read.unwrap_or(0)]).into_owned();
-    assert!(text.is_empty() || text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(
+        text.is_empty() || text.starts_with("HTTP/1.1 403"),
+        "{text}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -755,13 +760,21 @@ async fn a_removed_runtime_that_appears_again_raises_an_alert_and_is_deleted() {
 
     harness.sim.add_runtime(&runtime, "VARIANT_GPU", "L4");
     observe_profile(&harness.daemon, PROFILE).await.unwrap();
-    assert!(harness.alert().contains("appeared again"), "{}", harness.alert());
+    assert!(
+        harness.alert().contains("appeared again"),
+        "{}",
+        harness.alert()
+    );
     // It costs money again, so a shutdown must not report that nothing is open.
     assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 1);
     worker.step().await;
     assert!(harness.sim.runtime_names().is_empty());
     assert_eq!(deletes_of(&harness, &runtime), 2);
-    assert!(!harness.alert().contains("appeared again"), "{}", harness.alert());
+    assert!(
+        !harness.alert().contains("appeared again"),
+        "{}",
+        harness.alert()
+    );
     assert_eq!(harness.daemon.open_lease_count().await.unwrap(), 0);
     assert_eq!(harness.state(&lease), None, "the lease stays released");
 }
@@ -797,7 +810,13 @@ async fn the_reaper_acts_on_a_wake_that_the_power_handler_found_first() {
     let detection = reaper.step(&harness.daemon).await.unwrap();
     assert!(matches!(detection, SleepDetection::SleepGapDetected { .. }));
     // 1,000 s without a reading is over the blind limit, but the Mac could not read in them.
-    assert!(harness.lease(&lease).unwrap().stop_requested_wall_s.is_none());
+    assert!(
+        harness
+            .lease(&lease)
+            .unwrap()
+            .stop_requested_wall_s
+            .is_none()
+    );
     // One interruption counts one time.
     let detection = reaper.step(&harness.daemon).await.unwrap();
     assert!(matches!(detection, SleepDetection::Normal { .. }));
@@ -814,7 +833,13 @@ async fn an_overdue_lease_is_stopped_before_a_slow_account_read() {
     let mut reaper = harness.reaper();
     let cut = tokio::time::timeout(Duration::from_secs(1), reaper.step(&harness.daemon)).await;
     assert!(cut.is_err(), "the account read is still open");
-    assert!(harness.lease(&lease).unwrap().stop_requested_wall_s.is_some());
+    assert!(
+        harness
+            .lease(&lease)
+            .unwrap()
+            .stop_requested_wall_s
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -918,7 +943,11 @@ async fn a_new_stop_keeps_the_backoff_of_each_other_lease() {
     harness.stop("tpu").await;
     until(|| deletes_of(&harness, TPU_RUNTIME) == 1).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(deletes_of(&harness, &gpu_runtime), 1, "GPU waits out its backoff");
+    assert_eq!(
+        deletes_of(&harness, &gpu_runtime),
+        1,
+        "GPU waits out its backoff"
+    );
 
     // A new stop of the same lease does not wait.
     harness.stop(&gpu).await;

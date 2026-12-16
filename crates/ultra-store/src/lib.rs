@@ -20,9 +20,8 @@ pub use outbox::{
 pub use runtime_control::{
     AbsentCheck, ApprovalRecord, AuditSeverity, CALIBRATION_MAX_RESERVATION_MCU,
     CALIBRATION_MAX_TTL_S, CheckReliability, CreateOperation, CreateResolution, CreateSend,
-    GATE_POLICY_REV,
-    GateEvidenceRecord, NewApproval, OPERATOR_QUIET_PERIOD_S, ObservedRuntime, ProviderOpKind,
-    ProviderOpState, ProviderOperationRecord, ReleaseEvidence, ResolutionBranch,
+    GATE_POLICY_REV, GateEvidenceRecord, NewApproval, OPERATOR_QUIET_PERIOD_S, ObservedRuntime,
+    ProviderOpKind, ProviderOpState, ProviderOperationRecord, ReleaseEvidence, ResolutionBranch,
     RuntimeAdmissionOutcome, RuntimeAdmissionRequest, RuntimeLeaseRecord, STOP_ALERT_FAILURES,
     SettlementOutcome, SettlementWindow, StopEffect, StopRecord, TrustedGateSource,
     VerifiedColabReading, budget_period_utc, evidence_hash, lease_gate_detail,

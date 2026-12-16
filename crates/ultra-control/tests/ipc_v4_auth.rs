@@ -428,9 +428,7 @@ async fn local_probes_need_a_signed_client() {
     let mock = MockVerifier::new(Signature::Unsigned);
     let server = Server::start(Some(mock)).await;
     // Refused before the daemon sees it, so no program starts here.
-    let code = server
-        .outcome(PublicIpcRequest::RunLocalProbes, None)
-        .await;
+    let code = server.outcome(PublicIpcRequest::RunLocalProbes, None).await;
     assert_eq!(code, "peer_not_trusted");
 }
 

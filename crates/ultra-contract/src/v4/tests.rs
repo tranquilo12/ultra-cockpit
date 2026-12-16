@@ -462,7 +462,10 @@ fn upsert_account_fixture_hashes_without_its_null_fields() {
     let PublicIpcRequest::UpsertAccount(account) = &envelope.request else {
         panic!("{:?}", envelope.request);
     };
-    assert_eq!(account.gcp_project_id.as_deref(), Some("synthetic-project-lsc"));
+    assert_eq!(
+        account.gcp_project_id.as_deref(),
+        Some("synthetic-project-lsc")
+    );
     assert_eq!(account.gcloud_config.as_deref(), Some("lsc"));
     assert_eq!(account.bq_billing_table, None);
     assert_eq!(account.adc_credentials_path, None);
@@ -479,7 +482,10 @@ fn upsert_account_fixture_hashes_without_its_null_fields() {
     );
     const SHA256: &str = "828a7b7c3e3b4b4c5dcdb865dfe6a4e2e72c77f650c3eed68f29f8341e5f73c6";
     assert_eq!(envelope.request.canonical_request_hash().unwrap(), SHA256);
-    assert_eq!(envelope.human_auth.unwrap().canonical_request_sha256, SHA256);
+    assert_eq!(
+        envelope.human_auth.unwrap().canonical_request_sha256,
+        SHA256
+    );
     assert_eq!(envelope.request.tier(), IpcTier::HumanGated);
 }
 

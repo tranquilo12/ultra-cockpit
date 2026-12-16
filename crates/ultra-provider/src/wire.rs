@@ -231,9 +231,7 @@ pub(crate) fn create_outcome(
         Err(error) => return ambiguous(format!("HTTP {}: {error}", status.as_u16())),
     };
     if matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)
-        && let Some(reason) = rpc
-            .clone()
-            .filter(|s| NON_CREATING.contains(&s.as_str()))
+        && let Some(reason) = rpc.clone().filter(|s| NON_CREATING.contains(&s.as_str()))
     {
         return CreateOutcome::DefiniteNonCreatingRefusal {
             status: status.as_u16(),

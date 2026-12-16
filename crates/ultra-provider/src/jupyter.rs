@@ -550,9 +550,7 @@ impl Collector {
                 self.output.result = text("/content/data/text~1plain").map(str::to_string);
             }
             "error" => {
-                self.error = Some(exception_name(
-                    text("/content/ename").unwrap_or_default(),
-                ));
+                self.error = Some(exception_name(text("/content/ename").unwrap_or_default()));
             }
             "execute_reply" => {
                 self.reply_status = Some(text("/content/status").unwrap_or("error").to_string());

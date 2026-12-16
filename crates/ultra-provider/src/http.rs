@@ -109,9 +109,7 @@ async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, Provider
 pub(crate) fn rpc_status(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let status = value.pointer("/error/status").and_then(Value::as_str)?;
-    RPC_STATUSES
-        .contains(&status)
-        .then(|| status.to_string())
+    RPC_STATUSES.contains(&status).then(|| status.to_string())
 }
 
 /// A request to the Colaboratory public API. Only this surface gets the quota project.

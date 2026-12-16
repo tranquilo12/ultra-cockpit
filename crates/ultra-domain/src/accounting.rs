@@ -183,8 +183,8 @@ pub fn evaluate_g11_sample(sample: &G11Sample, planned_max_mcu_h: Option<MilliCu
         return G11Verdict::NotMeasurable;
     }
     let window_s = sample.window_s.max(sample.active_s);
-    let delta_rate = (u128::from(sample.delta_mcu.unsigned_abs()) * 3_600)
-        .div_ceil(u128::from(window_s));
+    let delta_rate =
+        (u128::from(sample.delta_mcu.unsigned_abs()) * 3_600).div_ceil(u128::from(window_s));
     let delta_rate = MilliCu(i64::try_from(delta_rate).unwrap_or(i64::MAX));
     if above_plan(delta_rate) {
         return G11Verdict::Exceeded(delta_rate);

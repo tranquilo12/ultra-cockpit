@@ -24,11 +24,11 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use ultra_contract::shm::{StatusShmCopy, StatusShmReader};
 use ultra_contract::{
-    AccountUpsertRequest, ApprovalKind, CalibrationApprovalRequest, ColabAuth, ColabCheck, ColabInventory, ColabStage,
-    GateStatus, HumanAuthProof, IpcEnvelope, IpcPayload, IpcRequest, IpcResponse, KillOutcome,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope, PublicIpcPayload, PublicIpcRequest,
-    PublicIpcResponse, RuntimeApprovalRequest, RuntimeConnectionView, RuntimeLeaseRequest,
-    SettlementRecordView, StopStage,
+    AccountUpsertRequest, ApprovalKind, CalibrationApprovalRequest, ColabAuth, ColabCheck,
+    ColabInventory, ColabStage, GateStatus, HumanAuthProof, IpcEnvelope, IpcPayload, IpcRequest,
+    IpcResponse, KillOutcome, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PublicIpcEnvelope,
+    PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeApprovalRequest,
+    RuntimeConnectionView, RuntimeLeaseRequest, SettlementRecordView, StopStage,
 };
 use ultra_control::ipc::serve_unix_ipc_with_verifier;
 use ultra_control::orchestrator::observe_profile;
@@ -1249,7 +1249,10 @@ async fn journey_h_the_menu_bar_app_changes_an_account_over_ipc_v4() {
     assert_eq!(after.alias, "LSC work");
     assert_eq!(after.short_code, "LSC");
     assert_eq!(after.colab_auth, ColabAuth::Adc);
-    assert_eq!(after.gcp_project_id.as_deref(), Some("synthetic-project-lsc"));
+    assert_eq!(
+        after.gcp_project_id.as_deref(),
+        Some("synthetic-project-lsc")
+    );
     assert_eq!(after.gcloud_config.as_deref(), Some(LSC));
     assert_eq!(after.bq_billing_table, None);
     assert_eq!(after.adc_credentials_path, None);

@@ -1910,7 +1910,11 @@ fn revoke_unused_calibration_in(
 }
 
 /// Start the settlement cooldown of an account again from `wall_s`.
-fn cooldown_start_in(tx: &Transaction<'_>, profile_id: &str, wall_s: i64) -> Result<(), StoreError> {
+fn cooldown_start_in(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    wall_s: i64,
+) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE account_ledger_state
          SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?2)

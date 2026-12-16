@@ -99,11 +99,13 @@ async fn secrets_stay_out_of_debug_output_and_trace_logs() {
     // Text of a reply or of a kernel never reaches an error or an outcome.
     let provisioner = ColabProvisioner::new(harness.config.clone()).unwrap();
     let mut remote = String::new();
-    for (status, rpc_status) in [(400, "INVALID_ARGUMENT"), (400, REMOTE_STATUS), (500, "INTERNAL")]
-    {
-        let body = format!(
-            r#"{{"error":{{"status":"{rpc_status}","message":"{REMOTE_MESSAGE}"}}}}"#
-        );
+    for (status, rpc_status) in [
+        (400, "INVALID_ARGUMENT"),
+        (400, REMOTE_STATUS),
+        (500, "INTERNAL"),
+    ] {
+        let body =
+            format!(r#"{{"error":{{"status":"{rpc_status}","message":"{REMOTE_MESSAGE}"}}}}"#);
         harness
             .sim
             .inject_once(Route::CreateRuntime, Fault::Reply { status, body });
@@ -152,13 +154,20 @@ async fn secrets_stay_out_of_debug_output_and_trace_logs() {
         )
         .await
         .unwrap_err();
-    remote.push_str(&format!("{operation:?}\n{read:?} {read}\n{kernel:?} {kernel}"));
+    remote.push_str(&format!(
+        "{operation:?}\n{read:?} {read}\n{kernel:?} {kernel}"
+    ));
     for text in [REMOTE_MESSAGE, REMOTE_STATUS, REMOTE_EXCEPTION] {
         assert!(!remote.contains(text), "{text} is in: {remote}");
     }
-    assert!(remote.contains("INVALID_ARGUMENT"), "known names stay: {remote}");
+    assert!(
+        remote.contains("INVALID_ARGUMENT"),
+        "known names stay: {remote}"
+    );
     assert!(remote.contains("an unlisted exception"), "{remote}");
-    harness.sim.set_kernel_script(KernelScript::Raise("OSError"));
+    harness
+        .sim
+        .set_kernel_script(KernelScript::Raise("OSError"));
 
     // Errors on the paths that hold a secret.
     harness.sim.set_proxy_token_expired(true);

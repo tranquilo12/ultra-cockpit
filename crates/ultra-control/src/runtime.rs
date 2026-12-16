@@ -1025,7 +1025,12 @@ impl DaemonHandle {
     }
 
     pub(crate) fn take_new_stops(&self) -> HashSet<String> {
-        std::mem::take(&mut self.new_stops.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(
+            &mut self
+                .new_stops
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// A handle for a proxy session. It does not keep the proxies alive, so they stop when the
