@@ -1175,7 +1175,8 @@ impl LedgerWriter {
         let mut rate = 0i64;
         {
             let mut stmt = tx.prepare_cached(
-                "SELECT lease_id, lane, state, rate_max_mcu_h FROM leases
+                "SELECT lease_id, lane, state, rate_max_mcu_h, image_changed_wall_s IS NOT NULL
+                 FROM leases
                  WHERE state IN ('RESERVED','STARTING','ACTIVE','STOP_REQUESTED','UNKNOWN') ORDER BY lane",
             )?;
             let mut rows = stmt.query([])?;
@@ -1184,7 +1185,10 @@ impl LedgerWriter {
                 let state: String = row.get(2)?;
                 rate += row.get::<_, i64>(3)?;
                 previous.push(format!("{lane} {state}"));
-                if matches!(state.as_str(), "STARTING" | "ACTIVE" | "STOP_REQUESTED") {
+                // A lease that waits for a new G4 is `UNKNOWN`, but its runtime ran up to now.
+                if matches!(state.as_str(), "STARTING" | "ACTIVE" | "STOP_REQUESTED")
+                    || row.get::<_, bool>(4)?
+                {
                     affected.push(row.get::<_, String>(0)?);
                 }
             }
@@ -1203,7 +1207,8 @@ impl LedgerWriter {
 
         for lid in &affected {
             tx.execute(
-                "UPDATE leases SET state = 'UNKNOWN' WHERE lease_id = ?1",
+                "UPDATE leases SET state = 'UNKNOWN', image_changed_wall_s = NULL
+                 WHERE lease_id = ?1",
                 params![lid],
             )?;
             enqueue_effect(

@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use common::{Harness, PROFILE, T0};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use ultra_contract::{GateStatus, PublicIpcPayload, PublicIpcRequest, RuntimeConnectionView};
 use ultra_control::runtime::DaemonHandle;
 use ultra_domain::{AdmissionPolicy, LeaseState};
 use ultra_engine::CockpitEngine;
-use ultra_provider::simulator::{Fault, KernelScript, PROXY_TOKEN, Route};
+use ultra_provider::simulator::{Fault, G4_PASS_REPORT, KernelScript, PROXY_TOKEN, Route};
 use ultra_provider::{ProviderError, ProxyWebSocket, ProxyWsMessage};
 use ultra_store::{
     GATE_POLICY_REV, GateEvidenceRecord, LedgerKind, LedgerWriter, OpenMode, TrustedGateSource,
@@ -775,4 +777,72 @@ async fn another_image_closes_the_session_although_the_next_read_fails() {
         assert!(open_error(&socket_url(&view, &kernel)).await.is_some());
         assert_eq!(proxied(&harness), before, "{version:?}");
     }
+}
+
+/// A request on this session whose body does not end.
+async fn pending_upload(view: &RuntimeConnectionView) -> TcpStream {
+    let rest = view.loopback_url.strip_prefix("http://").unwrap();
+    let (address, path) = rest.split_once('/').unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST /{path}/api/kernels HTTP/1.1\r\nHost: {address}\r\nContent-Length: 100\r\n\r\n{{"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// The status line of the reply.
+async fn status_line(mut stream: TcpStream) -> String {
+    let mut reply = [0; 64];
+    let read = timeout(LIMIT, stream.read(&mut reply))
+        .await
+        .expect("no reply")
+        .unwrap();
+    let text = String::from_utf8_lossy(&reply[..read]).into_owned();
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn an_image_change_closes_every_session_of_the_lease_until_a_new_g4() {
+    let (harness, lease) = active("unused").await;
+    // Each request of a token with 60 s left reads the connection data again.
+    harness.sim.set_proxy_expire_wall_s(harness.now() + 60);
+    let first = connect(&harness, &lease).await;
+    let second = connect(&harness, &lease).await;
+    let mut sockets = Vec::new();
+    for view in [&first, &second] {
+        let kernel = create_kernel(view).await;
+        let mut socket = open(view, &kernel).await;
+        execute(&mut socket, "print(1)").await;
+        sockets.push(socket);
+    }
+    let uploads = [pending_upload(&first).await, pending_upload(&second).await];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Only the first session asks the provider and so sees the other image.
+    harness.sim.set_image_version("sim-image-2");
+    assert_eq!(post(&kernels(&first)).await.unwrap(), 403);
+
+    for socket in &mut sockets {
+        assert_closed(socket).await;
+    }
+    for upload in uploads {
+        assert_eq!(status_line(upload).await, "HTTP/1.1 403 Forbidden");
+    }
+    for view in [&first, &second] {
+        assert_shut(&kernels(view)).await;
+        assert_listener_gone(&kernels(view)).await;
+    }
+    assert_eq!(harness.state(&lease), Some(LeaseState::Unknown));
+    assert_connect_refused(&harness, &lease).await;
+
+    // A G4 of the new image makes the lease attachable again.
+    harness
+        .sim
+        .set_kernel_script(KernelScript::Report(G4_PASS_REPORT.into()));
+    let probes = harness.sim.executed_code().len();
+    harness.orchestrator().step().await;
+    assert_eq!(harness.sim.executed_code().len(), probes + 1);
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    connect(&harness, &lease).await;
 }

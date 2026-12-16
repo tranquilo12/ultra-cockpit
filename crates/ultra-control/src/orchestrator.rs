@@ -28,8 +28,8 @@ use ultra_provider::{
 };
 use ultra_store::{
     AuditSeverity, CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord,
-    ObservedRuntime, ProviderOpKind, ProviderOpState, ProviderOperationRecord, RuntimeLeaseRecord,
-    TrustedGateSource, VerifiedColabReading, evidence_hash, lease_gate_detail,
+    ObservedRuntime, ProfileReconcile, ProviderOpKind, ProviderOpState, ProviderOperationRecord,
+    RuntimeLeaseRecord, TrustedGateSource, VerifiedColabReading, evidence_hash, lease_gate_detail,
 };
 use uuid::Uuid;
 
@@ -284,7 +284,8 @@ fn check_from(auth: ColabAuth, wall_s: i64, account: &AccountCheck) -> ColabChec
 }
 
 /// Read one account through the provider and record the result: the check, the hardware
-/// eligibility, runtimes that no lease asked for and removed runtimes that appeared again.
+/// eligibility, runtimes that no lease asked for and removed runtimes that appeared again. All of
+/// it commits together. Reads of one profile run one after another.
 ///
 /// A failed read is recorded as a failed check. The scheduled account check also uses this, so
 /// it runs with and without an open lease.
@@ -292,6 +293,7 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
     let provider = daemon
         .provider()
         .ok_or_else(|| "Provider access is disabled.".to_string())?;
+    let _turn = daemon.observation_turn(profile_id).await;
     let account = daemon
         .account(profile_id)
         .await
@@ -299,8 +301,8 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
     let session = provider
         .session(&account, account.verified_subject_id.as_deref())
         .await;
-    // A removal that is confirmed after this time can be newer than the inventory.
-    let read_started_wall_s = daemon.now().wall_s;
+    // A removal that is confirmed after this count can be newer than the inventory.
+    let read_removal_seq = daemon.removal_seq().await;
     let read = match &session {
         Ok(session) => match provider.observer.check_account(session).await {
             Ok(read) => Ok(read),
@@ -325,44 +327,30 @@ pub async fn observe_profile(daemon: &DaemonHandle, profile_id: &str) -> Result<
         },
     };
     let failure = check.issue;
-    if !daemon.record_colab_for_profile(profile_id, check).await {
-        return Err("The account check could not be saved.".into());
-    }
-    if let Ok(read) = read {
-        let specs: Option<Vec<(HardwareSpecKey, bool)>> = read
+    let reconcile = read.ok().map(|read| ProfileReconcile {
+        verified_subject_id: read.verified_subject_id,
+        specs: read
             .runtime_specs
             .ok()
-            .map(|specs| specs.into_iter().map(|s| (s.key, s.eligible)).collect());
-        let runtimes = read.runtime_inventory.unwrap_or_default();
-        let (profile, subject) = (profile_id.to_string(), read.verified_subject_id);
-        daemon
-            .ledger(move |writer| {
-                if let Some(specs) = specs {
-                    writer.upsert_hardware_eligibility(&specs, wall_s)?;
-                }
-                let mut reappeared = false;
-                for runtime in &runtimes {
-                    if let Some(id) = runtime.name.strip_prefix("runtimes/") {
-                        reappeared |= writer.record_unowned_runtime(
-                            &profile,
-                            &subject,
-                            id,
-                            &runtime.spec.canonical_key(),
-                            read_started_wall_s,
-                            wall_s,
-                        )?;
-                    }
-                }
-                Ok(reappeared)
+            .map(|specs| specs.into_iter().map(|s| (s.key, s.eligible)).collect()),
+        runtimes: read
+            .runtime_inventory
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|runtime| {
+                let id = runtime.name.strip_prefix("runtimes/")?;
+                Some((id.to_string(), runtime.spec.canonical_key()))
             })
-            .await
-            .map_err(|error| error.to_string())
-            .map(|reappeared| {
-                if reappeared {
-                    warn!(profile_id, "a removed runtime appeared again; deleting it");
-                    daemon.stop_notifier().notify_one();
-                }
-            })?;
+            .collect(),
+        read_removal_seq,
+    });
+    let reappeared = daemon
+        .record_observation(profile_id, check, reconcile)
+        .await
+        .ok_or_else(|| "The account check could not be saved.".to_string())?;
+    if reappeared {
+        warn!(profile_id, "a removed runtime appeared again; deleting it");
+        daemon.stop_notifier().notify_one();
     }
     match failure {
         None => Ok(()),
@@ -453,52 +441,83 @@ pub(crate) struct Evidence {
     pub summary: String,
 }
 
+/// One gate result of a lease with all that the ledger stores beside it.
+pub(crate) struct LeaseGateRow {
+    evidence: Evidence,
+    profile_id: String,
+    hardware_key: String,
+    verified_subject_id: String,
+    detail: String,
+    hash: String,
+    wall_s: i64,
+}
+
+impl LeaseGateRow {
+    /// `None` for a lease without a verified subject, which no gate result can name.
+    fn new(lease: &RuntimeLeaseRecord, evidence: Evidence, wall_s: i64) -> Option<Self> {
+        let subject = lease.verified_subject_id.clone()?;
+        let hash = evidence_hash(&[
+            evidence.gate_id,
+            evidence.status.as_str(),
+            &subject,
+            &lease.hardware_key,
+            evidence.image_version.as_deref().unwrap_or(""),
+            &lease.lease_id,
+            &evidence.summary,
+        ]);
+        Some(Self {
+            evidence,
+            profile_id: lease.profile_id.clone(),
+            hardware_key: lease.hardware_key.clone(),
+            verified_subject_id: subject,
+            detail: lease_gate_detail(&lease.lease_id),
+            hash,
+            wall_s,
+        })
+    }
+
+    pub(crate) fn record(&self) -> GateEvidenceRecord<'_> {
+        GateEvidenceRecord {
+            profile_id: &self.profile_id,
+            gate_id: self.evidence.gate_id,
+            status: self.evidence.status,
+            tail_s_unlocked: None,
+            evidence_summary: &self.evidence.summary,
+            detail: &self.detail,
+            verified_wall_s: self.wall_s,
+            verified_subject_id: &self.verified_subject_id,
+            hardware_key: Some(&self.hardware_key),
+            image_version: self.evidence.image_version.as_deref(),
+            policy_rev: GATE_POLICY_REV,
+            expires_wall_s: Some(self.wall_s + self.evidence.valid_s),
+            evidence_hash: &self.hash,
+            source: self.evidence.source,
+        }
+    }
+}
+
 pub(crate) async fn record_gate(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
     evidence: Evidence,
 ) -> bool {
-    let Some(subject) = lease.verified_subject_id.clone() else {
+    let gate_id = evidence.gate_id;
+    let Some(row) = LeaseGateRow::new(lease, evidence, daemon.now().wall_s) else {
         return false;
     };
-    let now = daemon.now().wall_s;
-    let (profile, hardware, lease_id) = (
-        lease.profile_id.clone(),
-        lease.hardware_key.clone(),
-        lease.lease_id.clone(),
-    );
-    let result = daemon
-        .ledger(move |writer| {
-            let hash = evidence_hash(&[
-                evidence.gate_id,
-                evidence.status.as_str(),
-                &subject,
-                &hardware,
-                evidence.image_version.as_deref().unwrap_or(""),
-                &lease_id,
-                &evidence.summary,
-            ]);
-            writer.record_gate_evidence_v6(&GateEvidenceRecord {
-                profile_id: &profile,
-                gate_id: evidence.gate_id,
-                status: evidence.status,
-                tail_s_unlocked: None,
-                evidence_summary: &evidence.summary,
-                detail: &lease_gate_detail(&lease_id),
-                verified_wall_s: now,
-                verified_subject_id: &subject,
-                hardware_key: Some(&hardware),
-                image_version: evidence.image_version.as_deref(),
-                policy_rev: GATE_POLICY_REV,
-                expires_wall_s: Some(now + evidence.valid_s),
-                evidence_hash: &hash,
-                source: evidence.source,
-            })
-        })
-        .await;
-    result
-        .inspect_err(|error| warn!(gate = evidence.gate_id, %error, "gate evidence not saved"))
+    daemon
+        .ledger(move |writer| writer.record_gate_evidence_v6(&row.record()))
+        .await
+        .inspect_err(|error| warn!(gate = gate_id, %error, "gate evidence not saved"))
         .is_ok()
+}
+
+/// What a G11 failure says about a rate above the plan of the lease.
+fn exceeded_summary(lease: &RuntimeLeaseRecord, rate: MilliCu) -> String {
+    format!(
+        "burned {} mCU/h, above the planned {} mCU/h",
+        rate.0, lease.rate_max_mcu_h.0
+    )
 }
 
 fn gate_source(lease: &RuntimeLeaseRecord) -> TrustedGateSource {
@@ -559,13 +578,7 @@ pub(crate) async fn record_g11(
             );
             (GateStatus::Pass, summary)
         }
-        G11Verdict::Exceeded(rate) => (
-            GateStatus::Fail,
-            format!(
-                "burned {} mCU/h, above the planned {} mCU/h",
-                rate.0, lease.rate_max_mcu_h.0
-            ),
-        ),
+        G11Verdict::Exceeded(rate) => (GateStatus::Fail, exceeded_summary(lease, rate)),
         G11Verdict::Inconclusive => {
             // A purchase of units during a lease proves nothing against an earlier pass.
             if holds_current_g11_pass(daemon, lease).await {
@@ -684,8 +697,11 @@ impl Orchestrator {
             }
         }
         for lease in leases.iter().filter(|l| is_managed(l)) {
+            // An earlier lane of this step can have stopped this one, so read it again.
+            let Some(mut lease) = self.lease(&lease.lease_id).await else {
+                continue;
+            };
             // One step can take a new lease from reserved to active.
-            let mut lease = lease.clone();
             for _ in 0..4 {
                 if !self.advance(&lease).await {
                     break;
@@ -761,6 +777,36 @@ impl Orchestrator {
                 format!("orchestrator:{}", lease.lease_id),
                 vec![lease.lease_id.clone()],
                 reason.to_string(),
+            )
+            .await
+            .inspect_err(|error| warn!(%error, "stop not recorded"))
+            .is_ok()
+    }
+
+    /// Stop a lease that burns above its rate, and record that G11 failure in the same
+    /// transaction: a shutdown cannot keep one without the other.
+    async fn stop_for_rate(&self, lease: &RuntimeLeaseRecord, rate: MilliCu, reason: &str) -> bool {
+        let Some(failure) = LeaseGateRow::new(
+            lease,
+            Evidence {
+                gate_id: "G11",
+                status: GateStatus::Fail,
+                source: gate_source(lease),
+                image_version: lease.image_version.clone(),
+                valid_s: G11_VALID_S,
+                summary: exceeded_summary(lease, rate),
+            },
+            self.daemon.now().wall_s,
+        ) else {
+            return self.stop(lease, reason).await;
+        };
+        warn!(lease_id = %lease.lease_id, reason, "stopping the runtime");
+        self.daemon
+            .stop_leases_with_gate_failure(
+                format!("runaway:{}", lease.lease_id),
+                vec![lease.lease_id.clone()],
+                reason.to_string(),
+                failure,
             )
             .await
             .inspect_err(|error| warn!(%error, "stop not recorded"))
@@ -915,6 +961,7 @@ impl Orchestrator {
             }
             return false;
         }
+        let read_removal_seq = self.daemon.removal_seq().await;
         let outcome = provider.provisioner.create_runtime(session, &request).await;
         let ambiguous = |http_status| CreateResolution::Ambiguous { http_status };
         match outcome {
@@ -959,7 +1006,8 @@ impl Orchestrator {
                 let resolution = CreateResolution::Accepted {
                     operation_name: None,
                 };
-                self.resolve(lease, resolution).await && self.observed(lease, runtime).await
+                self.resolve(lease, resolution).await
+                    && self.observed(lease, runtime, read_removal_seq).await
             }
         }
     }
@@ -973,8 +1021,13 @@ impl Orchestrator {
             .is_ok()
     }
 
-    async fn observed(&self, lease: &RuntimeLeaseRecord, runtime: RuntimeResource) -> bool {
-        record_sighting(&self.daemon, lease, runtime).await
+    async fn observed(
+        &self,
+        lease: &RuntimeLeaseRecord,
+        runtime: RuntimeResource,
+        read_removal_seq: i64,
+    ) -> bool {
+        record_sighting(&self.daemon, lease, runtime, read_removal_seq).await
     }
 
     /// The create left the Mac and no runtime was seen yet.
@@ -989,9 +1042,10 @@ impl Orchestrator {
         let Some(session) = self.session_for(lease).await else {
             return false;
         };
+        let read_removal_seq = self.daemon.removal_seq().await;
         let sighting = sight(&provider, &session, &name).await;
         if let Sighting::Present(runtime) = sighting {
-            return self.observed(lease, runtime).await;
+            return self.observed(lease, runtime, read_removal_seq).await;
         }
         let now = self.daemon.now().wall_s;
         let quiet = now - create.updated_wall_s >= ultra_store::OPERATOR_QUIET_PERIOD_S;
@@ -1003,7 +1057,7 @@ impl Orchestrator {
                     .await
                 {
                     Ok(OperationState::Succeeded(Some(runtime))) => {
-                        return self.observed(lease, runtime).await;
+                        return self.observed(lease, runtime, read_removal_seq).await;
                     }
                     Ok(OperationState::Failed { code }) => {
                         warn!(code, "the create operation failed");
@@ -1022,7 +1076,10 @@ impl Orchestrator {
                         self.stop(lease, "the provider had no capacity").await;
                         return false;
                     }
-                    Ok(_) | Err(_) => {}
+                    // The provider still works on the create, so its result is not unknown,
+                    // however long it takes. The deadline of the lease still applies.
+                    Ok(OperationState::Pending) => return false,
+                    Ok(OperationState::Succeeded(None)) | Err(_) => {}
                 }
             }
             // An accepted create that shows nothing for a long time needs the same proof of
@@ -1183,17 +1240,31 @@ impl Orchestrator {
             .collect()
     }
 
-    /// True if a reading since the first sighting shows a second runtime, or a rate above the
-    /// cap that the calibration reserved for.
-    async fn runs_away(&self, lease: &RuntimeLeaseRecord, from: i64, now: i64) -> bool {
-        let Some(subject) = lease.verified_subject_id.clone() else {
-            return false;
-        };
+    /// What shows that a calibration runs away since its first sighting. `Some(Some(rate))` is a
+    /// rate above the cap with no other runtime, so it belongs to this lease. `Some(None)` is a
+    /// second runtime.
+    async fn runaway(
+        &self,
+        lease: &RuntimeLeaseRecord,
+        from: i64,
+        now: i64,
+    ) -> Option<Option<MilliCu>> {
+        let subject = lease.verified_subject_id.clone()?;
         let (profile, cap) = (lease.profile_id.clone(), lease.rate_max_mcu_h);
-        self.daemon
+        let readings = self
+            .daemon
             .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
             .await
-            .is_ok_and(|readings| readings.iter().any(|r| is_shared(r) || r.rate_mcu_h > cap))
+            .ok()?;
+        let above = readings
+            .iter()
+            .filter(|r| !is_shared(r) && r.rate_mcu_h > cap)
+            .map(|r| r.rate_mcu_h)
+            .max();
+        if above.is_some() {
+            return Some(above);
+        }
+        readings.iter().any(is_shared).then_some(None)
     }
 
     /// End a calibration as soon as its sample shows the burn rate, or at once if it runs away.
@@ -1202,8 +1273,14 @@ impl Orchestrator {
             return false;
         };
         let now = self.daemon.now().wall_s;
-        if self.runs_away(lease, from, now).await {
-            return self.stop(lease, "the calibration runs away").await;
+        match self.runaway(lease, from, now).await {
+            Some(Some(rate)) => {
+                return self
+                    .stop_for_rate(lease, rate, "the calibration runs away")
+                    .await;
+            }
+            Some(None) => return self.stop(lease, "the calibration runs away").await,
+            None => {}
         }
         if now - from < CALIBRATION_SAMPLE_S || !self.other_leases(lease).await.is_empty() {
             return false;
@@ -1230,42 +1307,60 @@ impl Orchestrator {
     /// Stop a production runtime that burns faster than the rate that its lease reserved for.
     async fn watch_burn(&mut self, lease: &RuntimeLeaseRecord) -> bool {
         let others = self.other_leases(lease).await;
+        // Only a runtime that was seen and is not released adds to the live rate. A lease that
+        // has none does not widen the limit of this one.
         let running: Vec<&RuntimeLeaseRecord> = others
             .iter()
             .filter(|other| {
-                !matches!(
-                    other.state,
-                    LeaseState::ReleaseConfirmed | LeaseState::Settling
-                )
+                other.runtime_id.is_some()
+                    && !matches!(
+                        other.state,
+                        LeaseState::ReleaseConfirmed
+                            | LeaseState::Settling
+                            | LeaseState::Released
+                            | LeaseState::Voided
+                    )
             })
             .collect();
-        // Another runtime adds to the live rate, so no rate then belongs to this lease alone.
-        if !running.is_empty() {
+        // With a second runtime in the reading, no rate belongs to this lease alone.
+        if !running.is_empty() && !self.reads_one_runtime(lease).await {
             return self.watch_shared_burn(lease, &running).await;
         }
         let now = self.daemon.now().wall_s;
         let Some(mut sample) = measure_burn(&self.daemon, lease, now).await else {
             return false;
         };
-        // A settling lease has no runtime, but its late charges still move the balance. Only
-        // the live rate counts then.
+        // Another open lease can have late charges, or a runtime that nothing saw yet. Its use
+        // moves the balance too, so only the live rate counts then.
         if !others.is_empty() {
             sample.delta_mcu = 0;
         }
-        let verdict = g11_verdict(lease, &sample);
-        if !matches!(verdict, G11Verdict::Exceeded(_)) {
+        let G11Verdict::Exceeded(rate) = g11_verdict(lease, &sample) else {
             return false;
-        }
-        // Stop first: the record of the failure must not delay it.
-        let stopped = self
-            .stop(lease, "the runtime burns faster than its plan")
-            .await;
-        record_g11(&self.daemon, lease, &sample, verdict, None).await;
-        stopped
+        };
+        self.stop_for_rate(lease, rate, "the runtime burns faster than its plan")
+            .await
+    }
+
+    /// True if the newest reading since the first sighting of this lease shows at most one
+    /// runtime.
+    async fn reads_one_runtime(&self, lease: &RuntimeLeaseRecord) -> bool {
+        let (Some(from), Some(subject)) = (
+            lease.runtime_first_seen_wall_s,
+            lease.verified_subject_id.clone(),
+        ) else {
+            return false;
+        };
+        let (profile, now) = (lease.profile_id.clone(), self.daemon.now().wall_s);
+        self.daemon
+            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .await
+            .is_ok_and(|readings| readings.last().is_some_and(|r| !is_shared(r)))
     }
 
     /// With other runtimes of Cockpit on the account, only the sum of the planned rates is a
-    /// limit. A reading that shows more runtimes than the open leases proves nothing.
+    /// limit, and above it each of those leases stops. A reading that shows more runtimes than
+    /// the sighted leases proves nothing.
     async fn watch_shared_burn(
         &self,
         lease: &RuntimeLeaseRecord,
@@ -1293,13 +1388,26 @@ impl Orchestrator {
                         && r.rate_mcu_h.0 > planned
                 })
             });
-        above
-            && self
-                .stop(
-                    lease,
-                    "the runtimes of this account burn faster than their plans",
-                )
-                .await
+        if !above {
+            return false;
+        }
+        let mut ids: Vec<String> = std::iter::once(lease)
+            .chain(running.iter().copied())
+            .filter(|l| l.stop_requested_wall_s.is_none())
+            .map(|l| l.lease_id.clone())
+            .collect();
+        ids.sort_unstable();
+        let reason = "the runtimes of this account burn faster than their plans";
+        warn!(lease_ids = ?ids, reason, "stopping the runtimes");
+        self.daemon
+            .stop_leases(
+                format!("shared-burn:{}", ids.join("+")),
+                ids,
+                reason.to_string(),
+            )
+            .await
+            .inspect_err(|error| warn!(%error, "stop not recorded"))
+            .is_ok()
     }
 
     /// A sleep or restart hid the runtime. Read it again before anything else.
@@ -1310,26 +1418,39 @@ impl Orchestrator {
         let Some(session) = self.session_for(lease).await else {
             return false;
         };
+        let read_removal_seq = self.daemon.removal_seq().await;
         match sight(&provider, &session, &name).await {
             Sighting::Unknown => false,
             // The stop path proves the absence and starts the settlement.
             Sighting::Absent => self.stop(lease, "the runtime is gone").await,
-            Sighting::Present(_) if lease.sleep_policy == SleepPolicy::StopOnSleep => {
+            // An image change is no sleep: only a new G4 is missing.
+            Sighting::Present(_)
+                if lease.sleep_policy == SleepPolicy::StopOnSleep && !lease.image_changed =>
+            {
                 self.stop(lease, "the Mac slept and this lease stops on sleep")
                     .await
             }
-            Sighting::Present(runtime) => self.resume(lease, runtime).await,
+            Sighting::Present(runtime) => self.resume(lease, runtime, read_removal_seq).await,
         }
     }
 
     /// Take a runtime that kept running over a sleep back into use. It becomes active only with
     /// a G4 pass of this lease for the image that it has now; else G4 runs first.
-    async fn resume(&mut self, lease: &RuntimeLeaseRecord, runtime: RuntimeResource) -> bool {
+    async fn resume(
+        &mut self,
+        lease: &RuntimeLeaseRecord,
+        runtime: RuntimeResource,
+        read_removal_seq: i64,
+    ) -> bool {
         let wrong_device = runtime.spec.canonical_key() != lease.hardware_key;
-        // Only the image that runs now counts. Without it, G4 runs again.
-        let image = runtime.version.clone().filter(|v| !v.is_empty());
+        // Only the image that runs now counts. Without it, or after an image change, G4 runs
+        // again.
+        let image = runtime
+            .version
+            .clone()
+            .filter(|v| !v.is_empty() && !lease.image_changed);
         // This stops a runtime with other hardware.
-        if !record_sighting(&self.daemon, lease, runtime).await || wrong_device {
+        if !record_sighting(&self.daemon, lease, runtime, read_removal_seq).await || wrong_device {
             return false;
         }
         let Some(lease) = self.lease(&lease.lease_id).await else {
@@ -1356,10 +1477,14 @@ impl Orchestrator {
 
 /// Bind a sighted runtime to its lease. A runtime with other hardware than the lease asked for is
 /// stopped at once.
+///
+/// Read `read_removal_seq` before the request that showed the runtime. False also for an answer
+/// that is older than the removal of the runtime.
 pub(crate) async fn record_sighting(
     daemon: &DaemonHandle,
     lease: &RuntimeLeaseRecord,
     runtime: RuntimeResource,
+    read_removal_seq: i64,
 ) -> bool {
     let Some(runtime_id) = runtime.name.strip_prefix("runtimes/") else {
         return false;
@@ -1369,14 +1494,34 @@ pub(crate) async fn record_sighting(
         hardware_key: runtime.spec.canonical_key(),
         image_version: runtime.version,
         wall_s: daemon.now().wall_s,
+        read_removal_seq,
     };
     let wrong_device = observed.hardware_key != lease.hardware_key;
     let id = lease.lease_id.clone();
     let saved = daemon
-        .ledger(move |writer| writer.record_runtime_observed(&id, &observed))
+        .ledger(move |writer| {
+            let applied = writer.record_runtime_observed(&id, &observed)?;
+            let state = writer.runtime_lease(&id)?.state;
+            let ended = matches!(
+                state,
+                LeaseState::ReleaseConfirmed
+                    | LeaseState::Settling
+                    | LeaseState::Released
+                    | LeaseState::Voided
+            );
+            Ok((applied, applied && ended))
+        })
         .await
-        .inspect_err(|error| warn!(%error, "sighting not saved"))
-        .is_ok();
+        .inspect_err(|error| warn!(%error, "sighting not saved"));
+    if let Ok((false, _)) = saved {
+        info!(lease_id = %lease.lease_id, "a sighting from before the removal is discarded");
+        return false;
+    }
+    if let Ok((_, true)) = saved {
+        warn!(lease_id = %lease.lease_id, "a removed runtime appeared again; deleting it");
+        daemon.stop_notifier().notify_one();
+    }
+    let saved = saved.is_ok();
     if wrong_device && lease.stop_requested_wall_s.is_none() {
         warn!(lease_id = %lease.lease_id, "the runtime has other hardware; stopping it");
         if let Err(error) = daemon

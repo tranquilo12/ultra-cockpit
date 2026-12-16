@@ -12,6 +12,10 @@ ALTER TABLE ledger_state ADD COLUMN ledger_kind TEXT NOT NULL DEFAULT 'productio
     CHECK(ledger_kind IN ('production', 'simulation'));
 ALTER TABLE ledger_state ADD COLUMN cap_scope TEXT NOT NULL DEFAULT 'GLOBAL'
     CHECK(cap_scope IN ('GLOBAL', 'PER_VERIFIED_SUBJECT'));
+-- Counts each confirmed removal. A provider answer carries the count from before its request,
+-- so an answer that is older than a removal is known without the wall clock.
+ALTER TABLE ledger_state ADD COLUMN removal_seq INTEGER NOT NULL DEFAULT 0
+    CHECK(removal_seq >= 0);
 
 -- The ledger kind selects the simulation-only write paths, so it never changes.
 CREATE TRIGGER ledger_state_kind_immutable
@@ -48,6 +52,23 @@ CREATE TRIGGER hardware_catalog_no_delete
 BEFORE DELETE ON hardware_catalog
 BEGIN
     SELECT RAISE(ABORT, 'DELETE forbidden on hardware_catalog');
+END;
+
+-- What each Google account of each profile can start. `hardware_catalog` holds what the
+-- hardware is; this table holds who can use it.
+CREATE TABLE account_hardware_eligibility (
+    profile_id TEXT NOT NULL REFERENCES accounts(profile_id),
+    verified_subject_id TEXT NOT NULL CHECK(length(verified_subject_id) = 64),
+    hardware_key TEXT NOT NULL REFERENCES hardware_catalog(hardware_key),
+    eligible INTEGER NOT NULL CHECK(eligible IN (0, 1)),
+    updated_wall_s INTEGER NOT NULL CHECK(updated_wall_s >= 0),
+    PRIMARY KEY (profile_id, verified_subject_id, hardware_key)
+) STRICT;
+
+CREATE TRIGGER account_hardware_eligibility_no_delete
+BEFORE DELETE ON account_hardware_eligibility
+BEGIN
+    SELECT RAISE(ABORT, 'DELETE forbidden on account_hardware_eligibility');
 END;
 
 CREATE TABLE approvals (
@@ -156,6 +177,10 @@ CREATE TABLE leases_v6 (
     runtime_id TEXT,
     image_version TEXT,
     quarantined INTEGER NOT NULL DEFAULT 0 CHECK(quarantined IN (0, 1)),
+    -- `ledger_state.removal_seq` of the last confirmed removal of this lease.
+    last_removal_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_removal_seq >= 0),
+    -- Set while the runtime shows another image than the one that passed G4. It needs a new G4.
+    image_changed_wall_s INTEGER,
     -- The lane and the hardware name the same kind of device. `substr` and not `LIKE`: `LIKE`
     -- reads `_` as a wildcard and ignores case.
     CHECK(
@@ -340,7 +365,9 @@ CREATE TABLE runtimes (
     first_seen_wall_s INTEGER NOT NULL CHECK(first_seen_wall_s >= 0),
     last_seen_wall_s INTEGER NOT NULL CHECK(last_seen_wall_s >= 0),
     absent_confirmations INTEGER NOT NULL DEFAULT 0 CHECK(absent_confirmations >= 0),
-    last_absent_check_wall_s INTEGER
+    last_absent_check_wall_s INTEGER,
+    -- `ledger_state.removal_seq` of the last confirmed removal of this runtime.
+    last_removal_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_removal_seq >= 0)
 ) STRICT;
 
 CREATE TRIGGER runtimes_no_delete

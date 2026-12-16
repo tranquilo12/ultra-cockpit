@@ -1522,6 +1522,7 @@ fn a_connection_is_loopback_only_and_needs_an_active_lease() {
             hardware_key: HardwareSpecKey::from_accelerator(Accelerator::L4Ada).canonical_key(),
             image_version: Some("image-1".into()),
             wall_s: T0 + 3,
+            read_removal_seq: 0,
         },
     )
     .unwrap();
@@ -1548,6 +1549,7 @@ fn deleted() -> (LedgerWriter, i64) {
             hardware_key: L4.into(),
             image_version: Some("image-1".into()),
             wall_s: T0 + 2,
+            read_removal_seq: 0,
         },
     )
     .unwrap();
@@ -1620,32 +1622,33 @@ fn lists_again(
     w: &mut LedgerWriter,
     profile: &str,
     who: char,
-    read_started_wall_s: i64,
+    read_removal_seq: i64,
     wall_s: i64,
 ) -> bool {
-    w.record_unowned_runtime(
-        profile,
-        &subject(who),
-        "rt-1",
-        L4,
-        read_started_wall_s,
-        wall_s,
-    )
-    .unwrap()
+    w.record_unowned_runtime(profile, &subject(who), "rt-1", L4, read_removal_seq, wall_s)
+        .unwrap()
 }
 
 #[test]
 fn each_appearance_of_a_removed_runtime_queues_its_own_delete() {
     let mut w = released();
-    assert!(lists_again(&mut w, "per", 'a', T0 + 11, T0 + 20));
-    assert!(!lists_again(&mut w, "per", 'a', T0 + 11, T0 + 20), "queued");
+    let after_release = w.current_removal_seq().unwrap();
+    // A read from before the release can hold the old list.
+    assert!(!lists_again(&mut w, "per", 'a', after_release - 1, T0 + 20));
+    assert!(lists_again(&mut w, "per", 'a', after_release, T0 + 20));
+    assert!(
+        !lists_again(&mut w, "per", 'a', after_release, T0 + 20),
+        "queued"
+    );
     let first = w.pending_stop_effects().unwrap()[0].outbox_id;
     w.confirm_reappeared_removal(first, T0 + 20).unwrap();
+    let after_removal = w.current_removal_seq().unwrap();
+    assert_eq!(after_removal, after_release + 1);
 
-    // A read that started at or before the removal can hold the old list.
-    assert!(!lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+    // A read that started before the removal can hold the old list, however late its answer.
+    assert!(!lists_again(&mut w, "per", 'a', after_release, T0 + 500));
     // The record of the second appearance has the same second as the first one.
-    assert!(lists_again(&mut w, "per", 'a', T0 + 21, T0 + 20));
+    assert!(lists_again(&mut w, "per", 'a', after_removal, T0 + 20));
     let second = w.pending_stop_effects().unwrap();
     assert_eq!(second.len(), 1);
     assert_ne!(second[0].outbox_id, first);
@@ -1661,20 +1664,22 @@ fn each_appearance_of_a_removed_runtime_queues_its_own_delete() {
 #[test]
 fn a_runtime_id_of_another_profile_or_account_is_not_a_reappearance() {
     let mut w = released();
+    let read = w.current_removal_seq().unwrap();
     for (profile, who) in [("lsc", 'b'), ("per", 'b'), ("lsc", 'a')] {
         assert!(
-            !lists_again(&mut w, profile, who, T0 + 20, T0 + 20),
+            !lists_again(&mut w, profile, who, read, T0 + 20),
             "{profile} {who}"
         );
     }
     assert!(w.pending_stop_effects().unwrap().is_empty());
-    assert!(lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+    assert!(lists_again(&mut w, "per", 'a', read, T0 + 20));
 }
 
 #[test]
 fn a_window_does_not_settle_while_a_removed_runtime_is_there_again() {
     let mut w = released();
-    assert!(lists_again(&mut w, "per", 'a', T0 + 20, T0 + 20));
+    let read = w.current_removal_seq().unwrap();
+    assert!(lists_again(&mut w, "per", 'a', read, T0 + 20));
     let settle = |w: &mut LedgerWriter, wall_s| {
         let mut window = window("w", 'a', &[("l1", 500)], 400);
         window.wall_s = wall_s;
@@ -1709,17 +1714,19 @@ fn an_eligibility_refresh_keeps_the_calibrated_rate() {
             )
             .unwrap()
     };
-    w.upsert_hardware_eligibility(&[(l4.clone(), true)], T0)
-        .unwrap();
+    let listed = |w: &mut LedgerWriter, specs: &[(HardwareSpecKey, bool)], wall_s| {
+        w.upsert_account_hardware_eligibility("per", &subject('a'), specs, wall_s)
+            .unwrap();
+    };
+    listed(&mut w, &[(l4.clone(), true)], T0);
     assert_eq!(row(&w), (true, false, None));
     w.record_calibrated_rate(&l4.canonical_key(), MilliCu(3_000), Some(23_034), T0)
         .unwrap();
     assert_eq!(row(&w), (true, true, Some(3_000)));
-    w.upsert_hardware_eligibility(&[(l4.clone(), true)], T0 + 1)
-        .unwrap();
+    listed(&mut w, &[(l4.clone(), true)], T0 + 1);
     assert_eq!(row(&w), (true, true, Some(3_000)));
     // A specification that the provider no longer lists is not eligible.
-    w.upsert_hardware_eligibility(&[], T0 + 2).unwrap();
+    listed(&mut w, &[], T0 + 2);
     assert_eq!(row(&w), (false, false, Some(3_000)));
 }
 
@@ -1734,7 +1741,7 @@ fn a_runtime_that_no_lease_asked_for_is_noted_as_external() {
                 &subject('a'),
                 runtime_id,
                 "VARIANT_GPU/L4/SHAPE_STANDARD",
-                wall_s,
+                0,
                 wall_s,
             )
             .unwrap();
@@ -2193,41 +2200,9 @@ fn a_person_closes_a_quarantined_migrated_lease_and_frees_its_lane() {
     }
 }
 
-#[test]
-fn a_g4_failure_of_one_image_stays_beside_a_pass_of_another() {
-    let mut w = simulation();
-    let alice = subject('a');
-    w.raw_connection()
-        .execute(
-            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
-            [&alice],
-        )
-        .unwrap();
-    for (image, status) in [("image-a", GateStatus::Fail), ("image-b", GateStatus::Pass)] {
-        let mut row = evidence("G4", &alice);
-        row.status = status;
-        row.image_version = Some(image);
-        row.policy_rev = GATE_POLICY_REV;
-        row.expires_wall_s = Some(T0 + 3_600);
-        w.record_gate_evidence_v6(&row).unwrap();
-    }
-    let snapshot = crate::snapshot::read_snapshot_from_conn(
-        w.raw_connection(),
-        1,
-        T0 + 10,
-        true,
-        ultra_contract::DoctorReport {
-            checked_wall_s: T0 + 10,
-            all_passed: true,
-            mac_loopback_ok: true,
-            checks: vec![],
-        },
-        std::time::Instant::now(),
-    )
-    .unwrap();
-    let g4 = snapshot.gates.iter().find(|g| g.gate_id == "G4").unwrap();
-    assert_eq!(g4.status, GateStatus::Fail);
-}
+// ---------------------------------------------------------------------------
+// Removal sequence, atomic observation and the global live rate
+// ---------------------------------------------------------------------------
 
 /// A successful check of `who` with this live rate and nothing listed.
 fn rated(wall_s: i64, who: char, rate_mcu_h: i64) -> ColabCheck {
@@ -2284,4 +2259,137 @@ fn a_failed_check_does_not_remove_the_burn_of_another_account() {
     // The other account counts for 900 s after its last successful check.
     assert_eq!(live_rate(&w, 'a', 1_000, T0 + 900), 18_000);
     assert_eq!(live_rate(&w, 'a', 1_000, T0 + 901), 1_000);
+}
+
+#[test]
+fn an_observation_that_cannot_reconcile_stores_no_balance() {
+    let mut w = released();
+    w.raw_connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_delete BEFORE INSERT ON effect_outbox
+             BEGIN SELECT RAISE(ABORT, 'no delete row'); END;",
+        )
+        .unwrap();
+    let checks = |w: &LedgerWriter| -> i64 {
+        scalar(w.raw_connection(), "SELECT COUNT(*) FROM colab_checks")
+    };
+    let before = checks(&w);
+    let read = ProfileReconcile {
+        verified_subject_id: subject('a'),
+        specs: None,
+        runtimes: vec![("rt-1".into(), L4.into())],
+        read_removal_seq: w.current_removal_seq().unwrap(),
+    };
+    let record = |w: &mut LedgerWriter| {
+        w.record_profile_observation_and_reconcile("per", &rated(T0 + 20, 'a', 0), Some(&read))
+    };
+    refused(record(&mut w), "no delete row");
+    assert_eq!(
+        checks(&w),
+        before,
+        "the balance commits only with the delete"
+    );
+
+    w.raw_connection()
+        .execute_batch("DROP TRIGGER refuse_delete")
+        .unwrap();
+    assert!(record(&mut w).unwrap(), "the runtime appeared again");
+    assert_eq!(checks(&w), before + 1);
+    assert!(w.subject_removals(&subject('a')).unwrap().pending);
+}
+
+#[test]
+fn a_wake_sighting_from_before_the_removal_leaves_the_release_alone() {
+    let mut w = released();
+    let after_release = w.current_removal_seq().unwrap();
+    let sighting = |read_removal_seq| ObservedRuntime {
+        runtime_id: "rt-1".into(),
+        hardware_key: L4.into(),
+        image_version: Some("image-1".into()),
+        wall_s: T0 + 20,
+        read_removal_seq,
+    };
+    let runtime_state =
+        |w: &LedgerWriter| -> String { scalar(w.raw_connection(), "SELECT state FROM runtimes") };
+
+    assert!(
+        !w.record_runtime_observed("l1", &sighting(after_release - 1))
+            .unwrap()
+    );
+    assert_eq!(lease_state(&w, "l1"), "SETTLING");
+    assert_eq!(runtime_state(&w), "REMOVAL_CONFIRMED");
+    assert!(w.pending_stop_effects().unwrap().is_empty());
+
+    // A request after the removal shows the runtime again. `STOPPING` comes with its delete,
+    // and a second sighting queues no second one.
+    for _ in 0..2 {
+        assert!(
+            w.record_runtime_observed("l1", &sighting(after_release))
+                .unwrap()
+        );
+        assert_eq!(lease_state(&w, "l1"), "SETTLING");
+        assert_eq!(runtime_state(&w), "STOPPING");
+        let effects = w.pending_stop_effects().unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect_kind, "EMERGENCY_KILL");
+        assert_eq!(effects[0].status, "PENDING");
+    }
+}
+
+#[test]
+fn a_deadline_before_the_send_keeps_the_calibration_approval() {
+    let mut w = reserved_until((Some(T0 + 10), None));
+    let mut calibration = approval("cal");
+    calibration.kind = ApprovalKind::Calibration;
+    calibration.workload = WorkloadProfile::Calibration;
+    calibration.diagnostic_sha256 = Some(subject('d'));
+    w.issue_approval(&calibration).unwrap();
+    w.raw_connection()
+        .execute("UPDATE leases SET approval_id = 'cal'", [])
+        .unwrap();
+    w.record_provider_operation(&create_step("l1", Op::Intent))
+        .unwrap();
+
+    let sent = w.begin_create_send("l1", T0 + 10, 0).unwrap();
+    assert_eq!(sent, CreateSend::PastDeadline);
+    assert_eq!(lease_state(&w, "l1"), "VOIDED");
+    let record = w.approval_record("cal").unwrap().unwrap();
+    assert_eq!(record.revoked_wall_s, None);
+    assert_eq!(record.consumed_by_lease_id, None);
+}
+
+#[test]
+fn a_g4_failure_of_one_image_stays_beside_a_pass_of_another() {
+    let mut w = simulation();
+    let alice = subject('a');
+    w.raw_connection()
+        .execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+            [&alice],
+        )
+        .unwrap();
+    for (image, status) in [("image-a", GateStatus::Fail), ("image-b", GateStatus::Pass)] {
+        let mut row = evidence("G4", &alice);
+        row.status = status;
+        row.image_version = Some(image);
+        row.policy_rev = GATE_POLICY_REV;
+        row.expires_wall_s = Some(T0 + 3_600);
+        w.record_gate_evidence_v6(&row).unwrap();
+    }
+    let snapshot = crate::snapshot::read_snapshot_from_conn(
+        w.raw_connection(),
+        1,
+        T0 + 10,
+        true,
+        ultra_contract::DoctorReport {
+            checked_wall_s: T0 + 10,
+            all_passed: true,
+            mac_loopback_ok: true,
+            checks: vec![],
+        },
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    let g4 = snapshot.gates.iter().find(|g| g.gate_id == "G4").unwrap();
+    assert_eq!(g4.status, GateStatus::Fail);
 }

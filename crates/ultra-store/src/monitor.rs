@@ -2,7 +2,7 @@
 //! Each account observation and its optional inventory are one atomic event scoped by `profile_id`.
 //! Legacy leases without a verified Google subject keep their reservations local.
 use crate::{LedgerWriter, StoreError};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use ultra_contract::{
     ColabAuth, ColabCheck, ColabMonitor, DEFAULT_PROFILE_ID, LeaseView, ManualBalance,
 };
@@ -24,6 +24,56 @@ pub(crate) fn parse_auth_key(raw: &str) -> ColabAuth {
     }
 }
 
+/// Refuse an observation that contradicts itself.
+pub(crate) fn validate_colab_check(check: &ColabCheck) -> Result<(), StoreError> {
+    if check.issue.is_some() == check.reading.is_some()
+        || check.checked_wall_s <= 0
+        || check
+            .account_id
+            .as_ref()
+            .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || check.reading.as_ref().is_some_and(|r| {
+            check.account_id.is_none()
+                || check.auth == ColabAuth::Invalid
+                || r.balance_mcu.0 < 0
+                || r.rate_mcu_h.0 < 0
+                || r.observed_wall_s != check.checked_wall_s
+        })
+        || (check.account_id.is_none() && check.inventory != Default::default())
+    {
+        return Err(StoreError::Domain("Invalid Colab observation".into()));
+    }
+    Ok(())
+}
+
+/// Append one observation and bind its Google account to the profile, inside the transaction of
+/// the caller.
+pub(crate) fn insert_colab_check_in(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    check: &ColabCheck,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO colab_checks (auth, account_id, checked_wall_s, success, payload, profile_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            auth_key(check.auth),
+            check.account_id,
+            check.checked_wall_s,
+            check.reading.is_some(),
+            serde_json::to_string(check)?,
+            profile_id,
+        ],
+    )?;
+    if let Some(ref subject_id) = check.account_id {
+        tx.execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = ?2",
+            params![subject_id, profile_id],
+        )?;
+    }
+    Ok(())
+}
+
 impl LedgerWriter {
     pub fn record_colab_check(&mut self, check: &ColabCheck) -> Result<(), StoreError> {
         self.record_colab_check_for_profile(DEFAULT_PROFILE_ID, check)
@@ -34,44 +84,11 @@ impl LedgerWriter {
         profile_id: &str,
         check: &ColabCheck,
     ) -> Result<(), StoreError> {
-        if check.issue.is_some() == check.reading.is_some()
-            || check.checked_wall_s <= 0
-            || check
-                .account_id
-                .as_ref()
-                .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
-            || check.reading.as_ref().is_some_and(|r| {
-                check.account_id.is_none()
-                    || check.auth == ColabAuth::Invalid
-                    || r.balance_mcu.0 < 0
-                    || r.rate_mcu_h.0 < 0
-                    || r.observed_wall_s != check.checked_wall_s
-            })
-            || (check.account_id.is_none() && check.inventory != Default::default())
-        {
-            return Err(StoreError::Domain("Invalid Colab observation".into()));
-        }
+        validate_colab_check(check)?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO colab_checks (auth, account_id, checked_wall_s, success, payload, profile_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                auth_key(check.auth),
-                check.account_id,
-                check.checked_wall_s,
-                check.reading.is_some(),
-                serde_json::to_string(check)?,
-                profile_id,
-            ],
-        )?;
-        if let Some(ref subject_id) = check.account_id {
-            tx.execute(
-                "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = ?2",
-                params![subject_id, profile_id],
-            )?;
-        }
+        insert_colab_check_in(&tx, profile_id, check)?;
         tx.commit()?;
         Ok(())
     }

@@ -272,6 +272,7 @@ impl Stopper {
             return self.finish(outbox_id, Attempt::Failed).await;
         };
 
+        let read_removal_seq = self.daemon.removal_seq().await;
         let lease = match self
             .delete(&lease, &session, &create.runtime_id, &name)
             .await
@@ -279,7 +280,9 @@ impl Stopper {
             Delete::NotSent => return self.finish(outbox_id, Attempt::Failed).await,
             // The provider only accepts a delete of a runtime that it holds. That is a sighting:
             // the create landed, and it cannot produce a second runtime.
-            Delete::Accepted if lease.create_unresolved() => self.sighted_by_delete(lease).await,
+            Delete::Accepted if lease.create_unresolved() => {
+                self.sighted_by_delete(lease, read_removal_seq).await
+            }
             Delete::Accepted | Delete::Other => lease,
         };
         let absence = self.terminator.verify_absent(&session, &name).await;
@@ -359,7 +362,11 @@ impl Stopper {
             .ok()
     }
 
-    async fn sighted_by_delete(&self, lease: RuntimeLeaseRecord) -> RuntimeLeaseRecord {
+    async fn sighted_by_delete(
+        &self,
+        lease: RuntimeLeaseRecord,
+        read_removal_seq: i64,
+    ) -> RuntimeLeaseRecord {
         let (Some(create), Some(spec)) = (
             lease.create.as_ref(),
             HardwareSpecKey::parse_canonical(&lease.hardware_key),
@@ -371,7 +378,7 @@ impl Stopper {
             spec,
             version: None,
         };
-        record_sighting(&self.daemon, &lease, runtime).await;
+        record_sighting(&self.daemon, &lease, runtime, read_removal_seq).await;
         let id = lease.lease_id.clone();
         self.daemon
             .ledger_urgent_read(move |writer| writer.runtime_lease(&id))
@@ -456,10 +463,11 @@ impl Stopper {
         if lease.runtime_id.is_some() {
             return;
         }
+        let read_removal_seq = self.daemon.removal_seq().await;
         if let Some(provider) = self.daemon.provider()
             && let Ok(Some(runtime)) = provider.provisioner().get_runtime(session, name).await
         {
-            record_sighting(&self.daemon, lease, runtime).await;
+            record_sighting(&self.daemon, lease, runtime, read_removal_seq).await;
         }
     }
 

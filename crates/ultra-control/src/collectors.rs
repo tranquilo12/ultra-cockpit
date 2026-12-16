@@ -730,6 +730,13 @@ pub(crate) async fn collect_single_account(daemon: &DaemonHandle, profile_id: &s
     let Some(profile) = profile else {
         return false;
     };
+    // With provider access each check goes through it, as for all accounts together.
+    if daemon.provider().is_some() {
+        return crate::orchestrator::observe_profile(daemon, profile_id)
+            .await
+            .inspect_err(|error| tracing::warn!(profile_id, %error, "account check failed"))
+            .is_ok();
+    }
     let check = crate::monitor::collect_for_account(&profile, now_wall_s()).await;
     daemon
         .record_colab_for_profile(&profile.profile_id, check)

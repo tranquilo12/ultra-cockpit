@@ -5,7 +5,7 @@
 //! The v4 workers change the ledger through short jobs that run on the writer thread. No job
 //! makes a provider call.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -36,12 +36,12 @@ use ultra_gates::run_host_doctor;
 use ultra_provider::canonical_c1_diagnostic_sha256;
 use ultra_store::{
     CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerKind,
-    LedgerWriter, NewApproval, OutboxStatus, PendingOutboxItem, RuntimeAdmissionRequest,
-    StopRecord, StoreError, search_rag_db,
+    LedgerWriter, NewApproval, OutboxStatus, PendingOutboxItem, ProfileReconcile,
+    RuntimeAdmissionRequest, StopRecord, StoreError, search_rag_db,
 };
 
-use crate::attach::{AttachError, AttachProxyRegistry};
-use crate::orchestrator::{ProviderRuntime, observe_profile};
+use crate::attach::{AttachError, AttachProxyRegistry, WeakProxyRegistry};
+use crate::orchestrator::{LeaseGateRow, ProviderRuntime, observe_profile};
 
 const SHUTTING_DOWN: &str = "The daemon is shutting down. Try again after it starts.";
 
@@ -249,10 +249,13 @@ enum ActorMsg {
         reply: oneshot::Sender<Result<SleepDetection, String>>,
     },
     ApplyTelemetry(TelemetryMsg),
+    /// One account check, with what else a successful read showed. The reply is `None` if the
+    /// ledger refused it, else whether a removed runtime appeared again.
     ColabCheck {
         profile_id: String,
         check: Box<ultra_contract::ColabCheck>,
-        reply: oneshot::Sender<bool>,
+        reconcile: Option<Box<ProfileReconcile>>,
+        reply: oneshot::Sender<Option<bool>>,
     },
     UpdateDoctor {
         report: DoctorReport,
@@ -305,6 +308,12 @@ pub struct DaemonHandle {
     stop_notify: Arc<Notify>,
     orchestrator_notify: Arc<Notify>,
     attach_proxies: AttachProxyRegistry,
+    /// The same sessions, without keeping them alive. A proxy session holds this.
+    proxy_revoker: WeakProxyRegistry,
+    /// One lock for each account profile, held over one account read and its write.
+    observation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// True from the start of shutdown. It ends the requests that only wait.
+    closing: watch::Sender<bool>,
     wake: watch::Sender<WakeState>,
     /// Set at shutdown. The writer thread reads it inside each job that adds a lease.
     admissions_closed: Arc<AtomicBool>,
@@ -709,12 +718,21 @@ impl DaemonHandle {
                             ActorMsg::ColabCheck {
                                 profile_id,
                                 check,
+                                reconcile,
                                 reply,
                             } => {
-                                let ok = engine
+                                let saved = engine
                                     .writer_mut()
-                                    .record_colab_check_for_profile(&profile_id, &check)
-                                    .is_ok();
+                                    .record_profile_observation_and_reconcile(
+                                        &profile_id,
+                                        &check,
+                                        reconcile.as_deref(),
+                                    )
+                                    .inspect_err(|error| {
+                                        tracing::warn!(%error, "account check not saved");
+                                    })
+                                    .ok();
+                                let ok = saved.is_some();
                                 telemetry
                                     .account_colab_verified
                                     .insert(profile_id.clone(), ok);
@@ -731,7 +749,7 @@ impl DaemonHandle {
                                     &cached_doctor,
                                     &telemetry,
                                 );
-                                let _ = reply.send(ok);
+                                let _ = reply.send(saved);
                             }
                             ActorMsg::ApplyTelemetry(first) => {
                                 // Group-commit any already-queued telemetry updates unless priority stop awaits.
@@ -933,6 +951,7 @@ impl DaemonHandle {
             })
             .map_err(|e| EngineError::Store(StoreError::Io(e)))?;
 
+        let attach_proxies = AttachProxyRegistry::default();
         Ok(Self {
             priority_tx,
             normal_tx,
@@ -952,7 +971,10 @@ impl DaemonHandle {
             daemon_instance_id,
             stop_notify: Arc::new(Notify::new()),
             orchestrator_notify: Arc::new(Notify::new()),
-            attach_proxies: AttachProxyRegistry::default(),
+            proxy_revoker: attach_proxies.downgrade(),
+            attach_proxies,
+            observation_locks: Arc::default(),
+            closing: watch::Sender::new(false),
             wake,
             admissions_closed,
             new_stops: Arc::default(),
@@ -994,6 +1016,38 @@ impl DaemonHandle {
     /// ledger read is in that read, and a job that runs after it sees the flag.
     pub fn close_admissions(&self) {
         self.admissions_closed.store(true, Ordering::SeqCst);
+        self.closing.send_replace(true);
+    }
+
+    /// Wait until shutdown begins.
+    async fn closing(&self) {
+        // The sender lives as long as this handle, so the wait cannot fail.
+        let _ = self.closing.subscribe().wait_for(|closing| *closing).await;
+    }
+
+    /// The turn of one account profile. Hold it from the provider read to the stored result, so
+    /// that an older answer never follows a newer one into the ledger.
+    pub(crate) async fn observation_turn(
+        &self,
+        profile_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .observation_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(profile_id.to_string())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// The count of confirmed removals, for a sighting that a request is about to ask for. An
+    /// unreadable ledger gives 0, which counts as older than each removal.
+    pub(crate) async fn removal_seq(&self) -> i64 {
+        self.ledger_urgent_read(|writer| writer.current_removal_seq())
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "cannot read the removal count"))
+            .unwrap_or(0)
     }
 
     fn admissions_closed(&self) -> bool {
@@ -1003,6 +1057,30 @@ impl DaemonHandle {
     /// Close every local proxy session.
     pub fn revoke_proxies(&self) {
         self.attach_proxies.revoke_all();
+    }
+
+    /// Close every proxy session of one lease. This also works from a proxy session.
+    pub fn revoke_lease_proxies(&self, lease_id: &str) {
+        self.proxy_revoker.revoke_lease(lease_id);
+    }
+
+    /// The runtime of this lease shows another image than the verified one. Record that, so that
+    /// nothing attaches before a new G4 passes, and close every proxy session of the lease. It
+    /// runs to its end also if the caller goes away.
+    pub(crate) async fn invalidate_lease_image(&self, lease_id: String) {
+        let daemon = self.clone();
+        let task = tokio::spawn(async move {
+            let (id, now) = (lease_id.clone(), daemon.now().wall_s);
+            if let Err(error) = daemon
+                .ledger_urgent(move |writer| writer.mark_lease_image_changed(&id, now))
+                .await
+            {
+                tracing::warn!(%error, "image change not saved");
+            }
+            daemon.revoke_lease_proxies(&lease_id);
+            daemon.orchestrator_notify.notify_one();
+        });
+        let _ = task.await;
     }
 
     /// The open work as the ledger holds it now.
@@ -1163,9 +1241,40 @@ impl DaemonHandle {
                 writer.record_stop_selected(&key, &lease_ids, &reason, now)
             })
             .await?;
-        self.attach_proxies.revoke_leases(&record.affected);
+        self.after_stop(&record);
+        Ok(record)
+    }
+
+    /// Close the doors of the stopped leases and wake the workers.
+    fn after_stop(&self, record: &StopRecord) {
+        for lease_id in &record.affected {
+            self.revoke_lease_proxies(lease_id);
+        }
         self.note_new_stop(&record.affected);
         self.settlement_notify.notify_one();
+    }
+
+    /// [`Self::stop_leases`] for a gate failure: the stop and the failure commit together.
+    pub(crate) async fn stop_leases_with_gate_failure(
+        &self,
+        key: String,
+        lease_ids: Vec<String>,
+        reason: String,
+        failure: LeaseGateRow,
+    ) -> Result<StopRecord, StoreError> {
+        let now = self.now().wall_s;
+        let record = self
+            .ledger_urgent(move |writer| {
+                writer.record_stop_with_gate_failure(
+                    &key,
+                    &lease_ids,
+                    &reason,
+                    now,
+                    &failure.record(),
+                )
+            })
+            .await?;
+        self.after_stop(&record);
         Ok(record)
     }
 
@@ -1515,9 +1624,7 @@ impl DaemonHandle {
                 }
             })
             .await?;
-        self.attach_proxies.revoke_leases(&record.affected);
-        self.note_new_stop(&record.affected);
-        self.settlement_notify.notify_one();
+        self.after_stop(&record);
         Ok(PublicIpcPayload::StopAccepted {
             outcome: if !record.outbox_ids.is_empty() {
                 KillOutcome::StopRequested
@@ -1793,8 +1900,17 @@ impl DaemonHandle {
                 };
             }
             IpcRequest::RunDoctor => {
-                if let Ok(report) = tokio::task::spawn_blocking(run_host_doctor).await {
-                    self.update_doctor(report).await;
+                // Read-only: a shutdown does not wait for it.
+                tokio::select! {
+                    biased;
+                    () = self.closing() => {
+                        return error_resp(envelope.idempotency_key, "shutting_down", SHUTTING_DOWN);
+                    }
+                    report = tokio::task::spawn_blocking(run_host_doctor) => {
+                        if let Ok(report) = report {
+                            self.update_doctor(report).await;
+                        }
+                    }
                 }
                 return IpcResponse {
                     protocol_version: PROTOCOL_VERSION,
@@ -1865,14 +1981,21 @@ impl DaemonHandle {
                 let mut rx = self.subscribe_sync_generation();
                 let before = *rx.borrow_and_update();
                 self.trigger_sync();
-                let waited = tokio::time::timeout(Duration::from_secs(20), async {
+                let generation = tokio::time::timeout(Duration::from_secs(20), async {
                     while *rx.borrow() == before {
                         if rx.changed().await.is_err() {
                             break;
                         }
                     }
-                })
-                .await;
+                });
+                // Read-only: a shutdown does not wait for it.
+                let waited = tokio::select! {
+                    biased;
+                    () = self.closing() => {
+                        return error_resp(envelope.idempotency_key, "shutting_down", SHUTTING_DOWN);
+                    }
+                    waited = generation => waited,
+                };
                 if waited.is_err() || *rx.borrow() == before {
                     return error_resp(
                         envelope.idempotency_key,
@@ -2011,20 +2134,30 @@ impl DaemonHandle {
         profile_id: &str,
         check: ultra_contract::ColabCheck,
     ) -> bool {
+        self.record_observation(profile_id, check, None)
+            .await
+            .is_some()
+    }
+
+    /// Store one account check and what the same read showed, in one transaction. `None` if it
+    /// was not saved, else whether a removed runtime appeared again.
+    pub(crate) async fn record_observation(
+        &self,
+        profile_id: &str,
+        check: ultra_contract::ColabCheck,
+        reconcile: Option<ProfileReconcile>,
+    ) -> Option<bool> {
         let (reply, rx) = oneshot::channel();
-        if self
-            .normal_tx
+        self.normal_tx
             .send(ActorMsg::ColabCheck {
                 profile_id: profile_id.to_string(),
                 check: Box::new(check),
+                reconcile: reconcile.map(Box::new),
                 reply,
             })
             .await
-            .is_err()
-        {
-            return false;
-        }
-        rx.await.unwrap_or(false)
+            .ok()?;
+        rx.await.ok().flatten()
     }
 
     pub async fn trigger_clock_tick(&self) -> Result<SleepDetection, String> {

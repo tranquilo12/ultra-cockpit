@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -83,6 +83,19 @@ pub struct AttachProxyRegistry {
 #[derive(Default)]
 struct Sessions(Mutex<HashMap<String, Entry>>);
 
+/// A registry that does not keep its sessions alive.
+#[derive(Clone)]
+pub(crate) struct WeakProxyRegistry(Weak<Sessions>);
+
+impl WeakProxyRegistry {
+    /// Close every session of one lease, if the registry still lives.
+    pub(crate) fn revoke_lease(&self, lease_id: &str) {
+        if let Some(sessions) = self.0.upgrade() {
+            AttachProxyRegistry { sessions }.revoke(lease_id, None);
+        }
+    }
+}
+
 struct Entry {
     lease_id: String,
     revoked: watch::Sender<bool>,
@@ -116,11 +129,8 @@ impl AttachProxyRegistry {
         });
     }
 
-    /// Close every session of these leases.
-    pub(crate) fn revoke_leases(&self, lease_ids: &[String]) {
-        for lease_id in lease_ids {
-            self.revoke(lease_id, None);
-        }
+    pub(crate) fn downgrade(&self) -> WeakProxyRegistry {
+        WeakProxyRegistry(Arc::downgrade(&self.sessions))
     }
 
     /// Close every session.
@@ -172,7 +182,14 @@ impl AttachProxyRegistry {
                 "The runtime has no current G4 pass for its image.",
             ));
         }
-        let upstream = fetch_upstream(daemon, &provider, &lease).await?;
+        let upstream = match fetch_upstream(daemon, &provider, &lease).await {
+            Ok(upstream) => upstream,
+            Err(error @ AttachError::ImageChanged) => {
+                daemon.invalidate_lease_image(lease.lease_id.clone()).await;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let port = listener.local_addr()?.port();
@@ -359,11 +376,15 @@ impl Session {
                 let lease = self.live_lease().await?;
                 match fetch_upstream(&self.daemon, &self.provider, &lease).await {
                     Ok(fresh) => *upstream = fresh,
-                    // G4 did not check the runtime that is there now. Close the session for good:
-                    // a later read that fails must not fall back to the old client.
+                    // G4 did not check the runtime that is there now. Close each session of the
+                    // lease for good, and let nothing attach before G4 runs again. A later read
+                    // that fails must not fall back to an old client.
                     Err(error @ AttachError::ImageChanged) => {
                         warn!(lease_id = %self.lease_id, %error, "connection refused");
-                        let _ = self.revoke.send(true);
+                        self.daemon
+                            .invalidate_lease_image(self.lease_id.clone())
+                            .await;
+                        self.revoke.send_replace(true);
                         return Err(StatusCode::FORBIDDEN);
                     }
                     // The old token still works until its end, which the check below sees.

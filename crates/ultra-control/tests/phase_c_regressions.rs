@@ -392,6 +392,7 @@ fn seed_other_build_calibration(writer: &mut LedgerWriter, runtime: Option<&str>
                     hardware_key: L4.into(),
                     image_version: Some("sim-image-1".into()),
                     wall_s: T0,
+                    read_removal_seq: 0,
                 },
             )
             .unwrap();
@@ -528,9 +529,14 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
         })
         .await;
     assert!(!response.ok, "{:?}", response.payload);
+    assert_eq!(harness.state(&lease), Some(LeaseState::Unknown));
+
+    // Only a new G4 makes the lease attachable again.
+    harness.sim.set_image_version("sim-image-1");
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
 
     // Each request of a token with 60 s left refreshes the connection data first.
-    harness.sim.set_image_version("sim-image-1");
     harness.sim.set_proxy_expire_wall_s(harness.now() + 60);
     let response = harness
         .send(PublicIpcRequest::ConnectRuntime {
@@ -552,6 +558,7 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
     };
     let before = kernels();
     assert_eq!(post(view.loopback_url.clone()).await, 201);
+    assert_eq!(kernels(), before + 1);
 
     harness.sim.set_image_version("sim-image-2");
     assert_eq!(
@@ -563,6 +570,7 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
     // That session is closed. In a new one the old token ends, and the new connection data is
     // already expired.
     harness.sim.set_image_version("sim-image-1");
+    harness.orchestrator().step().await;
     let response = harness
         .send(PublicIpcRequest::ConnectRuntime { lease_id: lease })
         .await;
@@ -571,8 +579,9 @@ async fn a_proxy_does_not_attach_to_another_image_or_use_an_expired_token() {
     };
     harness.sim.set_proxy_expire_wall_s(harness.now());
     harness.clock.advance(61);
+    let before = kernels();
     assert_eq!(post(view.loopback_url.clone()).await, 502);
-    assert_eq!(kernels(), before + 1);
+    assert_eq!(kernels(), before);
 }
 
 #[tokio::test]
@@ -951,6 +960,7 @@ fn seed_tpu_lease(writer: &mut LedgerWriter, runtime: &str) {
                 hardware_key: "VARIANT_TPU/V5E1/SHAPE_STANDARD".into(),
                 image_version: Some("sim-image-1".into()),
                 wall_s: T0,
+                read_removal_seq: 0,
             },
         )
         .unwrap();

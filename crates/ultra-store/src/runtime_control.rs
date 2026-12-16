@@ -16,6 +16,7 @@ use ultra_domain::{
     evaluate_runtime_admission, verified_rev21_plan,
 };
 
+use crate::monitor::{insert_colab_check_in, validate_colab_check};
 use crate::{LedgerWriter, NewOutboxEffect, StoreError, append_audit_event, enqueue_effect};
 
 /// UTC calendar month of a Unix time, as `YYYY-MM`.
@@ -1758,6 +1759,8 @@ pub struct RuntimeLeaseRecord {
     pub runtime_id: Option<String>,
     pub image_version: Option<String>,
     pub quarantined: bool,
+    /// The runtime showed another image than the one that passed G4, and no new G4 passed yet.
+    pub image_changed: bool,
     pub create: Option<CreateOperation>,
     pub runtime_first_seen_wall_s: Option<i64>,
     pub absent_confirmations: u32,
@@ -1843,6 +1846,20 @@ pub struct ObservedRuntime {
     pub hardware_key: String,
     pub image_version: Option<String>,
     pub wall_s: i64,
+    /// [`LedgerWriter::current_removal_seq`] from before the request that showed the runtime.
+    pub read_removal_seq: i64,
+}
+
+/// What one successful account read shows beside its balance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileReconcile {
+    pub verified_subject_id: String,
+    /// The complete runtime specification list. `None` if the provider did not give it.
+    pub specs: Option<Vec<(HardwareSpecKey, bool)>>,
+    /// Runtime ID and hardware key of each listed runtime.
+    pub runtimes: Vec<(String, String)>,
+    /// [`LedgerWriter::current_removal_seq`] from before the inventory was asked for.
+    pub read_removal_seq: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1958,7 +1975,7 @@ pub(crate) fn read_runtime_leases(
                 l.quarantined, c.request_id, c.runtime_id, c.operation_name, c.state,
                 c.definite_non_creating_refusal, c.http_status, c.created_wall_s,
                 c.updated_wall_s, r.first_seen_wall_s, r.absent_confirmations,
-                r.last_absent_check_wall_s, c.no_capacity
+                r.last_absent_check_wall_s, c.no_capacity, l.image_changed_wall_s IS NOT NULL
          FROM leases l
          LEFT JOIN provider_operations c ON c.op_id = (
              SELECT MAX(op_id) FROM provider_operations
@@ -2014,6 +2031,7 @@ pub(crate) fn read_runtime_leases(
                 runtime_id: r.get(21)?,
                 image_version: r.get(22)?,
                 quarantined: r.get(23)?,
+                image_changed: r.get(36)?,
                 create,
                 runtime_first_seen_wall_s: r.get(32)?,
                 absent_confirmations: r.get::<_, Option<u32>>(33)?.unwrap_or(0),
@@ -2041,6 +2059,258 @@ fn lease_in(conn: &Connection, lease_id: &str) -> Result<RuntimeLeaseRecord, Sto
     read_runtime_leases(conn, Some(lease_id))?
         .pop()
         .ok_or_else(|| StoreError::LeaseNotFound(lease_id.to_string()))
+}
+
+/// The provider confirmed that the runtime of this lease is gone, or that none was made.
+fn release_is_confirmed(state: LeaseState) -> bool {
+    matches!(
+        state,
+        LeaseState::ReleaseConfirmed
+            | LeaseState::Settling
+            | LeaseState::Released
+            | LeaseState::Voided
+    )
+}
+
+/// Count one confirmed removal and stamp the lease and its runtimes with it.
+fn stamp_removal_in(tx: &Transaction<'_>, lease_id: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE ledger_state SET removal_seq = removal_seq + 1 WHERE id = 1",
+        [],
+    )?;
+    for table in ["leases", "runtimes"] {
+        tx.execute(
+            &format!(
+                "UPDATE {table}
+                 SET last_removal_seq = (SELECT removal_seq FROM ledger_state WHERE id = 1)
+                 WHERE lease_id = ?1"
+            ),
+            params![lease_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// A runtime that an ended lease asked for is there again. Show it as `STOPPING` and queue one
+/// delete for this appearance. A delete that still waits serves the same appearance.
+#[allow(clippy::too_many_arguments)]
+fn queue_reappeared_delete_in(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    profile_id: &str,
+    verified_subject_id: &str,
+    runtime_id: &str,
+    hardware_key: &str,
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO runtimes(
+            runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
+            hardware_key, state, first_seen_wall_s, last_seen_wall_s
+         ) VALUES (?1, ?2, ?3, ?4, 'runtimes/' || ?1, ?5, 'STOPPING', ?6, ?6)
+         ON CONFLICT(runtime_id) DO UPDATE SET state = 'STOPPING',
+            last_seen_wall_s = excluded.last_seen_wall_s,
+            absent_confirmations = 0, last_absent_check_wall_s = NULL",
+        params![
+            runtime_id,
+            lease_id,
+            profile_id,
+            verified_subject_id,
+            hardware_key,
+            wall_s
+        ],
+    )?;
+    let (waiting, appearance): (bool, i64) = tx.query_row(
+        "SELECT COALESCE(SUM(status <> 'ACKED'), 0) > 0, COUNT(*) + 1 FROM effect_outbox
+         WHERE lease_id = ?1 AND json_extract(payload_json, '$.reappeared')",
+        params![lease_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if waiting {
+        return Ok(());
+    }
+    // Each appearance needs its own delete, also two in the same second.
+    enqueue_effect(
+        tx,
+        NewOutboxEffect {
+            idempotency_key: &format!("reappeared:{runtime_id}:{appearance}"),
+            lease_id,
+            effect_kind: "EMERGENCY_KILL",
+            payload_json: &serde_json::json!({
+                "lease_id": lease_id,
+                "reason": "a removed runtime appeared again",
+                "reappeared": true,
+                "consecutive_failures": 0,
+            })
+            .to_string(),
+            wall_s,
+        },
+    )?;
+    append_audit_event(
+        tx,
+        wall_s,
+        "CRITICAL",
+        &format!("Lease {lease_id}: its removed runtime appeared again; delete queued"),
+    )?;
+    Ok(())
+}
+
+/// [`LedgerWriter::record_unowned_runtime`] inside the transaction of its caller.
+fn record_unowned_runtime_in(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    verified_subject_id: &str,
+    runtime_id: &str,
+    hardware_key: &str,
+    read_removal_seq: i64,
+    wall_s: i64,
+) -> Result<bool, StoreError> {
+    // A voided lease, or one whose create found no capacity, can have no runtime row yet.
+    let removed: Option<String> = tx
+        .query_row(
+            "SELECT l.lease_id FROM provider_operations c
+             JOIN leases l ON l.lease_id = c.lease_id
+             LEFT JOIN runtimes r ON r.runtime_id = c.runtime_id
+             WHERE c.runtime_id = ?1 AND c.op_kind = 'CREATE'
+               AND l.profile_id = ?2 AND l.verified_subject_id = ?3
+               AND l.state IN ('RELEASE_CONFIRMED','SETTLING','RELEASED','VOIDED')
+               AND COALESCE(r.state, 'REMOVAL_CONFIRMED') = 'REMOVAL_CONFIRMED'
+               AND COALESCE(r.last_removal_seq, l.last_removal_seq, 0) <= ?4",
+            params![
+                runtime_id,
+                profile_id,
+                verified_subject_id,
+                read_removal_seq
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(lease_id) = &removed {
+        queue_reappeared_delete_in(
+            tx,
+            lease_id,
+            profile_id,
+            verified_subject_id,
+            runtime_id,
+            hardware_key,
+            wall_s,
+        )?;
+    }
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE runtime_id = ?1)",
+        params![runtime_id],
+        |r| r.get(0),
+    )?;
+    if !owned {
+        let inserted = tx.execute(
+            "INSERT INTO runtimes(
+                runtime_id, profile_id, verified_subject_id, provider_name, hardware_key,
+                state, first_seen_wall_s, last_seen_wall_s
+             ) VALUES (?1, ?2, ?3, 'runtimes/' || ?1, ?4, 'UNOWNED_EXTERNAL', ?5, ?5)
+             ON CONFLICT(runtime_id) DO UPDATE SET last_seen_wall_s = excluded.last_seen_wall_s
+             ON CONFLICT(provider_name) DO NOTHING",
+            params![
+                runtime_id,
+                profile_id,
+                verified_subject_id,
+                hardware_key,
+                wall_s
+            ],
+        )?;
+        if inserted > 0 {
+            tx.execute(
+                "UPDATE runtimes SET state = 'UNOWNED_EXTERNAL' WHERE runtime_id = ?1",
+                params![runtime_id],
+            )?;
+        }
+    }
+    Ok(removed.is_some())
+}
+
+/// What the account reads say about one hardware key. `None` if no read recorded anything for
+/// this profile and Google account.
+fn account_eligibility_in(
+    conn: &Connection,
+    profile_id: &str,
+    verified_subject_id: &str,
+    hardware_key: &str,
+) -> Result<Option<bool>, StoreError> {
+    let (rows, eligible): (i64, bool) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(hardware_key = ?3 AND eligible = 1), 0)
+         FROM account_hardware_eligibility
+         WHERE profile_id = ?1 AND verified_subject_id = ?2",
+        params![profile_id, verified_subject_id, hardware_key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((rows > 0).then_some(eligible))
+}
+
+fn upsert_account_eligibility_in(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    verified_subject_id: &str,
+    specs: &[(HardwareSpecKey, bool)],
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    require_hex64(verified_subject_id, "verified subject")?;
+    let account_row = "INSERT INTO account_hardware_eligibility(
+            profile_id, verified_subject_id, hardware_key, eligible, updated_wall_s
+        ) VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(profile_id, verified_subject_id, hardware_key) DO UPDATE SET
+            eligible = excluded.eligible, updated_wall_s = excluded.updated_wall_s";
+    let listed: Vec<String> = specs.iter().map(|(key, _)| key.canonical_key()).collect();
+    for ((spec, eligible), key) in specs.iter().zip(&listed) {
+        if HardwareSpecKey::parse_canonical(key).as_ref() != Some(spec) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO hardware_catalog(
+                hardware_key, variant, accelerator, shape, lane, updated_wall_s
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(hardware_key) DO UPDATE SET updated_wall_s = excluded.updated_wall_s",
+            params![
+                key,
+                spec.variant,
+                spec.accelerator,
+                spec.shape,
+                spec.infer_lane().map(LaneKind::as_str),
+                wall_s,
+            ],
+        )?;
+        tx.execute(
+            account_row,
+            params![profile_id, verified_subject_id, key, eligible, wall_s],
+        )?;
+    }
+    let known: Vec<String> = {
+        let mut stmt = tx.prepare_cached("SELECT hardware_key FROM hardware_catalog")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    for key in known.iter().filter(|key| !listed.contains(key)) {
+        tx.execute(
+            account_row,
+            params![profile_id, verified_subject_id, key, false, wall_s],
+        )?;
+    }
+    // The catalogue row is eligible while one account in use can start it. A disabled account, or
+    // an earlier Google account of a profile, does not count.
+    const ANY_ACCOUNT: &str = "EXISTS(
+        SELECT 1 FROM account_hardware_eligibility e
+         WHERE e.hardware_key = hardware_catalog.hardware_key AND e.eligible = 1
+           AND NOT EXISTS(SELECT 1 FROM accounts a WHERE a.profile_id = e.profile_id
+                AND (a.enabled = 0 OR COALESCE(a.verified_subject_id, e.verified_subject_id)
+                                      <> e.verified_subject_id)))";
+    tx.execute(
+        &format!(
+            "UPDATE hardware_catalog SET
+                eligible = {ANY_ACCOUNT},
+                allocatable = {ANY_ACCOUNT} AND lane IS NOT NULL
+                    AND calibrated_rate_mcu_h IS NOT NULL AND rate_observed_wall_s IS NOT NULL"
+        ),
+        [],
+    )?;
+    Ok(())
 }
 
 /// Queued stops that are not acknowledged.
@@ -2514,16 +2784,24 @@ impl LedgerWriter {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        // What this Google account can start. A ledger with no account read holds no such row,
+        // and then the catalogue answers.
+        let account_eligible = account_eligibility_in(
+            &tx,
+            &request.profile_id,
+            &subject_text,
+            &request.hardware_key,
+        )?;
         let reservation_rate = if calibration {
             // A calibration reserves the whole cap, because its rate is not known.
-            if catalog.is_some_and(|(eligible, ..)| eligible) {
+            if catalog.is_some_and(|(eligible, ..)| account_eligible.unwrap_or(eligible)) {
                 policy.max_combined_rate_mcu_h
             } else {
                 MilliCu::ZERO
             }
         } else {
             match catalog {
-                Some((_, true, Some(rate))) => MilliCu(rate),
+                Some((_, true, Some(rate))) if account_eligible != Some(false) => MilliCu(rate),
                 _ => MilliCu::ZERO,
             }
         };
@@ -2885,8 +3163,9 @@ impl LedgerWriter {
                  WHERE lease_id = ?1",
                 params![lease_id, wall_s],
             )?;
+            // Nothing was sent, so a calibration approval stays usable, as after each other
+            // request that never left the Mac.
             close_unsent_start(&tx, lease_id, wall_s)?;
-            revoke_unused_calibration_in(&tx, lease_id, wall_s)?;
             append_audit_event(
                 &tx,
                 wall_s,
@@ -3116,11 +3395,15 @@ impl LedgerWriter {
 
     /// The provider showed the runtime of this lease. Bind it, settle the create and use up a
     /// calibration approval.
+    ///
+    /// A lease whose release is confirmed keeps its state. A request from before its removal
+    /// shows nothing new, and the answer is discarded: the result is then false. A later request
+    /// shows that the runtime is there again, so its delete is queued.
     pub fn record_runtime_observed(
         &mut self,
         lease_id: &str,
         observed: &ObservedRuntime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3144,6 +3427,29 @@ impl LedgerWriter {
             .verified_subject_id
             .as_deref()
             .ok_or_else(|| StoreError::Domain("the lease has no verified subject".into()))?;
+        if release_is_confirmed(lease.state) {
+            let removed_at: i64 = tx.query_row(
+                "SELECT COALESCE(
+                    (SELECT last_removal_seq FROM runtimes WHERE runtime_id = ?2),
+                    (SELECT last_removal_seq FROM leases WHERE lease_id = ?1), 0)",
+                params![lease_id, observed.runtime_id],
+                |r| r.get(0),
+            )?;
+            if observed.read_removal_seq < removed_at {
+                return Ok(false);
+            }
+            queue_reappeared_delete_in(
+                &tx,
+                lease_id,
+                &lease.profile_id,
+                subject,
+                &observed.runtime_id,
+                &observed.hardware_key,
+                observed.wall_s,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
         let stopped = lease.stop_requested_wall_s.is_some();
         let image = observed.image_version.as_deref().filter(|v| !v.is_empty());
         tx.execute(
@@ -3215,7 +3521,7 @@ impl LedgerWriter {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// The direct read found no runtime and the complete inventory omits its name.
@@ -3237,6 +3543,13 @@ impl LedgerWriter {
             .verified_subject_id
             .as_deref()
             .ok_or_else(|| StoreError::Domain("the lease has no verified subject".into()))?;
+        // A check that ran over the release proves nothing more, and a new `STOPPING` row
+        // would have no delete.
+        if release_is_confirmed(lease.state) {
+            return Ok(AbsentCheck {
+                confirmations: lease.absent_confirmations,
+            });
+        }
         tx.execute(
             "INSERT INTO runtimes(
                 runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
@@ -3264,12 +3577,22 @@ impl LedgerWriter {
         Ok(AbsentCheck { confirmations })
     }
 
+    /// The count of confirmed removals. Read it before a provider request, and give it with the
+    /// answer: an answer from before a removal cannot bring the removed runtime back.
+    pub fn current_removal_seq(&self) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT removal_seq FROM ledger_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Note a runtime of the account inventory. One that no lease asked for is external.
     ///
     /// A runtime that a lease of this profile and Google account asked for, and that lease has
     /// ended, must not be there. It raises a critical audit event and queues an emergency delete.
-    /// This needs its removal, or the end of the lease, from before the inventory was read at
-    /// `read_started_wall_s`: an older list can still show it. Returns true for that case.
+    /// This needs an inventory that was asked for after the last removal of the runtime, which
+    /// `read_removal_seq` shows: an older list can still name it. Returns true for that case.
     #[allow(clippy::too_many_arguments)]
     pub fn record_unowned_runtime(
         &mut self,
@@ -3277,112 +3600,24 @@ impl LedgerWriter {
         verified_subject_id: &str,
         runtime_id: &str,
         hardware_key: &str,
-        read_started_wall_s: i64,
+        read_removal_seq: i64,
         wall_s: i64,
     ) -> Result<bool, StoreError> {
         require_hex64(verified_subject_id, "verified subject")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A voided lease, or one whose create found no capacity, can have no runtime row yet.
-        let removed: Option<String> = tx
-            .query_row(
-                "SELECT l.lease_id FROM provider_operations c
-                 JOIN leases l ON l.lease_id = c.lease_id
-                 LEFT JOIN runtimes r ON r.runtime_id = c.runtime_id
-                 WHERE c.runtime_id = ?1 AND c.op_kind = 'CREATE'
-                   AND l.profile_id = ?2 AND l.verified_subject_id = ?3
-                   AND l.state IN ('RELEASE_CONFIRMED','SETTLING','RELEASED','VOIDED')
-                   AND COALESCE(r.state, 'REMOVAL_CONFIRMED') = 'REMOVAL_CONFIRMED'
-                   AND COALESCE(r.last_absent_check_wall_s, l.release_confirmed_wall_s,
-                                c.updated_wall_s) < ?4",
-                params![
-                    runtime_id,
-                    profile_id,
-                    verified_subject_id,
-                    read_started_wall_s
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(lease_id) = &removed {
-            tx.execute(
-                "INSERT INTO runtimes(
-                    runtime_id, lease_id, profile_id, verified_subject_id, provider_name,
-                    hardware_key, state, first_seen_wall_s, last_seen_wall_s
-                 ) VALUES (?1, ?2, ?3, ?4, 'runtimes/' || ?1, ?5, 'STOPPING', ?6, ?6)
-                 ON CONFLICT(runtime_id) DO UPDATE SET state = 'STOPPING',
-                    last_seen_wall_s = excluded.last_seen_wall_s,
-                    absent_confirmations = 0, last_absent_check_wall_s = NULL",
-                params![
-                    runtime_id,
-                    lease_id,
-                    profile_id,
-                    verified_subject_id,
-                    hardware_key,
-                    wall_s
-                ],
-            )?;
-            // Each appearance needs its own delete, also two in the same second.
-            let appearance: i64 = tx.query_row(
-                "SELECT COUNT(*) + 1 FROM effect_outbox
-                 WHERE lease_id = ?1 AND json_extract(payload_json, '$.reappeared')",
-                params![lease_id],
-                |r| r.get(0),
-            )?;
-            enqueue_effect(
-                &tx,
-                NewOutboxEffect {
-                    idempotency_key: &format!("reappeared:{runtime_id}:{appearance}"),
-                    lease_id,
-                    effect_kind: "EMERGENCY_KILL",
-                    payload_json: &serde_json::json!({
-                        "lease_id": lease_id,
-                        "reason": "a removed runtime appeared again",
-                        "reappeared": true,
-                        "consecutive_failures": 0,
-                    })
-                    .to_string(),
-                    wall_s,
-                },
-            )?;
-            append_audit_event(
-                &tx,
-                wall_s,
-                "CRITICAL",
-                &format!("Lease {lease_id}: its removed runtime appeared again; delete queued"),
-            )?;
-        }
-        let owned: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE runtime_id = ?1)",
-            params![runtime_id],
-            |r| r.get(0),
+        let reappeared = record_unowned_runtime_in(
+            &tx,
+            profile_id,
+            verified_subject_id,
+            runtime_id,
+            hardware_key,
+            read_removal_seq,
+            wall_s,
         )?;
-        if !owned {
-            let inserted = tx.execute(
-                "INSERT INTO runtimes(
-                    runtime_id, profile_id, verified_subject_id, provider_name, hardware_key,
-                    state, first_seen_wall_s, last_seen_wall_s
-                 ) VALUES (?1, ?2, ?3, 'runtimes/' || ?1, ?4, 'UNOWNED_EXTERNAL', ?5, ?5)
-                 ON CONFLICT(runtime_id) DO UPDATE SET last_seen_wall_s = excluded.last_seen_wall_s
-                 ON CONFLICT(provider_name) DO NOTHING",
-                params![
-                    runtime_id,
-                    profile_id,
-                    verified_subject_id,
-                    hardware_key,
-                    wall_s
-                ],
-            )?;
-            if inserted > 0 {
-                tx.execute(
-                    "UPDATE runtimes SET state = 'UNOWNED_EXTERNAL' WHERE runtime_id = ?1",
-                    params![runtime_id],
-                )?;
-            }
-        }
         tx.commit()?;
-        Ok(removed.is_some())
+        Ok(reappeared)
     }
 
     /// The delete of a runtime that appeared again is confirmed. The lease keeps its state, and
@@ -3407,6 +3642,7 @@ impl LedgerWriter {
              WHERE lease_id = ?1 AND state = 'STOPPING'",
             params![lease_id, wall_s],
         )?;
+        stamp_removal_in(&tx, &lease_id)?;
         cooldown_start_in(&tx, &profile_id, wall_s)?;
         tx.execute(
             "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?2 WHERE outbox_id = ?1",
@@ -3445,7 +3681,8 @@ impl LedgerWriter {
             )));
         }
         tx.execute(
-            "UPDATE leases SET state = 'ACTIVE', image_version = COALESCE(?2, image_version)
+            "UPDATE leases SET state = 'ACTIVE', image_version = COALESCE(?2, image_version),
+                    image_changed_wall_s = NULL
              WHERE lease_id = ?1",
             params![lease_id, image_version],
         )?;
@@ -3459,6 +3696,45 @@ impl LedgerWriter {
         Ok(())
     }
 
+    /// The runtime of an active lease shows another image than the one that passed G4. The lease
+    /// becomes `UNKNOWN` without an image and its local connections close, so nothing attaches
+    /// until a new G4 passes. Returns false if the lease was not active.
+    pub fn mark_lease_image_changed(
+        &mut self,
+        lease_id: &str,
+        wall_s: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = lease_in(&tx, lease_id)?;
+        if lease.state != LeaseState::Active || lease.stop_requested_wall_s.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE leases SET state = 'UNKNOWN', image_version = NULL, image_changed_wall_s = ?2
+             WHERE lease_id = ?1",
+            params![lease_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE runtimes SET image_version = NULL WHERE lease_id = ?1",
+            params![lease_id],
+        )?;
+        tx.execute(
+            "UPDATE connections SET disconnected_wall_s = ?2
+             WHERE lease_id = ?1 AND disconnected_wall_s IS NULL",
+            params![lease_id, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "CRITICAL",
+            &format!("Lease {lease_id} -> UNKNOWN: the runtime image changed; G4 must run again"),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Latch a stop on these leases and queue their deletion, in one transaction.
     ///
     /// A lease whose create request never left the Mac goes to `VOIDED` here. A repeat with the
@@ -3470,7 +3746,30 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<StopRecord, StoreError> {
-        self.record_stop(idempotency_key, lease_ids, false, reason, wall_s)
+        self.record_stop(idempotency_key, lease_ids, false, reason, wall_s, None)
+    }
+
+    /// [`Self::record_stop_selected`], with the gate failure that is the reason for the stop, in
+    /// one transaction. So no interruption can keep the stop and lose the failure. Give it a key
+    /// that only this failure uses: a repeat of a key records nothing.
+    ///
+    /// A failure that the ledger refuses is audited, and the stop still commits.
+    pub fn record_stop_with_gate_failure(
+        &mut self,
+        idempotency_key: &str,
+        lease_ids: &[String],
+        reason: &str,
+        wall_s: i64,
+        failure: &GateEvidenceRecord<'_>,
+    ) -> Result<StopRecord, StoreError> {
+        self.record_stop(
+            idempotency_key,
+            lease_ids,
+            false,
+            reason,
+            wall_s,
+            Some(failure),
+        )
     }
 
     /// [`Self::record_stop_selected`] for every lease that is not terminal. `expected_lease_ids`
@@ -3482,7 +3781,14 @@ impl LedgerWriter {
         reason: &str,
         wall_s: i64,
     ) -> Result<StopRecord, StoreError> {
-        self.record_stop(idempotency_key, expected_lease_ids, true, reason, wall_s)
+        self.record_stop(
+            idempotency_key,
+            expected_lease_ids,
+            true,
+            reason,
+            wall_s,
+            None,
+        )
     }
 
     fn record_stop(
@@ -3492,6 +3798,7 @@ impl LedgerWriter {
         all: bool,
         reason: &str,
         wall_s: i64,
+        failure: Option<&GateEvidenceRecord<'_>>,
     ) -> Result<StopRecord, StoreError> {
         let mut targets: Vec<String> = ids.to_vec();
         targets.sort_unstable();
@@ -3593,6 +3900,20 @@ impl LedgerWriter {
                 },
             )?;
             record.outbox_ids.push(outbox_id);
+        }
+        if let Some(failure) = failure {
+            // The savepoint keeps the stop if the evidence is refused.
+            tx.execute_batch("SAVEPOINT gate_failure")?;
+            if let Err(error) = insert_gate_evidence_in(&tx, failure) {
+                tx.execute_batch("ROLLBACK TO gate_failure")?;
+                append_audit_event(
+                    &tx,
+                    wall_s,
+                    "CRITICAL",
+                    &format!("Gate {} failure not saved: {error}", failure.gate_id),
+                )?;
+            }
+            tx.execute_batch("RELEASE gate_failure")?;
         }
         append_audit_event(
             &tx,
@@ -3731,6 +4052,7 @@ impl LedgerWriter {
         if !nothing_created {
             consume_calibration_in(&tx, &lease_id, wall_s)?;
         }
+        stamp_removal_in(&tx, &lease_id)?;
         release_in(&tx, &lease_id, wall_s)?;
         record_teardown_in(&tx, &lease, wall_s)?;
         append_audit_event(
@@ -3793,6 +4115,7 @@ impl LedgerWriter {
             release_in(&tx, lease_id, wall_s)?;
             "absence of an ambiguous create confirmed by hand"
         };
+        stamp_removal_in(&tx, lease_id)?;
         // Keep the hold while another lease still needs a person or a provider answer. A
         // quarantined lease that can settle needs neither.
         let unresolved: bool = tx.query_row(
@@ -3921,57 +4244,67 @@ impl LedgerWriter {
         Ok(closed)
     }
 
-    /// Apply one complete runtime specification list. It changes eligibility only, so a
-    /// calibrated rate survives. A specification that the list omits is not eligible.
-    pub fn upsert_hardware_eligibility(
+    /// Apply one complete runtime specification list of one Google account. It changes
+    /// eligibility only, so a calibrated rate survives. A catalogue row that the list omits is
+    /// not eligible for this account, and stays as it is for the others.
+    pub fn upsert_account_hardware_eligibility(
         &mut self,
+        profile_id: &str,
+        verified_subject_id: &str,
         specs: &[(HardwareSpecKey, bool)],
         wall_s: i64,
     ) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let listed: Vec<String> = specs.iter().map(|(key, _)| key.canonical_key()).collect();
-        for ((spec, eligible), key) in specs.iter().zip(&listed) {
-            if HardwareSpecKey::parse_canonical(key).as_ref() != Some(spec) {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO hardware_catalog(
-                    hardware_key, variant, accelerator, shape, lane, eligible, updated_wall_s
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(hardware_key) DO UPDATE SET
-                    eligible = excluded.eligible,
-                    allocatable = excluded.eligible AND lane IS NOT NULL
-                        AND calibrated_rate_mcu_h IS NOT NULL
-                        AND rate_observed_wall_s IS NOT NULL,
-                    updated_wall_s = excluded.updated_wall_s",
-                params![
-                    key,
-                    spec.variant,
-                    spec.accelerator,
-                    spec.shape,
-                    spec.infer_lane().map(LaneKind::as_str),
-                    eligible,
-                    wall_s,
-                ],
-            )?;
-        }
-        let known: Vec<String> = {
-            let mut stmt =
-                tx.prepare_cached("SELECT hardware_key FROM hardware_catalog WHERE eligible = 1")?;
-            stmt.query_map([], |r| r.get(0))?
-                .collect::<Result<_, _>>()?
-        };
-        for key in known.iter().filter(|key| !listed.contains(key)) {
-            tx.execute(
-                "UPDATE hardware_catalog SET eligible = 0, allocatable = 0, updated_wall_s = ?2
-                 WHERE hardware_key = ?1",
-                params![key, wall_s],
-            )?;
-        }
+        upsert_account_eligibility_in(&tx, profile_id, verified_subject_id, specs, wall_s)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Store one account check and, in the same transaction, what else the read showed: the
+    /// hardware eligibility of the account, runtimes that no lease asked for and removed runtimes
+    /// that appeared again. So no reader sees the new balance without the queued deletes.
+    ///
+    /// Returns true if a removed runtime appeared again.
+    pub fn record_profile_observation_and_reconcile(
+        &mut self,
+        profile_id: &str,
+        check: &ColabCheck,
+        reconcile: Option<&ProfileReconcile>,
+    ) -> Result<bool, StoreError> {
+        validate_colab_check(check)?;
+        let wall_s = check.checked_wall_s;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_colab_check_in(&tx, profile_id, check)?;
+        let mut reappeared = false;
+        if let Some(read) = reconcile {
+            require_hex64(&read.verified_subject_id, "verified subject")?;
+            if let Some(specs) = &read.specs {
+                upsert_account_eligibility_in(
+                    &tx,
+                    profile_id,
+                    &read.verified_subject_id,
+                    specs,
+                    wall_s,
+                )?;
+            }
+            for (runtime_id, hardware_key) in &read.runtimes {
+                reappeared |= record_unowned_runtime_in(
+                    &tx,
+                    profile_id,
+                    &read.verified_subject_id,
+                    runtime_id,
+                    hardware_key,
+                    read.read_removal_seq,
+                    wall_s,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(reappeared)
     }
 
     /// Store a rate that a measurement run showed.
