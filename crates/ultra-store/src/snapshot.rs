@@ -471,22 +471,22 @@ pub fn read_snapshot_with_in_memory_telemetry(
             }
         }
         if has_v6_account_gates {
+            // The newest result of each hardware: a pass of one does not hide a failure of
+            // another.
             let mut stmt = conn.prepare_cached(
                 "SELECT g.profile_id, g.gate_id, g.status, g.expires_wall_s
                  FROM account_gate_audit_seq g
-                 INNER JOIN accounts a ON a.profile_id = g.profile_id
                  INNER JOIN (
-                     SELECT ag.profile_id, ag.gate_id, MAX(ag.seq) AS max_seq
+                     SELECT MAX(ag.seq) AS max_seq
                      FROM account_gate_audit_seq ag
                      INNER JOIN accounts aa ON aa.profile_id = ag.profile_id
                      WHERE ag.source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
                        AND ag.policy_rev = ?1
-                       AND ag.verified_subject_id IS NOT NULL
                        AND ag.verified_subject_id != ''
                        AND COALESCE(ag.evidence_hash, '') != ''
-                       AND (aa.verified_subject_id IS NULL OR ag.verified_subject_id = aa.verified_subject_id)
-                     GROUP BY ag.profile_id, ag.gate_id
-                 ) m ON g.profile_id = m.profile_id AND g.gate_id = m.gate_id AND g.seq = m.max_seq",
+                       AND ag.verified_subject_id = aa.verified_subject_id
+                     GROUP BY ag.profile_id, ag.gate_id, ag.hardware_key
+                 ) m ON g.seq = m.max_seq",
             )?;
             let rows = stmt.query_map(params![i64::from(GATE_POLICY_REV)], |r| {
                 Ok((
@@ -496,10 +496,17 @@ pub fn read_snapshot_with_in_memory_telemetry(
                     r.get::<_, Option<i64>>(3)?,
                 ))
             })?;
+            // (a current pass exists, a current failure exists)
+            let mut seen: HashMap<(String, String), (bool, bool)> = HashMap::new();
             for row in rows {
                 let (pid, gid, st, exp) = row?;
-                let passed = st == "PASS" && exp.is_none_or(|e| e > now_wall_s);
-                account_gates_passed.insert((pid, gid), passed);
+                let current = exp.is_none_or(|e| e > now_wall_s);
+                let entry = seen.entry((pid, gid)).or_default();
+                entry.0 |= current && st == "PASS";
+                entry.1 |= current && st == "FAIL";
+            }
+            for (key, (passed, failed)) in seen {
+                account_gates_passed.insert(key, passed && !failed);
             }
         } else {
             let mut stmt = conn.prepare_cached(
@@ -816,7 +823,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
                        AND ag.verified_subject_id IS NOT NULL
                        AND ag.verified_subject_id != ''
                        AND COALESCE(ag.evidence_hash, '') != ''
-                       AND (aa.verified_subject_id IS NULL OR ag.verified_subject_id = aa.verified_subject_id)
+                       AND ag.verified_subject_id = aa.verified_subject_id
                      GROUP BY ag.gate_id
                  ) m ON g.gate_id = m.gate_id AND g.seq = m.max_seq",
             )?;
@@ -1279,6 +1286,13 @@ fn operator_alert(
 ) -> Result<Option<String>, StoreError> {
     let effects = stop_effects_in(conn)?;
     let mut alerts = Vec::new();
+    // First, so that the limit of three alerts never drops it.
+    for effect in effects.iter().filter(|e| e.reappeared) {
+        alerts.push(format!(
+            "The removed runtime of {} appeared again. Check Google Colab.",
+            effect.lease_id
+        ));
+    }
     for lease in open {
         let id = lease.lease_id.as_str();
         let stopped = lease.stop_requested_wall_s.is_some();

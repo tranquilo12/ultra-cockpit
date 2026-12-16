@@ -156,6 +156,12 @@ CREATE TABLE leases_v6 (
     runtime_id TEXT,
     image_version TEXT,
     quarantined INTEGER NOT NULL DEFAULT 0 CHECK(quarantined IN (0, 1)),
+    -- The lane and the hardware name the same kind of device. `substr` and not `LIKE`: `LIKE`
+    -- reads `_` as a wildcard and ignores case.
+    CHECK(
+        (lane = 'GPU' AND substr(hardware_key, 1, 12) = 'VARIANT_GPU/') OR
+        (lane = 'TPU' AND substr(hardware_key, 1, 12) = 'VARIANT_TPU/')
+    ),
     CHECK(
         (state NOT IN ('RELEASE_CONFIRMED', 'SETTLING', 'RELEASED')) OR
         (release_confirmed_wall_s IS NOT NULL AND release_confirmed_wall_s >= created_wall_s)
@@ -495,6 +501,27 @@ BEGIN
     END;
 END;
 
+-- Who holds the lease, what it reserved and when its release was confirmed never change.
+-- `runtime_id`, `image_version`, `approval_id`, `stop_requested_wall_s` and `settled_wall_s` are
+-- filled in later, so they are not here.
+CREATE TRIGGER leases_identity_immutable
+BEFORE UPDATE ON leases
+WHEN NEW.profile_id IS NOT OLD.profile_id
+  OR NEW.verified_subject_id IS NOT OLD.verified_subject_id
+  OR NEW.owner_id IS NOT OLD.owner_id
+  OR NEW.lane IS NOT OLD.lane
+  OR NEW.hardware_key IS NOT OLD.hardware_key
+  OR NEW.workload_profile IS NOT OLD.workload_profile
+  OR NEW.ttl_s IS NOT OLD.ttl_s
+  OR NEW.tail_s IS NOT OLD.tail_s
+  OR NEW.reserved_mcu IS NOT OLD.reserved_mcu
+  OR NEW.created_wall_s IS NOT OLD.created_wall_s
+  OR (OLD.release_confirmed_wall_s IS NOT NULL
+      AND NEW.release_confirmed_wall_s IS NOT OLD.release_confirmed_wall_s)
+BEGIN
+    SELECT RAISE(ABORT, 'lease identity, reservation and release time are immutable');
+END;
+
 CREATE TRIGGER cs_monotone
 BEFORE UPDATE OF state ON leases
 BEGIN
@@ -534,6 +561,17 @@ WHEN OLD.stop_requested_wall_s IS NOT NULL AND NEW.stop_requested_wall_s IS NULL
 BEGIN
     SELECT RAISE(ABORT, 'stop latch: a recorded stop request cannot be cleared');
 END;
+
+-- ---------------------------------------------------------------------------
+-- Nonces of accepted human-approval proofs, so that a restart of the daemon does not permit a
+-- replay. The daemon removes a row long after its proof can pass the age check.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE human_auth_nonces (
+    nonce TEXT PRIMARY KEY,
+    expires_wall_s INTEGER NOT NULL CHECK(expires_wall_s >= 0),
+    consumed_wall_s INTEGER NOT NULL CHECK(consumed_wall_s >= 0)
+) STRICT;
 
 -- ---------------------------------------------------------------------------
 -- Partitioned gate evidence. Older rows keep NULL and count as untrusted.

@@ -585,21 +585,35 @@ fn an_open_lease_needs_a_subject_unless_it_is_quarantined() {
     row.subject = Some("short".into());
     refused(row.insert(conn), "CHECK constraint failed");
 
+    // The subject of a stored lease never changes.
     row.subject = Some(subject('a'));
     row.insert(conn).unwrap();
     refused(
         conn.execute("UPDATE leases SET verified_subject_id = NULL", []),
-        "CHECK constraint failed",
+        "immutable",
     );
-    conn.execute(
-        "UPDATE leases SET quarantined = 1, verified_subject_id = NULL",
-        [],
-    )
-    .unwrap();
+
+    // Only a quarantined row can have no subject, and it cannot leave quarantine.
+    let w = simulation();
+    let conn = w.raw_connection();
+    insert_quarantined_without_subject(conn, "q1");
     refused(
         conn.execute("UPDATE leases SET quarantined = 0", []),
         "CHECK constraint failed",
     );
+}
+
+/// An open legacy row: quarantined, and without a verified subject.
+fn insert_quarantined_without_subject(conn: &Connection, id: &str) {
+    conn.execute(
+        "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+            rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label,
+            hardware_key, quarantined)
+         VALUES (?1, ?1, ?2, 'GPU', 'L4', 'UNKNOWN', 2977, 600, 960, 1291, 1, 'legacy',
+            'VARIANT_GPU/L4/SHAPE_STANDARD', 1)",
+        params![id, OWNER],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1066,13 +1080,10 @@ fn the_early_ceiling_of_a_subject_is_920_cu() {
         .unwrap();
     assert_eq!(subject_left(&w, 'a'), 0);
     // A lease without a subject counts against every subject.
-    w.raw_connection()
-        .execute(
-            "UPDATE leases SET quarantined = 1, verified_subject_id = NULL",
-            [],
-        )
-        .unwrap();
-    assert!(subject_left(&w, 'b') < 920_000);
+    let w = simulation();
+    assert_eq!(subject_left(&w, 'b'), 920_000);
+    insert_quarantined_without_subject(w.raw_connection(), "legacy");
+    assert_eq!(subject_left(&w, 'b'), 920_000 - 1_291);
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,7 +1336,7 @@ fn sent() -> LedgerWriter {
     let mut w = reserved();
     w.record_provider_operation(&create_step("l1", Op::Intent))
         .unwrap();
-    w.begin_create_send("l1", T0 + 2).unwrap();
+    w.begin_create_send("l1", T0 + 2, 0).unwrap();
     w
 }
 
@@ -1503,7 +1514,7 @@ fn a_connection_is_loopback_only_and_needs_an_active_lease() {
         },
     )
     .unwrap();
-    w.mark_runtime_active("l1", T0 + 4).unwrap();
+    w.mark_runtime_active("l1", None, T0 + 4).unwrap();
     w.open_connection("l1", "c1", "http://127.0.0.1:9000/x", T0 + 5)
         .unwrap();
     assert_eq!(
@@ -1701,4 +1712,206 @@ fn snapshot_surfaces_trusted_v6_account_gates_and_marks_expired_ones_stale() {
     assert_eq!(gate_status(&expired, "G11"), GateStatus::Stale);
     assert!(expired.accounts[0].g1_passed);
     assert!(!expired.accounts[0].g11_passed);
+}
+
+// ---------------------------------------------------------------------------
+// Hardening: lane parity, immutability, send deadlines, nonces and account gates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_lane_holds_only_hardware_of_its_own_kind() {
+    let w = simulation();
+    let conn = w.raw_connection();
+    let insert = |lane: &str, hardware: &str| {
+        conn.execute(
+            "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state,
+                rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label,
+                verified_subject_id, hardware_key)
+             VALUES ('x', 'x', ?1, ?2, 'L4', 'RESERVED', 1, 600, 960, 9, 1, 'x', ?3, ?4)",
+            params![OWNER, lane, subject('a'), hardware],
+        )
+    };
+    for (lane, hardware) in [
+        ("GPU", "VARIANT_TPU/V5E1/SHAPE_STANDARD"),
+        ("TPU", "VARIANT_GPU/L4/SHAPE_STANDARD"),
+        // `LIKE` would accept both of these.
+        ("GPU", "variant_gpu/L4/SHAPE_STANDARD"),
+        ("GPU", "VARIANT-GPU/L4/SHAPE_STANDARD"),
+    ] {
+        refused(insert(lane, hardware), "CHECK constraint failed");
+    }
+    insert("TPU", "VARIANT_TPU/V5E1/SHAPE_STANDARD").unwrap();
+}
+
+#[test]
+fn lease_identity_reservation_and_release_time_cannot_change() {
+    let mut w = sent();
+    let conn = w.raw_connection();
+    for set in [
+        "profile_id = 'lsc'",
+        "verified_subject_id = printf('%064d', 1)",
+        "owner_id = 'ultra-cockpit'",
+        "lane = 'TPU'",
+        "hardware_key = 'VARIANT_GPU/G4/SHAPE_STANDARD'",
+        "workload_profile = 'CALIBRATION'",
+        "ttl_s = ttl_s + 1",
+        "tail_s = tail_s + 1",
+        "reserved_mcu = reserved_mcu - 1",
+        "created_wall_s = created_wall_s + 1",
+    ] {
+        refused(
+            conn.execute(&format!("UPDATE leases SET {set}"), []),
+            "immutable",
+        );
+    }
+    // Values that the daemon learns later stay writable.
+    conn.execute(
+        "UPDATE leases SET runtime_id = 'rt-1', image_version = 'image-1',
+                deadline_wall_s = 1, stop_requested_wall_s = 2",
+        [],
+    )
+    .unwrap();
+    // The release time is written one time.
+    w.record_stop_selected("k", &["l1".to_string()], "test", T0 + 3)
+        .unwrap();
+    let conn = w.raw_connection();
+    conn.execute(
+        "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = ?1",
+        params![T0 + 4],
+    )
+    .unwrap();
+    for set in [
+        "release_confirmed_wall_s = release_confirmed_wall_s + 1",
+        "release_confirmed_wall_s = NULL",
+    ] {
+        refused(
+            conn.execute(&format!("UPDATE leases SET {set}"), []),
+            "immutable",
+        );
+    }
+}
+
+#[test]
+fn a_create_past_its_deadline_is_voided_before_the_send() {
+    // The wall clock, then the continuous clock.
+    for (column, wall_s, monotonic_ns) in [
+        ("deadline_wall_s", T0 + 10, 0),
+        ("deadline_monotonic_ns", T0 + 2, 1_000),
+    ] {
+        let mut w = reserved();
+        let at = if column == "deadline_wall_s" {
+            T0 + 10
+        } else {
+            1_000
+        };
+        w.raw_connection()
+            .execute(&format!("UPDATE leases SET {column} = ?1"), params![at])
+            .unwrap();
+        w.record_provider_operation(&create_step("l1", Op::Intent))
+            .unwrap();
+        assert_eq!(
+            w.begin_create_send("l1", wall_s, monotonic_ns).unwrap(),
+            CreateSend::PastDeadline,
+            "{column}"
+        );
+        assert_eq!(lease_state(&w, "l1"), "VOIDED", "{column}");
+        let conn = w.raw_connection();
+        let op: String = scalar(conn, "SELECT state FROM provider_operations");
+        assert_eq!(op, "INTENT", "nothing was marked as sent");
+        let start: String = scalar(conn, "SELECT status FROM effect_outbox");
+        assert_eq!(start, "ACKED");
+    }
+}
+
+#[test]
+fn a_create_retry_past_the_deadline_changes_nothing() {
+    let mut w = sent();
+    w.record_create_resolution(
+        "l1",
+        &CreateResolution::Ambiguous { http_status: None },
+        T0 + 3,
+    )
+    .unwrap();
+    w.raw_connection()
+        .execute("UPDATE leases SET deadline_wall_s = ?1", params![T0 + 20])
+        .unwrap();
+    assert_eq!(
+        w.record_create_retry("l1", T0 + 20, 0).unwrap(),
+        CreateSend::PastDeadline
+    );
+    // An earlier attempt left the Mac, so the lease is not voided here.
+    assert_eq!(lease_state(&w, "l1"), "STARTING");
+    let updated: i64 = scalar(
+        w.raw_connection(),
+        "SELECT updated_wall_s FROM provider_operations",
+    );
+    assert_eq!(updated, T0 + 3);
+    assert_eq!(
+        w.record_create_retry("l1", T0 + 19, 0).unwrap(),
+        CreateSend::Send
+    );
+}
+
+#[test]
+fn an_approval_nonce_is_used_one_time_and_leaves_long_after_it_expired() {
+    let mut w = simulation();
+    assert!(w.consume_human_nonce("n-1", T0, 300).unwrap());
+    // Also after its expiry, until one more lifetime passed.
+    for at in [T0, T0 + 299, T0 + 300, T0 + 600] {
+        assert!(!w.consume_human_nonce("n-1", at, 300).unwrap(), "{at}");
+    }
+    assert!(w.consume_human_nonce("n-2", T0 + 601, 300).unwrap());
+    let rows: i64 = scalar(w.raw_connection(), "SELECT COUNT(*) FROM human_auth_nonces");
+    assert_eq!(rows, 1, "n-1 is pruned");
+}
+
+#[test]
+fn a_failure_on_one_hardware_is_not_hidden_by_a_pass_on_another() {
+    const A100: &str = "VARIANT_GPU/A100/SHAPE_STANDARD";
+    let mut w = simulation();
+    let alice = subject('a');
+    let record = |w: &mut LedgerWriter, gate_id, hardware, status| {
+        let mut row = evidence(gate_id, &alice);
+        row.hardware_key = Some(hardware);
+        row.status = status;
+        row.policy_rev = GATE_POLICY_REV;
+        w.record_gate_evidence_v6(&row).unwrap();
+    };
+    let account = |w: &LedgerWriter| {
+        let snapshot = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            T0,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: T0,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        (
+            snapshot.accounts[0].g1_passed,
+            snapshot.accounts[0].g11_passed,
+        )
+    };
+    record(&mut w, "G1", L4, GateStatus::Pass);
+    record(&mut w, "G11", L4, GateStatus::Pass);
+    // No verified identity yet: the evidence belongs to nobody that the account can show.
+    assert_eq!(account(&w), (false, false));
+    w.raw_connection()
+        .execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+            [&alice],
+        )
+        .unwrap();
+    assert_eq!(account(&w), (true, true));
+
+    record(&mut w, "G1", L4, GateStatus::Fail);
+    record(&mut w, "G1", A100, GateStatus::Pass);
+    assert_eq!(account(&w), (false, true), "L4 still fails");
+    record(&mut w, "G1", L4, GateStatus::Pass);
+    assert_eq!(account(&w), (true, true));
 }

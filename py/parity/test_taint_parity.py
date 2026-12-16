@@ -78,8 +78,11 @@ def insert_lease(
         "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, "
         "rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, profile_id, "
         "verified_subject_id, hardware_key) "
-        "VALUES (?, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, 1797000000, 'parity', ?, ?, 'VARIANT_GPU/G4/SHAPE_STANDARD')"
+        "VALUES (?, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, 1797000000, 'parity', ?, ?, ?)"
     )
+    # The hardware key must name the same kind of device as the lane.
+    hardware_key = "VARIANT_TPU/V5E1/SHAPE_STANDARD" if lane == "TPU" else "VARIANT_GPU/G4/SHAPE_STANDARD"
+
     return sql, (
         lease_id,
         lease_id,
@@ -92,6 +95,7 @@ def insert_lease(
         reserved,
         profile,
         subject,
+        hardware_key,
     )
 
 

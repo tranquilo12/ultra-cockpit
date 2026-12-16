@@ -922,7 +922,10 @@ impl LedgerWriter {
         match next {
             LeaseState::ReleaseConfirmed => {
                 tx.execute(
-                    "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = ?1 WHERE lease_id = ?2",
+                    // A repeat keeps the first confirmation time: the ledger never moves it.
+                    "UPDATE leases SET state = 'RELEASE_CONFIRMED',
+                            release_confirmed_wall_s = COALESCE(release_confirmed_wall_s, ?1)
+                     WHERE lease_id = ?2",
                     params![wall_s, lease_id],
                 )?;
                 tx.execute(
@@ -2074,7 +2077,7 @@ mod tests {
         // 4. Combined rate trigger blocks G4 (12880) + TPU v6e-1 (7004) = 19884 > 18000
         let over_rate = w.raw_connection().execute(
             "INSERT INTO leases(lease_id, idempotency_key, owner_id, lane, accelerator, state, rate_max_mcu_h, ttl_s, tail_s, reserved_mcu, created_wall_s, job_label, verified_subject_id, hardware_key) 
-             VALUES ('l-tpu-v6e','k-tpu-v6e','TPSExperiments','TPU','TPU v6e-1','RESERVED',7004,600,960,3036,1796000000,'burst', printf('%064d', 0), 'VARIANT_GPU/G4/SHAPE_STANDARD')",
+             VALUES ('l-tpu-v6e','k-tpu-v6e','TPSExperiments','TPU','TPU v6e-1','RESERVED',7004,600,960,3036,1796000000,'burst', printf('%064d', 0), 'VARIANT_TPU/V6E1/SHAPE_STANDARD')",
             [],
         );
         assert!(

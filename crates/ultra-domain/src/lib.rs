@@ -12,8 +12,9 @@ pub mod units;
 pub mod verdict;
 
 pub use accounting::{
-    DomainMathError, G11Error, LeaseAttribution, LeaseBurnEstimate, SettlementAttribution,
-    attribute_monthly_settlement, ceil_rate_to_mcu_h, compute_g11_calibrated_rate, floor_cu_to_mcu,
+    DomainMathError, G11Error, G11Sample, G11Verdict, LeaseAttribution, LeaseBurnEstimate,
+    SettlementAttribution, attribute_monthly_settlement, ceil_rate_to_mcu_h,
+    compute_g11_calibrated_rate, evaluate_g11_sample, floor_cu_to_mcu,
 };
 pub use admission::{
     AdmissionBlockReason, AdmissionDecision, AdmissionInput, AdmissionPolicy,

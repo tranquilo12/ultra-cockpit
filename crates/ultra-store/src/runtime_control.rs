@@ -1561,6 +1561,20 @@ impl RuntimeLeaseRecord {
     }
 }
 
+/// Either clock can end a lease: the wall clock holds over a reboot, and the continuous clock
+/// holds when the wall clock is set back. The same rule as `ultra_engine::deadline_passed`.
+fn deadline_passed(lease: &RuntimeLeaseRecord, wall_s: i64, monotonic_ns: u64) -> bool {
+    lease.deadline_wall_s.is_some_and(|at| wall_s >= at)
+        || lease
+            .deadline_monotonic_ns
+            .is_some_and(|at| monotonic_ns >= at)
+}
+
+/// The `detail` of gate evidence that one lease produced.
+pub fn lease_gate_detail(lease_id: &str) -> String {
+    format!("lease {lease_id}")
+}
+
 /// What the daemon learned from the direct answer to a create request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateResolution {
@@ -1568,6 +1582,18 @@ pub enum CreateResolution {
     Accepted { operation_name: Option<String> },
     /// No answer proves that nothing was created, and none proves that something was.
     Ambiguous { http_status: Option<u16> },
+    /// The create operation ended without capacity, and the runtime is absent. Nothing was
+    /// made, so a calibration approval stays usable. The lease releases through the stop path.
+    NoCapacity,
+}
+
+/// What a create transition allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateSend {
+    /// The record is durable. Send the request now.
+    Send,
+    /// The lease passed its deadline. Nothing may go out.
+    PastDeadline,
 }
 
 /// A runtime as the provider showed it.
@@ -1603,6 +1629,8 @@ pub struct StopEffect {
     pub attempts: u32,
     pub consecutive_failures: u32,
     pub created_wall_s: i64,
+    /// The runtime of a released lease appeared again. The lease keeps its state.
+    pub reappeared: bool,
 }
 
 /// Evidence that a release confirmation rests on.
@@ -1784,9 +1812,9 @@ pub(crate) fn stop_effects_in(conn: &Connection) -> Result<Vec<StopEffect>, Stor
     ))?;
     let rows = stmt.query_map([], |r| {
         let payload: String = r.get(5)?;
-        let consecutive_failures = serde_json::from_str::<serde_json::Value>(&payload)
-            .ok()
-            .and_then(|v| v.get("consecutive_failures")?.as_u64())
+        let payload = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
+        let consecutive_failures = payload["consecutive_failures"]
+            .as_u64()
             .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
         Ok(StopEffect {
             outbox_id: r.get(0)?,
@@ -1796,6 +1824,7 @@ pub(crate) fn stop_effects_in(conn: &Connection) -> Result<Vec<StopEffect>, Stor
             attempts: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
             consecutive_failures,
             created_wall_s: r.get(6)?,
+            reappeared: payload["reappeared"].as_bool().unwrap_or(false),
         })
     })?;
     rows.collect::<Result<_, _>>().map_err(StoreError::from)
@@ -1864,6 +1893,41 @@ fn consume_calibration_in(
     Ok(())
 }
 
+/// The run of this lease never started, so the person must approve a new one.
+fn revoke_unused_calibration_in(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    wall_s: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE approvals SET revoked_wall_s = ?2
+         WHERE approval_id = (SELECT approval_id FROM leases WHERE lease_id = ?1)
+           AND kind = 'CALIBRATION'
+           AND consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL",
+        params![lease_id, wall_s],
+    )?;
+    Ok(())
+}
+
+/// Start the settlement cooldown of an account again from `wall_s`.
+fn cooldown_start_in(tx: &Transaction<'_>, profile_id: &str, wall_s: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE account_ledger_state
+         SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?2)
+         WHERE profile_id = ?1",
+        params![profile_id, wall_s],
+    )?;
+    if profile_id == ultra_contract::DEFAULT_PROFILE_ID {
+        tx.execute(
+            "UPDATE ledger_state
+             SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1)
+             WHERE id = 1",
+            params![wall_s],
+        )?;
+    }
+    Ok(())
+}
+
 fn ack_effects_in(
     tx: &Transaction<'_>,
     lease_id: &str,
@@ -1897,20 +1961,7 @@ fn release_in(tx: &Transaction<'_>, lease_id: &str, wall_s: i64) -> Result<(), S
         params![lease_id],
         |r| r.get(0),
     )?;
-    tx.execute(
-        "UPDATE account_ledger_state
-         SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?2)
-         WHERE profile_id = ?1",
-        params![profile_id, wall_s],
-    )?;
-    if profile_id == ultra_contract::DEFAULT_PROFILE_ID {
-        tx.execute(
-            "UPDATE ledger_state
-             SET last_release_confirmed_wall_s = MAX(COALESCE(last_release_confirmed_wall_s, 0), ?1)
-             WHERE id = 1",
-            params![wall_s],
-        )?;
-    }
+    cooldown_start_in(tx, &profile_id, wall_s)?;
     ack_effects_in(
         tx,
         lease_id,
@@ -1935,6 +1986,82 @@ impl LedgerWriter {
 
     pub fn approval_record(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, StoreError> {
         approval_in(&self.conn, approval_id)
+    }
+
+    /// True if the provider accepted a delete of this lease. A `404` accepts nothing.
+    pub fn delete_was_accepted(&self, lease_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE lease_id = ?1
+               AND op_kind = 'DELETE' AND state IN ('ACCEPTED','SUCCEEDED'))",
+            params![lease_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// True if this lease itself passed G4 with this image, and that pass is still current. A
+    /// pass of another lease with the same image does not count.
+    pub fn lease_passed_g4(
+        &self,
+        lease_id: &str,
+        image_version: &str,
+        now_wall_s: i64,
+    ) -> Result<bool, StoreError> {
+        let lease = lease_in(&self.conn, lease_id)?;
+        let Some(subject) = &lease.verified_subject_id else {
+            return Ok(false);
+        };
+        let own: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM account_gate_audit_seq
+                 WHERE profile_id = ?1 AND gate_id = 'G4' AND detail = ?2 AND image_version = ?3
+                   AND source IN ('DAEMON_INTERNAL', 'CALIBRATION_EXECUTOR')
+                 ORDER BY seq DESC LIMIT 1",
+                params![lease.profile_id, lease_gate_detail(lease_id), image_version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(own.as_deref() == Some(GateStatus::Pass.as_str())
+            && gate_current_in(
+                &self.conn,
+                &lease.profile_id,
+                "G4",
+                subject,
+                Some(&lease.hardware_key),
+                Some(image_version),
+                GATE_POLICY_REV,
+                now_wall_s,
+            )?)
+    }
+
+    /// Record the nonce of an accepted approval proof. False if the ledger already holds it.
+    ///
+    /// A row stays for one more lifetime after it expires, so that a wall clock that is set back
+    /// does not open a proof again.
+    pub fn consume_human_nonce(
+        &mut self,
+        nonce: &str,
+        wall_s: i64,
+        ttl_s: u64,
+    ) -> Result<bool, StoreError> {
+        if nonce.is_empty() || wall_s < 0 {
+            return Err(StoreError::Domain("invalid approval nonce".into()));
+        }
+        let ttl = i64::try_from(ttl_s).unwrap_or(i64::MAX);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM human_auth_nonces WHERE expires_wall_s < ?1",
+            params![wall_s.saturating_sub(ttl)],
+        )?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO human_auth_nonces(nonce, expires_wall_s, consumed_wall_s)
+             VALUES (?1, ?2, ?3)",
+            params![nonce, wall_s.saturating_add(ttl), wall_s],
+        )?;
+        tx.commit()?;
+        Ok(inserted == 1)
     }
 
     /// Append one audit event on its own.
@@ -2047,6 +2174,16 @@ impl LedgerWriter {
             params![request.profile_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
+
+        // Use that no balance reading shows yet still leaves the account: each open hold of the
+        // subject stays in the floor proof.
+        let held: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(unresolved_mcu), 0) FROM settlements
+             WHERE verified_subject_id = ?1 AND resolved_wall_s IS NULL",
+            params![subject_text],
+            |r| r.get(0),
+        )?;
+        let unsettled = unsettled.saturating_add(held);
 
         let reading = verified_reading_in(
             &tx,
@@ -2236,6 +2373,12 @@ impl LedgerWriter {
                 }
             }
         }
+        // A replacement must stop and settle the old lease first.
+        if request.replacing_lease_id.is_some() {
+            decision
+                .reasons
+                .push(AdmissionBlockReason::FailoverReplacementUnsupported);
+        }
         decision.allowed = decision.reasons.is_empty();
 
         if !decision.allowed {
@@ -2394,7 +2537,15 @@ impl LedgerWriter {
 
     /// Make `SENT` durable before the create request leaves the Mac. The intent must exist. A
     /// stopped lease is refused, and the caller must then send nothing.
-    pub fn begin_create_send(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+    ///
+    /// Give a clock sample of now. A lease past its deadline is voided here: its create was
+    /// never sent, so no runtime can exist.
+    pub fn begin_create_send(
+        &mut self,
+        lease_id: &str,
+        wall_s: i64,
+        monotonic_ns: u64,
+    ) -> Result<CreateSend, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2411,6 +2562,24 @@ impl LedgerWriter {
                 "lease {lease_id} cannot start: {}",
                 lease.state.as_str()
             )));
+        }
+        if deadline_passed(&lease, wall_s, monotonic_ns) {
+            tx.execute(
+                "UPDATE leases SET state = 'VOIDED',
+                        stop_requested_wall_s = COALESCE(stop_requested_wall_s, ?2)
+                 WHERE lease_id = ?1",
+                params![lease_id, wall_s],
+            )?;
+            close_unsent_start(&tx, lease_id, wall_s)?;
+            revoke_unused_calibration_in(&tx, lease_id, wall_s)?;
+            append_audit_event(
+                &tx,
+                wall_s,
+                "WARN",
+                &format!("Lease {lease_id} -> VOIDED: deadline passed before its create was sent"),
+            )?;
+            tx.commit()?;
+            return Ok(CreateSend::PastDeadline);
         }
         tx.execute(
             "UPDATE provider_operations SET state = 'SENT', updated_wall_s = ?2
@@ -2434,12 +2603,20 @@ impl LedgerWriter {
             &format!("Lease {lease_id} -> STARTING: create request sent"),
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(CreateSend::Send)
     }
 
     /// Note that an ambiguous create request is about to go out again with the same IDs. The
     /// quiet period and the absence count start over.
-    pub fn record_create_retry(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+    ///
+    /// Past the deadline nothing changes: an earlier attempt left the Mac, so the caller must
+    /// stop the lease.
+    pub fn record_create_retry(
+        &mut self,
+        lease_id: &str,
+        wall_s: i64,
+        monotonic_ns: u64,
+    ) -> Result<CreateSend, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2453,6 +2630,9 @@ impl LedgerWriter {
             return Err(StoreError::Domain(format!(
                 "lease {lease_id} is stopped: no create can be sent"
             )));
+        }
+        if deadline_passed(&lease, wall_s, monotonic_ns) {
+            return Ok(CreateSend::PastDeadline);
         }
         tx.execute(
             "UPDATE provider_operations SET updated_wall_s = ?2 WHERE request_id = ?1",
@@ -2470,10 +2650,12 @@ impl LedgerWriter {
             &format!("Lease {lease_id}: create request sent again with the same IDs"),
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(CreateSend::Send)
     }
 
-    /// Record an answer that does not refuse the create. A calibration approval is used up here.
+    /// Record an answer that does not refuse the create directly. An unknown result uses up a
+    /// calibration approval here. An accepted create uses it up only when the runtime is seen,
+    /// because its operation can still end without capacity.
     ///
     /// A `SENT` create that a restart finds is recorded as `Ambiguous` through this method.
     pub fn record_create_resolution(
@@ -2499,6 +2681,14 @@ impl LedgerWriter {
             CreateResolution::Ambiguous { http_status } => {
                 (ProviderOperationState::Ambiguous, None, *http_status)
             }
+            CreateResolution::NoCapacity => {
+                if lease.runtime_id.is_some() {
+                    return Err(StoreError::Domain(format!(
+                        "lease {lease_id} has a runtime, so its create did not fail"
+                    )));
+                }
+                (ProviderOperationState::Failed, None, None)
+            }
         };
         // A sighting can have settled the create first. That evidence is stronger.
         if create.state != ProviderOperationState::Succeeded {
@@ -2516,12 +2706,14 @@ impl LedgerWriter {
                 ],
             )?;
         }
-        consume_calibration_in(&tx, lease_id, wall_s)?;
+        if state == ProviderOperationState::Ambiguous {
+            consume_calibration_in(&tx, lease_id, wall_s)?;
+        }
         ack_effects_in(&tx, lease_id, "('START_RUNTIME')", wall_s)?;
         append_audit_event(
             &tx,
             wall_s,
-            if state == ProviderOperationState::Ambiguous {
+            if state != ProviderOperationState::Accepted {
                 "WARN"
             } else {
                 "INFO"
@@ -2755,7 +2947,10 @@ impl LedgerWriter {
         Ok(AbsentCheck { confirmations })
     }
 
-    /// Note a runtime of the account that no lease asked for.
+    /// Note a runtime of the account inventory. One that no lease asked for is external.
+    ///
+    /// A runtime of a lease whose removal was confirmed must not be there. It raises a critical
+    /// audit event and queues an emergency delete. Returns true for that case.
     pub fn record_unowned_runtime(
         &mut self,
         profile_id: &str,
@@ -2763,11 +2958,49 @@ impl LedgerWriter {
         runtime_id: &str,
         hardware_key: &str,
         wall_s: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         require_hex64(verified_subject_id, "verified subject")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed: Option<String> = tx
+            .query_row(
+                "SELECT lease_id FROM runtimes
+                 WHERE runtime_id = ?1 AND state = 'REMOVAL_CONFIRMED' AND lease_id IS NOT NULL",
+                params![runtime_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(lease_id) = &removed {
+            tx.execute(
+                "UPDATE runtimes SET state = 'STOPPING', last_seen_wall_s = ?2,
+                        absent_confirmations = 0, last_absent_check_wall_s = NULL
+                 WHERE runtime_id = ?1",
+                params![runtime_id, wall_s],
+            )?;
+            enqueue_effect(
+                &tx,
+                NewOutboxEffect {
+                    idempotency_key: &format!("reappeared:{runtime_id}:{wall_s}"),
+                    lease_id,
+                    effect_kind: "EMERGENCY_KILL",
+                    payload_json: &serde_json::json!({
+                        "lease_id": lease_id,
+                        "reason": "a removed runtime appeared again",
+                        "reappeared": true,
+                        "consecutive_failures": 0,
+                    })
+                    .to_string(),
+                    wall_s,
+                },
+            )?;
+            append_audit_event(
+                &tx,
+                wall_s,
+                "CRITICAL",
+                &format!("Lease {lease_id}: its removed runtime appeared again; delete queued"),
+            )?;
+        }
         let owned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM provider_operations WHERE runtime_id = ?1)",
             params![runtime_id],
@@ -2797,11 +3030,55 @@ impl LedgerWriter {
             }
         }
         tx.commit()?;
+        Ok(removed.is_some())
+    }
+
+    /// The delete of a runtime that appeared again is confirmed. The lease keeps its state, and
+    /// the cooldown of its account starts again.
+    pub fn confirm_reappeared_removal(
+        &mut self,
+        outbox_id: i64,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (lease_id, profile_id): (String, String) = tx.query_row(
+            "SELECT l.lease_id, l.profile_id FROM effect_outbox e
+             JOIN leases l ON l.lease_id = e.lease_id
+             WHERE e.outbox_id = ?1 AND json_extract(e.payload_json, '$.reappeared')",
+            params![outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute(
+            "UPDATE runtimes SET state = 'REMOVAL_CONFIRMED', last_absent_check_wall_s = ?2
+             WHERE lease_id = ?1 AND state = 'STOPPING'",
+            params![lease_id, wall_s],
+        )?;
+        cooldown_start_in(&tx, &profile_id, wall_s)?;
+        tx.execute(
+            "UPDATE effect_outbox SET status = 'ACKED', updated_wall_s = ?2 WHERE outbox_id = ?1",
+            params![outbox_id, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "WARN",
+            &format!("Lease {lease_id}: the runtime that appeared again is removed"),
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// `STARTING` or `UNKNOWN` to `ACTIVE`. The stop latch refuses it.
-    pub fn mark_runtime_active(&mut self, lease_id: &str, wall_s: i64) -> Result<(), StoreError> {
+    ///
+    /// Give the image version that G4 verified: it is stored in the same transaction.
+    pub fn mark_runtime_active(
+        &mut self,
+        lease_id: &str,
+        image_version: Option<&str>,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2816,8 +3093,13 @@ impl LedgerWriter {
             )));
         }
         tx.execute(
-            "UPDATE leases SET state = 'ACTIVE' WHERE lease_id = ?1",
-            params![lease_id],
+            "UPDATE leases SET state = 'ACTIVE', image_version = COALESCE(?2, image_version)
+             WHERE lease_id = ?1",
+            params![lease_id, image_version],
+        )?;
+        tx.execute(
+            "UPDATE runtimes SET image_version = COALESCE(?2, image_version) WHERE lease_id = ?1",
+            params![lease_id, image_version],
         )?;
         ack_effects_in(&tx, lease_id, "('RECONCILE_RUNTIME')", wall_s)?;
         append_audit_event(&tx, wall_s, "INFO", &format!("Lease {lease_id} -> ACTIVE"))?;
@@ -2923,14 +3205,7 @@ impl LedgerWriter {
                     params![lease_id],
                 )?;
                 close_unsent_start(&tx, lease_id, wall_s)?;
-                // The run never started. The person must approve a new one.
-                tx.execute(
-                    "UPDATE approvals SET revoked_wall_s = ?2
-                     WHERE approval_id = (SELECT approval_id FROM leases WHERE lease_id = ?1)
-                       AND kind = 'CALIBRATION'
-                       AND consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL",
-                    params![lease_id, wall_s],
-                )?;
+                revoke_unused_calibration_in(&tx, lease_id, wall_s)?;
                 record.voided.push(lease_id.to_string());
                 append_audit_event(
                     &tx,
@@ -3095,7 +3370,15 @@ impl LedgerWriter {
              WHERE lease_id = ?1",
             params![lease_id, wall_s],
         )?;
-        consume_calibration_in(&tx, &lease_id, wall_s)?;
+        // A refusal or a capacity failure made nothing, so a calibration approval stays usable.
+        let nothing_created = lease.runtime_id.is_none()
+            && lease
+                .create
+                .as_ref()
+                .is_some_and(|c| c.state == ProviderOperationState::Failed);
+        if !nothing_created {
+            consume_calibration_in(&tx, &lease_id, wall_s)?;
+        }
         release_in(&tx, &lease_id, wall_s)?;
         append_audit_event(
             &tx,

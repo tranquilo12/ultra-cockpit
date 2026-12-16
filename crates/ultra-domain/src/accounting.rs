@@ -129,6 +129,76 @@ pub fn compute_g11_calibrated_rate(
         .map_err(|_| G11Error::Overflow)
 }
 
+/// One measured burn sample of one runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct G11Sample {
+    /// Verified time for which the runtime ran, from its first sighting. The time that the
+    /// provider needed to create it does not count.
+    pub active_s: u64,
+    /// Time from the first sighting to the end of the balance change. At least `active_s`.
+    pub window_s: u64,
+    /// Balance decrease over the window. A negative value is an increase.
+    pub delta_mcu: i64,
+    /// Highest live rate of a reading while the runtime was up.
+    pub live_rate_max_mcu_h: MilliCu,
+    /// Another runtime used the account, so no rate belongs to this one alone.
+    pub external_activity: bool,
+    /// The balance rose between two consecutive readings.
+    pub balance_increased: bool,
+}
+
+/// What one burn sample says about G11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum G11Verdict {
+    /// The sample proves this calibrated rate.
+    Proven(MilliCu),
+    /// The runtime burned faster than its planned maximum.
+    Exceeded(MilliCu),
+    /// The balance rose, so the balance change proves nothing.
+    Inconclusive,
+    /// Too short, shared with another runtime, or without consumption.
+    NotMeasurable,
+}
+
+/// The one rule for a G11 sample. `planned_max_mcu_h` is the rate that a production lease
+/// reserved for; a calibration has none, because it measures the rate.
+///
+/// A live rate above the plan counts at once. All other results need
+/// [`G11_MIN_DURATION_S`] of verified run time.
+pub fn evaluate_g11_sample(sample: &G11Sample, planned_max_mcu_h: Option<MilliCu>) -> G11Verdict {
+    if sample.external_activity {
+        return G11Verdict::NotMeasurable;
+    }
+    let above_plan = |rate: MilliCu| planned_max_mcu_h.is_some_and(|max| rate > max);
+    if above_plan(sample.live_rate_max_mcu_h) {
+        return G11Verdict::Exceeded(sample.live_rate_max_mcu_h);
+    }
+    if sample.active_s < G11_MIN_DURATION_S {
+        return G11Verdict::NotMeasurable;
+    }
+    if sample.balance_increased || sample.delta_mcu < 0 {
+        return G11Verdict::Inconclusive;
+    }
+    if sample.delta_mcu == 0 {
+        return G11Verdict::NotMeasurable;
+    }
+    let window_s = sample.window_s.max(sample.active_s);
+    let delta_rate = (u128::from(sample.delta_mcu.unsigned_abs()) * 3_600)
+        .div_ceil(u128::from(window_s));
+    let delta_rate = MilliCu(i64::try_from(delta_rate).unwrap_or(i64::MAX));
+    if above_plan(delta_rate) {
+        return G11Verdict::Exceeded(delta_rate);
+    }
+    compute_g11_calibrated_rate(
+        window_s,
+        sample.live_rate_max_mcu_h,
+        sample.delta_mcu,
+        false,
+        false,
+    )
+    .map_or(G11Verdict::NotMeasurable, G11Verdict::Proven)
+}
+
 /// Conservative burn estimate for one lease in the settlement window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseBurnEstimate {
@@ -361,6 +431,52 @@ mod tests {
             compute_g11_calibrated_rate(600, MilliCu::ZERO, i64::MAX, false, false),
             Err(G11Error::Overflow)
         );
+    }
+
+    #[test]
+    fn g11_samples_need_600_s_of_run_time_and_a_balance_that_only_falls() {
+        let good = G11Sample {
+            active_s: 600,
+            window_s: 600,
+            delta_mcu: 431,
+            live_rate_max_mcu_h: MilliCu(2_588),
+            external_activity: false,
+            balance_increased: false,
+        };
+        let verdict = |sample: G11Sample, plan| evaluate_g11_sample(&sample, plan);
+        assert_eq!(verdict(good, None), G11Verdict::Proven(MilliCu(2_977)));
+        let short = G11Sample {
+            active_s: 599,
+            window_s: 3_600,
+            ..good
+        };
+        assert_eq!(verdict(short, None), G11Verdict::NotMeasurable);
+        let rose = G11Sample {
+            balance_increased: true,
+            ..good
+        };
+        assert_eq!(verdict(rose, None), G11Verdict::Inconclusive);
+        let shared = G11Sample {
+            external_activity: true,
+            ..good
+        };
+        assert_eq!(verdict(shared, Some(MilliCu(1))), G11Verdict::NotMeasurable);
+
+        // The plan is a maximum: equal passes, one more fails.
+        let plan = Some(MilliCu(2_588));
+        assert_eq!(verdict(good, plan), G11Verdict::Proven(MilliCu(2_977)));
+        let fast = G11Sample {
+            live_rate_max_mcu_h: MilliCu(2_589),
+            active_s: 0,
+            ..good
+        };
+        assert_eq!(verdict(fast, plan), G11Verdict::Exceeded(MilliCu(2_589)));
+        // 432 mCU in 600 s is 2,592 mCU/h.
+        let drained = G11Sample {
+            delta_mcu: 432,
+            ..good
+        };
+        assert_eq!(verdict(drained, plan), G11Verdict::Exceeded(MilliCu(2_592)));
     }
 
     #[test]
