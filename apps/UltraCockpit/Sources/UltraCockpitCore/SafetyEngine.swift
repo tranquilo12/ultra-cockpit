@@ -381,7 +381,10 @@ public enum SafetyEngine {
                 return (acct.monitor ?? acct.colabApi?.monitor)?.current(at: nowWallS, connected: true)
             }
             let totalAssign = readings.reduce(UInt32(0)) { $0 + $1.activeAssignments }
-            let assignWord = totalAssign == 1 ? "1 assignment" : "\(totalAssign) assignments"
+            // With no current reading the count is unknown. It is not zero.
+            let assignWord = readings.isEmpty
+                ? "assignments unknown"
+                : (totalAssign == 1 ? "1 assignment" : "\(totalAssign) assignments")
             laneMeta = "\(readings.count)/\(enabledAccounts.count) accts · \(assignWord)"
         } else if monitor != nil {
             laneMeta = current?.assignmentLabel ?? "Assignments unknown"

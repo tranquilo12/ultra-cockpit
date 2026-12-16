@@ -19,8 +19,19 @@ enum ControlCentreTab: Int, CaseIterable, Identifiable {
 /// The companion window: one spine with a status line, four tabs and the current section.
 struct ControlCentreView: View {
     @Bindable var store: CockpitStore
-    @State private var tab: ControlCentreTab = .runtimes
+    @State private var tab: ControlCentreTab
+    private let initialSleepPolicy: SleepPolicy
     @Environment(\.colorScheme) private var scheme
+
+    /// The window always opens with the defaults. The offscreen renderer selects other states.
+    init(
+        store: CockpitStore, initialTab: ControlCentreTab = .runtimes,
+        initialSleepPolicy: SleepPolicy = .stopOnSleep
+    ) {
+        self.store = store
+        _tab = State(initialValue: initialTab)
+        self.initialSleepPolicy = initialSleepPolicy
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -112,7 +123,9 @@ struct ControlCentreView: View {
         if let snapshot = store.snapshot {
             switch tab {
             case .runtimes: RuntimesStopView(store: store, snapshot: snapshot)
-            case .launch: LaunchCalibrationView(store: store, snapshot: snapshot)
+            case .launch:
+                LaunchCalibrationView(
+                    store: store, snapshot: snapshot, initialSleepPolicy: initialSleepPolicy)
             case .budgets: BudgetsSettlementsView(store: store, snapshot: snapshot)
             case .accounts: AccountsGatesView(store: store, snapshot: snapshot)
             }

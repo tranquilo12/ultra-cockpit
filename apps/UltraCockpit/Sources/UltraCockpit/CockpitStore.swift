@@ -88,6 +88,13 @@ final class CockpitStore {
     private var stopsInFlight: [String: Set<String>] = [:]
 
     var lastAdmissionDecision: RuntimeAdmissionDecision? { lastAdmission?.decision }
+    #if DEBUG
+    /// Display state for the offscreen renderer. A calibration start needs a real Touch ID prompt,
+    /// so a test cannot reach its refusal through the socket. This sends nothing to the daemon.
+    func showAdmissionForRendering(_ outcome: AdmissionOutcome) {
+        lastAdmission = outcome
+    }
+    #endif
     /// Independent of `isBusyAction`: a stop never waits for a sync or a probe.
     var isStoppingAction: Bool { !stopsInFlight.isEmpty }
     var stoppingLeaseIds: Set<String> { stopsInFlight.values.reduce(into: []) { $0.formUnion($1) } }
@@ -529,7 +536,9 @@ final class CockpitStore {
                 nextInactiveSummary = nil
             }
         }
-        if agyScopeTag != nextAgyTag { agyScopeTag = nextAgyTag }
+        // With no daemon, each quota value on screen is an old one.
+        let shownAgyTag = latestDaemonConnected || nextAgyTag.isEmpty ? nextAgyTag : "Last known"
+        if agyScopeTag != shownAgyTag { agyScopeTag = shownAgyTag }
         if inactiveAgySummary != nextInactiveSummary { inactiveAgySummary = nextInactiveSummary }
 
         let knownAge = latestSnapshot.flatMap {

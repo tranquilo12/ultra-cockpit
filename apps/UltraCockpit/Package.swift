@@ -45,6 +45,15 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
+        ),
+        // Draws the real HUD and Control Centre offscreen. Writes PNGs only on request.
+        .testTarget(
+            name: "UltraCockpitRenderTests",
+            dependencies: ["UltraCockpit", "UltraCockpitCore", "CUltraShm"],
+            path: "Tests/UltraCockpitRenderTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
         )
     ]
 )

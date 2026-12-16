@@ -135,21 +135,35 @@ struct PopoverView: View {
                 Text(prefix + hardware)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(HudInk.primary(colorScheme))
-                Text("\(lease.owner_id) · \(lease.state.shortLabel)")
+                    .fixedSize()
+                Text(lease.owner_id)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(HudInk.secondary(colorScheme))
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(lease.owner_id)
                 Spacer(minLength: 4)
                 Text(CockpitFormatters.cuRate(lease.rate_max_mcu_h))
                     .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(HudInk.primary(colorScheme))
+                    .fixedSize()
             }
             .accessibilityElement(children: .combine)
+            // The state and the reservation never shorten. Only the job label does.
             HStack(spacing: 6) {
-                Text("\(lease.job_label) · Reserved \(CockpitFormatters.cuShort(lease.reserved_mcu)) CU")
-                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                Text(lease.state.shortLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(HudInk.primary(colorScheme))
+                    .fixedSize()
+                Text("· \(lease.job_label)")
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(HudInk.muted(colorScheme))
                     .lineLimit(1)
+                    .help(lease.job_label)
+                Text("· Reserved \(ColabMonitor.units(lease.reserved_mcu)) CU")
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(HudInk.muted(colorScheme))
+                    .fixedSize()
                 Spacer(minLength: 4)
                 QuietCapsuleButton(
                     title: stopping ? "Stopping…" : "Stop",
@@ -208,8 +222,8 @@ struct PopoverView: View {
                 }
             }
         } else {
+            // One row, with the two buttons apart: the HUD has no scroll view.
             HStack {
-                Spacer()
                 QuietCapsuleButton(
                     title: "Stop All…",
                     tint: HudInk.critical(colorScheme),
@@ -217,8 +231,22 @@ struct PopoverView: View {
                 ) {
                     frozenStopAll = SafetyEngine.freezeStopAll(snap)
                 }
+                Spacer()
+                controlCentreButton
             }
         }
+    }
+
+    private var controlCentreButton: some View {
+        QuietCapsuleButton(
+            title: "Control Centre",
+            systemName: "macwindow",
+            help: "Open the Control Centre (⌘O)"
+        ) {
+            onOpenControlCentre?()
+        }
+        .keyboardShortcut("o", modifiers: .command)
+        .accessibilityHint("Runtimes, launch, budgets and accounts.")
     }
 
     // MARK: - Tile 1: Two-Tier Status & Active Compute Lanes
@@ -375,17 +403,12 @@ struct PopoverView: View {
                         .foregroundStyle(HudInk.warning(colorScheme))
                 }
 
-                HStack {
-                    Spacer()
-                    QuietCapsuleButton(
-                        title: "Control Centre",
-                        systemName: "macwindow",
-                        help: "Open the Control Centre (⌘O)"
-                    ) {
-                        onOpenControlCentre?()
+                // The Stop All row holds this button while open runtimes show.
+                if frozenStopAll != nil || snap.map({ SafetyEngine.openLeaseIds($0).isEmpty }) ?? true {
+                    HStack {
+                        Spacer()
+                        controlCentreButton
                     }
-                    .keyboardShortcut("o", modifiers: .command)
-                    .accessibilityHint("Runtimes, launch, budgets and accounts.")
                 }
             }
             .padding(.horizontal, 14)
@@ -771,7 +794,11 @@ struct PopoverView: View {
                         .foregroundStyle(HudInk.secondary(colorScheme))
                 }
             } else {
-                Text("No verified Google balance yet")
+                // An old reading is not the same as no reading.
+                let checkedBefore = accounts.contains {
+                    ($0.monitor ?? $0.colabApi?.monitor)?.check?.reading != nil
+                }
+                Text(checkedBefore ? "No current Google balance" : "No verified Google balance yet")
                     .font(.system(size: 12))
                     .foregroundStyle(HudInk.warning(colorScheme))
             }
@@ -820,7 +847,7 @@ struct PopoverView: View {
         } else {
             dotTone = .muted
             outlined = true
-            rightValue = "Unchecked"
+            rightValue = !connected ? "Unknown" : (mon?.check == nil ? "Unchecked" : "Stale")
             valueColor = HudInk.muted(colorScheme)
         }
 

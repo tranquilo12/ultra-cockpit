@@ -26,7 +26,7 @@ enum HudInk {
     static func warning(_ scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 1.0, green: 0.72, blue: 0.25)
-            : Color(red: 0.74, green: 0.38, blue: 0.0)
+            : Color(red: 0.66, green: 0.33, blue: 0.0)
     }
 
     static func critical(_ scheme: ColorScheme) -> Color {

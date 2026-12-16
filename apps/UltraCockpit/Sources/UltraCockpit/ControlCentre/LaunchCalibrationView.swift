@@ -18,13 +18,19 @@ struct LaunchCalibrationView: View {
     @State private var ownerId = "ultra-cockpit"
     @State private var hardwareKey = CanonicalCalibrationDiagnostic.defaultHardwareKey
     @State private var workload: WorkloadProfile = .interactiveCompute
-    @State private var sleepPolicy: SleepPolicy = .stopOnSleep
+    @State private var sleepPolicy: SleepPolicy
     @State private var ttlMinutes = 30.0
     @State private var jobLabel = "interactive"
     @State private var calibrationAccountId = ""
     @State private var calibrationOwnerId = "ultra-cockpit"
     @State private var message: String?
     @Environment(\.colorScheme) private var scheme
+
+    init(store: CockpitStore, snapshot: CockpitSnapshot, initialSleepPolicy: SleepPolicy) {
+        self.store = store
+        self.snapshot = snapshot
+        _sleepPolicy = State(initialValue: initialSleepPolicy)
+    }
 
     private var accounts: [AccountSnapshotView] {
         snapshot.accounts.filter(\.profile.enabled)

@@ -80,7 +80,8 @@ struct RuntimesStopView: View {
             CCNumber(column: "Reserved CU", value: CC.cu(lease.reserved_mcu))
             CCNumber(
                 column: "Time to deadline",
-                value: CC.countdown(to: lease.deadline_wall_s, now: store.clockWallS))
+                value: lease.release_confirmed_wall_s == nil
+                    ? CC.countdown(to: lease.deadline_wall_s, now: store.clockWallS) : "—")
             HStack(spacing: 6) {
                 Button(stopping ? "Stopping…" : "Stop") {
                     store.stopSelected(
@@ -268,6 +269,8 @@ struct RuntimesStopView: View {
                         Rectangle()
                             .fill(at == nil ? HudInk.divider(scheme) : HudInk.primary(scheme))
                             .frame(height: at == nil ? 1 : 2)
+                            // A fixed slot keeps the labels of all stages on one line.
+                            .frame(height: 2, alignment: .bottom)
                         Text(name)
                             .font(CC.note)
                             .foregroundStyle(HudInk.muted(scheme))
