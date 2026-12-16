@@ -441,35 +441,14 @@ pub struct ColabUsageReading {
     pub active_assignments: u32,
 }
 
-/// Floor a finite, non-negative CU value to whole mCU.
+/// Floor a finite, non-negative CU value to whole mCU using exact decimal conversion.
 pub fn floor_cu_to_mcu(cu: f64) -> Option<MilliCu> {
-    if !cu.is_finite() || cu < 0.0 {
-        return None;
-    }
-    let value = (cu * 1000.0).floor();
-    if value >= 9_223_372_036_854_775_808.0 {
-        return None;
-    }
-    Some(MilliCu(value as i64))
+    ultra_domain::floor_cu_to_mcu(cu).ok()
 }
 
-/// Round up rates, except when the nearest mCU divided by 1000 equals the input.
-/// The equality check avoids a multiplication artifact for exact decimal mCU values.
+/// Ceil a finite, non-negative CU/h rate to whole mCU/h using exact decimal conversion.
 pub fn ceil_rate_to_mcu_h(rate: f64) -> Option<MilliCu> {
-    if !rate.is_finite() || rate < 0.0 {
-        return None;
-    }
-    let scaled = rate * 1000.0;
-    let nearest = scaled.round();
-    let value = if nearest / 1000.0 == rate {
-        nearest
-    } else {
-        scaled.ceil()
-    };
-    if value >= 9_223_372_036_854_775_808.0 {
-        return None;
-    }
-    Some(MilliCu(value as i64))
+    ultra_domain::ceil_rate_to_mcu_h(rate).ok()
 }
 
 /// Pure parser for official `google-colab-cli` `colab usage` output.
@@ -1082,6 +1061,7 @@ mod tests {
     #[test]
     fn conservative_float_conversion_rejects_invalid_values() {
         assert_eq!(floor_cu_to_mcu(123.4569), Some(MilliCu(123_456)));
+        assert_eq!(floor_cu_to_mcu(1.001), Some(MilliCu(1_001)));
         assert_eq!(ceil_rate_to_mcu_h(2.5881), Some(MilliCu(2_589)));
         assert_eq!(ceil_rate_to_mcu_h(2.588), Some(MilliCu(2_588)));
         for value in [
