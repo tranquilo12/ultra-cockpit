@@ -6,7 +6,7 @@
   <string>local.ultra-cockpit.menubar</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/shriramsunder/.local/share/ultra-cockpit/UltraCockpit.app/Contents/MacOS/UltraCockpit</string>
+    <string>/Users/shriramsunder/.local/share/ultra-cockpit/current/UltraCockpit.app/Contents/MacOS/UltraCockpit</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

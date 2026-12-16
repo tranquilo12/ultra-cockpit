@@ -30,6 +30,11 @@ use ultra_gates::{run_host_doctor, synthetic_doctor_report};
 use ultra_store::{LedgerReader, LedgerWriter, OpenMode};
 use uuid::Uuid;
 
+// The daemon's lock source, so that both writers obey one lock protocol. This crate does not
+// depend on `ultra-control`, which would add its HTTP stack to this binary.
+#[path = "../../ultra-control/src/lock.rs"]
+mod lock;
+
 #[derive(Parser)]
 #[command(
     name = "ultra",
@@ -347,6 +352,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Init => {
+            let _lock = lock::LedgerLock::acquire_for_db(&db)?;
             let w = LedgerWriter::open_file(&db, OpenMode::CreateOrOpen, now_wall_s())?;
             println!(
                 "Initialized SQLite {} STRICT/WAL ledger at {} (schema v{}).",

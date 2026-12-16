@@ -1,53 +1,377 @@
 #!/usr/bin/env bash
+# Build, sign and install Ultra Cockpit as a versioned release.
+#
+#   <root>/releases/<release-id>/{ultra-daemon,ultra,UltraCockpit.app}
+#   <root>/current            -> <root>/releases/<release-id>
+#   <root>/UltraCockpit.app   -> current/UltraCockpit.app
+#
+# <root> is ~/.local/share/ultra-cockpit, or .build/staging with --no-install.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 STATE_DIR="$HOME/.local/share/ultra-cockpit"
-APP_DIR="$STATE_DIR/UltraCockpit.app"
+DB_PATH="$STATE_DIR/cockpit.db"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 DAEMON_LABEL="local.ultra-cockpit.daemon"
 MENUBAR_LABEL="local.ultra-cockpit.menubar"
+TEAM_ID="G79P94VFF2"
+# Apple Development certificate of team G79P94VFF2.
+DEFAULT_SIGN_IDENTITY="2892CAA0B06A388DFCBE876A5121388B4AE0909F"
+UID_NUM="$(id -u)"
 
+usage() {
+  cat <<'USAGE'
+Usage: build_app.sh [--release-id ID] [--sign-identity ID | --adhoc-sign] [--skip-rust] [--no-install]
+       build_app.sh --rollback RELEASE_ID --restore-backup BACKUP_DB
+
+  --release-id ID        Release name (default: UTC time and short commit).
+  --sign-identity ID     Signing identity (default: $ULTRA_SIGN_IDENTITY or the team certificate).
+  --adhoc-sign           Ad hoc signature without hardened runtime. Needs --no-install.
+  --skip-rust            Use the Rust binaries that are in target/release-staging.
+  --no-install           Stage into .build/staging. Do not change LaunchAgents or live state.
+  --rollback ID          Activate an installed release again. Needs --restore-backup.
+  --restore-backup PATH  Ledger backup to restore during --rollback.
+USAGE
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+usage_error() {
+  echo "ERROR: $*" >&2
+  usage >&2
+  exit 2
+}
+
+# The id becomes a directory name, so it cannot hold a path separator or start with a dot.
+valid_id() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+RELEASE_ID=""
+SIGN_IDENTITY="${ULTRA_SIGN_IDENTITY:-$DEFAULT_SIGN_IDENTITY}"
+ADHOC_SIGN=0
 SKIP_RUST=0
 NO_INSTALL=0
-for arg in "$@"; do
-  case "$arg" in
-    --skip-rust) SKIP_RUST=1 ;;
-    --no-install) NO_INSTALL=1 ;;
-    *)
-      echo "Unknown option: $arg (supported: --skip-rust, --no-install)" >&2
-      exit 2
+ROLLBACK_ID=""
+RESTORE_BACKUP=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release-id | --sign-identity | --rollback | --restore-backup)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || usage_error "$1 needs a value"
+      case "$1" in
+        --release-id) RELEASE_ID="$2" ;;
+        --sign-identity) SIGN_IDENTITY="$2" ;;
+        --rollback) ROLLBACK_ID="$2" ;;
+        --restore-backup) RESTORE_BACKUP="$2" ;;
+      esac
+      shift 2
       ;;
+    --adhoc-sign)
+      ADHOC_SIGN=1
+      shift
+      ;;
+    --skip-rust)
+      SKIP_RUST=1
+      shift
+      ;;
+    --no-install)
+      NO_INSTALL=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) usage_error "unknown option: $1" ;;
   esac
 done
 
+if [[ -n "$ROLLBACK_ID$RESTORE_BACKUP" ]]; then
+  [[ -n "$ROLLBACK_ID" && -n "$RESTORE_BACKUP" ]] ||
+    usage_error "--rollback and --restore-backup go together"
+  [[ "$NO_INSTALL$ADHOC_SIGN$SKIP_RUST" == "000" && -z "$RELEASE_ID" ]] ||
+    usage_error "--rollback does not accept build options"
+  valid_id "$ROLLBACK_ID" || usage_error "invalid release id: $ROLLBACK_ID"
+fi
+if [[ "$ADHOC_SIGN" -eq 1 ]]; then
+  [[ "$NO_INSTALL" -eq 1 ]] || usage_error "--adhoc-sign is for staging only; add --no-install"
+  SIGN_IDENTITY="-"
+fi
+
+# --- Verification ------------------------------------------------------------
+
+sql() {
+  sqlite3 -batch -bail -noheader -list -init /dev/null "$@"
+}
+
+assert_integrity() {
+  local result
+  result="$(sql "$1" 'PRAGMA integrity_check;')" || die "cannot read database: $1"
+  [[ "$result" == "ok" ]] || die "integrity check failed: $1: $result"
+}
+
+verify_signature() {
+  local info
+  codesign --verify --deep --strict "$1" || die "signature verification failed: $1"
+  if [[ "$ADHOC_SIGN" -eq 0 ]]; then
+    info="$(codesign --display --verbose=4 "$1" 2>&1)" || die "cannot read signature: $1"
+    grep -qx "TeamIdentifier=$TEAM_ID" <<<"$info" || die "TeamIdentifier is not $TEAM_ID: $1"
+  fi
+}
+
+verify_release() {
+  local item
+  for item in ultra-daemon ultra UltraCockpit.app; do
+    [[ -e "$1/$item" ]] || die "release is incomplete: $1/$item"
+    verify_signature "$1/$item"
+  done
+}
+
+# --- Activation --------------------------------------------------------------
+
+# `mv -h` renames over the old link in one step and does not follow it into its directory.
+flip_link() {
+  local target="$1" link="$2"
+  [[ -L "$link" || ! -e "$link" ]] || die "not a symbolic link: $link"
+  ln -sfn "$target" "$link.next"
+  mv -fh "$link.next" "$link"
+}
+
+activate_release() {
+  local root="$1" id="$2"
+  local app="$1/UltraCockpit.app"
+  # An older install left a real directory here. `ln -sfn` would put the link inside it.
+  if [[ -d "$app" && ! -L "$app" ]]; then
+    if [[ "$root" == "$STATE_DIR" ]]; then
+      mkdir -p "$STATE_DIR/legacy"
+      mv "$app" "$STATE_DIR/legacy/UltraCockpit.app.$(date -u +%Y%m%dT%H%M%SZ)"
+    else
+      rm -rf "$app"
+    fi
+  fi
+  flip_link "$root/releases/$id" "$root/current"
+  flip_link "current/UltraCockpit.app" "$app"
+}
+
+# --- LaunchAgents and live ledger --------------------------------------------
+
+agent_loaded() {
+  launchctl print "gui/$UID_NUM/$1" >/dev/null 2>&1
+}
+
+agent_pid() {
+  launchctl print "gui/$UID_NUM/$1" 2>/dev/null |
+    awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true
+}
+
+stop_agent() {
+  local label="$1"
+  agent_loaded "$label" || return 0
+  launchctl bootout "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
+  for _ in $(seq 1 50); do
+    agent_loaded "$label" || return 0
+    sleep 0.1
+  done
+  die "LaunchAgent is still loaded after 5 s: $label"
+}
+
+# The menu bar app can start the daemon, so it stops first.
+stop_agents() {
+  local pid
+  pid="$(agent_pid "$DAEMON_LABEL")"
+  stop_agent "$MENUBAR_LABEL"
+  stop_agent "$DAEMON_LABEL"
+  if [[ -n "$pid" ]]; then
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || return 0
+      sleep 0.1
+    done
+    die "ultra-daemon (pid $pid) did not exit within 5 s"
+  fi
+}
+
+# Catches a daemon that launchd does not manage, also an old one without the ledger lock.
+assert_ledger_closed() {
+  local holders
+  holders="$(/usr/sbin/lsof -t -- "$DB_PATH" 2>/dev/null || true)"
+  [[ -z "$holders" ]] || die "cockpit.db is still open by pid: ${holders//$'\n'/ }"
+}
+
+install_agent() {
+  local label="$1"
+  local plist="$LAUNCH_AGENTS_DIR/$label.plist"
+  sed -e "s|/Users/shriramsunder|$HOME|g" "$REPO_ROOT/launchd/$label.plist" >"$plist"
+  launchctl bootstrap "gui/$UID_NUM" "$plist"
+  launchctl kickstart -k "gui/$UID_NUM/$label"
+}
+
+start_agents() {
+  local socket="$STATE_DIR/daemon.sock"
+  mkdir -p "$LAUNCH_AGENTS_DIR"
+  # A socket that an old daemon left would satisfy the wait below.
+  rm -f "$socket"
+  echo "[launchd] Starting $DAEMON_LABEL..."
+  install_agent "$DAEMON_LABEL"
+  for _ in $(seq 1 100); do
+    [[ -S "$socket" ]] && break
+    sleep 0.1
+  done
+  [[ -S "$socket" ]] || die "daemon.sock did not appear; see $STATE_DIR/daemon.stderr.log"
+  echo "[launchd] Starting $MENUBAR_LABEL..."
+  install_agent "$MENUBAR_LABEL"
+  # `kickstart -k` can replace the daemon after the first socket, so try more than one time.
+  for _ in $(seq 1 25); do
+    "$STATE_DIR/current/ultra" --socket "$socket" status 2>/dev/null && return 0
+    sleep 0.2
+  done
+  die "ultra status failed; see $STATE_DIR/daemon.stderr.log"
+}
+
+backup_ledger() {
+  local dir="$1"
+  (umask 077 && mkdir -p "$dir")
+  (umask 077 && sql -cmd '.timeout 5000' "$DB_PATH" ".backup '$dir/cockpit.db'") ||
+    die "ledger backup failed"
+  [[ -s "$dir/cockpit.db" ]] || die "ledger backup is empty: $dir/cockpit.db"
+  assert_integrity "$dir/cockpit.db"
+  echo "[backup] $dir/cockpit.db"
+}
+
+assert_no_open_leases() {
+  local count
+  [[ -f "$DB_PATH" ]] || return 0
+  count="$(sql -cmd '.timeout 5000' "$DB_PATH" \
+    "SELECT COUNT(*) FROM leases WHERE state NOT IN ('RELEASED','VOIDED');")" ||
+    die "cannot read the lease table; rollback refused"
+  [[ "$count" == "0" ]] || die "rollback refused: $count lease(s) are not released"
+}
+
+# --- Cleanup -----------------------------------------------------------------
+
+WORK_DIR=""
+AGENTS_STOPPED=0
+SAFETY_BACKUP=""
+
+on_exit() {
+  local status=$? label plist
+  # Release the rollback's ledger lock before a daemon starts again.
+  exec 9>&-
+  if [[ -n "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
+  if [[ "$status" -ne 0 && "$AGENTS_STOPPED" -eq 1 ]]; then
+    echo "[recover] Starting the installed LaunchAgents again..." >&2
+    for label in "$DAEMON_LABEL" "$MENUBAR_LABEL"; do
+      plist="$LAUNCH_AGENTS_DIR/$label.plist"
+      if [[ -f "$plist" ]]; then
+        launchctl bootstrap "gui/$UID_NUM" "$plist" >/dev/null 2>&1 || true
+      fi
+    done
+    if [[ -n "$SAFETY_BACKUP" ]]; then
+      echo "[recover] The ledger from before this rollback is in $SAFETY_BACKUP" >&2
+    fi
+  fi
+}
+trap on_exit EXIT
+
+# --- Rollback ----------------------------------------------------------------
+
+rollback() {
+  local release="$STATE_DIR/releases/$ROLLBACK_ID" schema_rows safety
+
+  [[ -d "$release" ]] || die "release is not installed: $release"
+  # sqlite3 creates a missing file and then reports it as "ok", so examine the file first.
+  [[ -s "$RESTORE_BACKUP" ]] || die "backup is missing or empty: $RESTORE_BACKUP"
+  [[ ! -s "$RESTORE_BACKUP-wal" ]] || die "backup has a WAL file; make it with sqlite3 .backup"
+  [[ ! "$RESTORE_BACKUP" -ef "$DB_PATH" ]] || die "backup is the live ledger"
+  assert_integrity "$RESTORE_BACKUP"
+  schema_rows="$(sql "$RESTORE_BACKUP" 'SELECT COUNT(*) FROM schema_migrations;')" ||
+    die "backup is not a cockpit ledger: $RESTORE_BACKUP"
+  [[ "$schema_rows" -gt 0 ]] || die "backup is not a cockpit ledger: $RESTORE_BACKUP"
+  verify_release "$release"
+  assert_no_open_leases
+
+  AGENTS_STOPPED=1
+  stop_agents
+  # Hold the daemon's own flock while the ledger changes.
+  (umask 077 && : >>"$STATE_DIR/daemon.lock")
+  exec 9>>"$STATE_DIR/daemon.lock"
+  lockf -s -t 5 9 || die "another process holds the ledger lock"
+  assert_ledger_closed
+  # A lease can arrive between the first check and the stop.
+  assert_no_open_leases
+
+  if [[ -f "$DB_PATH" ]]; then
+    safety="$STATE_DIR/backups/pre-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+    backup_ledger "$safety"
+    SAFETY_BACKUP="$safety/cockpit.db"
+  fi
+  cp "$RESTORE_BACKUP" "$DB_PATH.restore"
+  chmod 600 "$DB_PATH.restore"
+  # SQLite would apply the WAL of the replaced ledger to the restored file.
+  rm -f "$DB_PATH-wal" "$DB_PATH-shm"
+  mv -f "$DB_PATH.restore" "$DB_PATH"
+  activate_release "$STATE_DIR" "$ROLLBACK_ID"
+
+  exec 9>&-
+  start_agents
+  AGENTS_STOPPED=0
+  echo "[done] Rolled back to $ROLLBACK_ID"
+}
+
+if [[ -n "$ROLLBACK_ID" ]]; then
+  rollback
+  exit 0
+fi
+
+# --- Build -------------------------------------------------------------------
+
+if [[ -z "$RELEASE_ID" ]]; then
+  SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD)" || die "cannot read the commit id"
+  RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-$SHORT_SHA"
+fi
+valid_id "$RELEASE_ID" || usage_error "invalid release id: $RELEASE_ID"
+
 if [[ "$NO_INSTALL" -eq 1 ]]; then
-  # launchd runs the normal target/release binary. Never replace it during staging.
-  export CARGO_TARGET_DIR="$REPO_ROOT/target/r1-offline"
-  APP_DIR="$SCRIPT_DIR/.build/staging/UltraCockpit.app"
+  ROOT="$SCRIPT_DIR/.build/staging"
 else
+  ROOT="$STATE_DIR"
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
 fi
+RELEASE_DIR="$ROOT/releases/$RELEASE_ID"
+[[ ! -e "$RELEASE_DIR" ]] || die "release exists and is immutable: $RELEASE_DIR"
 
+# A separate target directory: never replace binaries in target/release.
+export CARGO_TARGET_DIR="$REPO_ROOT/target/release-staging"
 if [[ "$SKIP_RUST" -eq 0 ]]; then
   echo "[build] Compiling ultra and ultra-daemon (release)..."
   (cd "$REPO_ROOT" && cargo build --locked --release --bin ultra --bin ultra-daemon)
 fi
+for bin in ultra ultra-daemon; do
+  [[ -x "$CARGO_TARGET_DIR/release/$bin" ]] ||
+    die "binary not found: $CARGO_TARGET_DIR/release/$bin"
+done
 
 echo "[build] Compiling UltraCockpit (release)..."
 (cd "$SCRIPT_DIR" && swift build -c release)
 BIN_DIR="$(cd "$SCRIPT_DIR" && swift build -c release --show-bin-path)"
 BIN_PATH="$BIN_DIR/UltraCockpit"
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "ERROR: release binary not found at $BIN_PATH" >&2
-  exit 1
-fi
+[[ -x "$BIN_PATH" ]] || die "release binary not found at $BIN_PATH"
 
-echo "[package] Packaging $APP_DIR..."
-rm -rf "$APP_DIR"
+# --- Package and sign --------------------------------------------------------
+
+echo "[package] Packaging release $RELEASE_ID..."
+WORK_DIR="$ROOT/releases/.partial-$RELEASE_ID"
+APP_DIR="$WORK_DIR/UltraCockpit.app"
+rm -rf "$WORK_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+cp "$CARGO_TARGET_DIR/release/ultra-daemon" "$CARGO_TARGET_DIR/release/ultra" "$WORK_DIR/"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/UltraCockpit"
 chmod +x "$APP_DIR/Contents/MacOS/UltraCockpit"
 
@@ -82,49 +406,48 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$ADHOC_SIGN" -eq 0 ]]; then
+  SIGN_ARGS+=(--options runtime --timestamp=none)
+fi
+codesign "${SIGN_ARGS[@]}" "$WORK_DIR/ultra-daemon"
+codesign "${SIGN_ARGS[@]}" "$WORK_DIR/ultra"
+codesign "${SIGN_ARGS[@]}" --deep "$APP_DIR"
+verify_release "$WORK_DIR"
+
+# The release appears under its final name only when it is complete and verified.
+mv "$WORK_DIR" "$RELEASE_DIR"
+WORK_DIR=""
 
 if [[ "$NO_INSTALL" -eq 1 ]]; then
-  echo "[done] Packaged $APP_DIR (--no-install skipped LaunchAgent installation)"
+  activate_release "$ROOT" "$RELEASE_ID"
+  echo "[done] Staged $RELEASE_DIR (--no-install: LaunchAgents and live state not changed)"
   exit 0
 fi
 
-mkdir -p "$LAUNCH_AGENTS_DIR"
-UID_NUM="$(id -u)"
+# --- Install -----------------------------------------------------------------
 
-install_agent() {
-  local label="$1"
-  local src_plist="$2"
-  local dst_plist="$LAUNCH_AGENTS_DIR/$label.plist"
-
-  sed \
-    -e "s|/Users/shriramsunder/Projects/ultra-cockpit|$REPO_ROOT|g" \
-    -e "s|/Users/shriramsunder|$HOME|g" \
-    "$src_plist" > "$dst_plist"
-
-  if launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
-    launchctl bootout "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || break
-      sleep 0.25
-    done
+PREVIOUS_RELEASE="$(readlink "$STATE_DIR/current" 2>/dev/null || true)"
+BACKUP_DIR="$STATE_DIR/backups/$RELEASE_ID"
+(umask 077 && mkdir -p "$BACKUP_DIR")
+if [[ -f "$DB_PATH" ]]; then
+  backup_ledger "$BACKUP_DIR"
+  if [[ -n "$PREVIOUS_RELEASE" ]]; then
+    echo "[backup] Rollback command: $0 --rollback ${PREVIOUS_RELEASE##*/} --restore-backup $BACKUP_DIR/cockpit.db"
   fi
-  launchctl bootstrap "gui/$UID_NUM" "$dst_plist"
-  launchctl kickstart -k "gui/$UID_NUM/$label"
-}
-
-echo "[launchd] Installing & starting $DAEMON_LABEL..."
-install_agent "$DAEMON_LABEL" "$REPO_ROOT/launchd/$DAEMON_LABEL.plist"
-
-# Wait briefly for daemon.sock before launching menu bar HUD
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if [[ -S "$STATE_DIR/daemon.sock" ]]; then
-    break
+fi
+# The first versioned install has no earlier release, so keep the installed plists too.
+for label in "$DAEMON_LABEL" "$MENUBAR_LABEL"; do
+  if [[ -f "$LAUNCH_AGENTS_DIR/$label.plist" ]]; then
+    cp "$LAUNCH_AGENTS_DIR/$label.plist" "$BACKUP_DIR/"
   fi
-  sleep 0.2
 done
 
-echo "[launchd] Installing & starting $MENUBAR_LABEL..."
-install_agent "$MENUBAR_LABEL" "$REPO_ROOT/launchd/$MENUBAR_LABEL.plist"
+AGENTS_STOPPED=1
+stop_agents
+assert_ledger_closed
+activate_release "$STATE_DIR" "$RELEASE_ID"
+start_agents
+AGENTS_STOPPED=0
 
-echo "[done] UltraCockpit.app installed & running via $DAEMON_LABEL and $MENUBAR_LABEL"
+echo "[done] Release $RELEASE_ID installed & running via $DAEMON_LABEL and $MENUBAR_LABEL"

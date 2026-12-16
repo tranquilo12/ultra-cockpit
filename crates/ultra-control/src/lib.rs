@@ -11,6 +11,7 @@ pub mod colab;
 pub mod collectors;
 pub mod gcp_http;
 pub mod ipc;
+pub mod lock;
 pub mod mcp;
 mod monitor;
 pub mod pwa;
