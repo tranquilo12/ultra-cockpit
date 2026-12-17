@@ -15,7 +15,9 @@ use crate::wire::{self, Page};
 /// Most pages that one list read follows.
 pub(crate) const PAGE_LIMIT: usize = 32;
 
-const LIST_FIELDS: &str = "runtimes(name,runtimeSpec,version),nextPageToken";
+// Colab v1beta `ListRuntimesResponse` has only `runtimes` (no `nextPageToken`), and Google's
+// `fields=` mask rejects unknown top-level fields with 400 INVALID_ARGUMENT.
+const LIST_FIELDS: &str = "runtimes(name,runtimeSpec,version)";
 const RUNTIME_FIELDS: &str = "name,runtimeSpec,version";
 
 /// Read every page. An error on any page fails the whole list, so a partial list never leaves.

@@ -38,7 +38,7 @@ async fn account_reads_go_to_their_own_surfaces_with_the_right_headers() {
     assert_eq!(specs.len(), 4);
     assert_eq!(specs.iter().filter(|s| s.eligible).count(), 2);
     // ProtoJSON `{}` is a complete, empty inventory.
-    assert_eq!(check.runtime_inventory, Some(Vec::new()));
+    assert_eq!(check.runtime_inventory, Ok(Vec::new()));
 
     for route in PUBLIC_ROUTES {
         for request in harness.sim.requests_for(route) {
@@ -47,6 +47,17 @@ async fn account_reads_go_to_their_own_surfaces_with_the_right_headers() {
                 Some(QUOTA_PROJECT),
                 "{route:?}"
             );
+            if route == Route::ListRuntimes {
+                assert!(
+                    request
+                        .query
+                        .contains("fields=runtimes%28name%2CruntimeSpec%2Cversion%29"),
+                    "{}",
+                    request.query
+                );
+                assert!(!request.query.contains("nextPageToken"));
+                assert!(!request.query.contains("connectionInfo"));
+            }
         }
         assert!(!harness.sim.requests_for(route).is_empty(), "{route:?}");
     }
@@ -84,10 +95,13 @@ async fn inventory_follows_every_page_and_includes_runtimes_cockpit_did_not_crea
     for request in &requests {
         // The field mask keeps the connection information out of an inventory read.
         assert!(
-            request.query.contains("fields=runtimes%28name"),
+            request
+                .query
+                .contains("fields=runtimes%28name%2CruntimeSpec%2Cversion%29"),
             "{}",
             request.query
         );
+        assert!(!request.query.contains("nextPageToken"));
         assert!(!request.query.contains("connectionInfo"));
     }
     assert!(requests[2].query.contains("pageToken=page-4"));
@@ -276,6 +290,11 @@ async fn a_public_read_without_a_quota_project_sends_nothing() {
         Err(ProviderError::QuotaProjectMissing)
     );
     assert_eq!(observer.runtime_inventory(&session).await, None);
+    let check = observer.check_account(&session).await.unwrap();
+    assert_eq!(
+        check.runtime_inventory,
+        Err(ProviderError::QuotaProjectMissing)
+    );
     assert!(harness.sim.requests_for(Route::Subscription).is_empty());
     assert!(harness.sim.requests_for(Route::ListRuntimes).is_empty());
     // Usage does not need a project.

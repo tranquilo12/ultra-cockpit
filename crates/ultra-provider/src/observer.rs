@@ -68,8 +68,13 @@ impl ColabObserver {
             self.usage(session),
             self.subscription(session),
             self.runtime_specs(session),
-            self.runtime_inventory(session),
+            list_runtimes(&self.http, &self.config, session),
         );
+        if let Err(error) = &runtime_inventory
+            && *error != ProviderError::QuotaProjectMissing
+        {
+            tracing::warn!(%error, "runtime inventory is incomplete");
+        }
         Ok(AccountCheck {
             verified_subject_id: subject,
             usage,

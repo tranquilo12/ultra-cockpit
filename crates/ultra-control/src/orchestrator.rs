@@ -300,7 +300,7 @@ fn check_from(auth: ColabAuth, wall_s: i64, account: &AccountCheck) -> ColabChec
         inventory: ColabInventory {
             tier: account.subscription.as_ref().ok().map(|s| s.tier.clone()),
             subscription_error: account.subscription.as_ref().err().map(provider_issue),
-            runtimes: account.runtime_inventory.as_ref().map(|list| {
+            runtimes: account.runtime_inventory.as_ref().ok().map(|list| {
                 list.iter()
                     .map(|runtime| ExternalRuntime {
                         name: runtime.name.clone(),
@@ -308,10 +308,7 @@ fn check_from(auth: ColabAuth, wall_s: i64, account: &AccountCheck) -> ColabChec
                     })
                     .collect()
             }),
-            runtimes_error: account
-                .runtime_inventory
-                .is_none()
-                .then_some(ColabIssue::Network),
+            runtimes_error: account.runtime_inventory.as_ref().err().map(provider_issue),
             eligible: account.runtime_specs.as_ref().ok().map(|specs| {
                 specs
                     .iter()

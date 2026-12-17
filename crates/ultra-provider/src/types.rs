@@ -105,8 +105,8 @@ pub struct AccountCheck {
     pub usage: Result<UsageReading, ProviderError>,
     pub subscription: Result<Subscription, ProviderError>,
     pub runtime_specs: Result<Vec<RuntimeSpecOption>, ProviderError>,
-    /// `None` means that the inventory is incomplete. It never means that it is empty.
-    pub runtime_inventory: Option<Vec<RuntimeResource>>,
+    /// `Err` means that the inventory is incomplete. It never means that it is empty.
+    pub runtime_inventory: Result<Vec<RuntimeResource>, ProviderError>,
 }
 
 /// How to reach one runtime's Jupyter proxy.
