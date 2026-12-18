@@ -22,9 +22,9 @@ use ultra_domain::{
 use ultra_provider::{
     AccountCheck, AuthError, AuthSource, CalibrationDiagnosticReport, CalibrationError,
     CalibrationExecutor, ColabAttacher, ColabObserver, ColabProvisioner, ColabTerminator,
-    CreateOutcome, CreateRequest, EndpointConfig, KeychainReader, Observer, OperationState,
-    ProfileAuth, ProviderError, Provisioner, RuntimeResource, SessionManager, VerifiedSession,
-    canonical_c1_diagnostic_sha256,
+    CreateOutcome, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION, EndpointConfig, KeychainReader,
+    Observer, OperationState, ProfileAuth, ProviderError, Provisioner, RuntimeResource,
+    SessionManager, VerifiedSession, canonical_c1_diagnostic_sha256,
 };
 use ultra_store::{
     AuditSeverity, CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord, LedgerWriter,
@@ -1071,6 +1071,7 @@ impl Orchestrator {
             request_id,
             runtime_id: create.runtime_id.clone(),
             spec,
+            version: DEFAULT_PINNED_RUNTIME_VERSION.to_string(),
         };
         // The send record took time. This is the last look before the request leaves, and nothing
         // may wait between it and the request.

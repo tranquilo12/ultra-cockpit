@@ -10,8 +10,8 @@ use std::time::Duration;
 use ultra_domain::{Accelerator, HardwareSpecKey};
 use ultra_provider::simulator::{self, Simulator};
 use ultra_provider::{
-    AuthSource, CreateRequest, EndpointConfig, MockKeychainReader, ProfileAuth, SessionManager,
-    VerifiedSession,
+    AuthSource, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION, EndpointConfig, MockKeychainReader,
+    ProfileAuth, SessionManager, VerifiedSession,
 };
 use uuid::Uuid;
 
@@ -82,6 +82,7 @@ pub fn create_request() -> CreateRequest {
         request_id: Uuid::new_v4(),
         runtime_id: runtime_id(),
         spec: l4(),
+        version: DEFAULT_PINNED_RUNTIME_VERSION.into(),
     }
 }
 

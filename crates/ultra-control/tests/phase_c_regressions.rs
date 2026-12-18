@@ -6,6 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Harness, L4, OWNER, PROFILE, T0, admitted};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -23,7 +24,7 @@ use ultra_domain::{
 };
 use ultra_engine::{SleepDetection, SystemClockSource};
 use ultra_provider::simulator::{self, Fault, G4_FAIL_REPORT, KernelScript, REFRESH_TOKEN, Route};
-use ultra_provider::{Terminator, canonical_c1_diagnostic_sha256};
+use ultra_provider::{DEFAULT_PINNED_RUNTIME_VERSION, Terminator, canonical_c1_diagnostic_sha256};
 use ultra_store::{
     LedgerKind, LedgerWriter, NewApproval, ObservedRuntime, OpenMode, ProviderOpKind,
     ProviderOpState, ProviderOperationRecord, RuntimeAdmissionRequest,
@@ -1855,5 +1856,69 @@ async fn initial_c1_with_omitted_masked_version_but_valid_unmasked_version_activ
             "PASS".to_string(),
             "2 listening socket(s), loopback only: true".to_string()
         )]
+    );
+}
+
+#[tokio::test]
+async fn initial_c1_pins_runtime_version_across_retry_and_activates_with_echoed_version() {
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    harness
+        .sim
+        .inject_once(Route::CreateRuntime, Fault::Disconnect);
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    let mut orchestrator = harness.orchestrator();
+
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+    assert_eq!(harness.sim.requests_for(Route::CreateRuntime).len(), 1);
+
+    harness.clock.advance(10);
+    orchestrator.step().await;
+
+    let creates = harness.sim.requests_for(Route::CreateRuntime);
+    assert_eq!(creates.len(), 2);
+    assert_eq!(creates[0].query, creates[1].query);
+    for create in &creates {
+        let body: Value = serde_json::from_str(&create.body).unwrap();
+        assert_eq!(
+            body.get("version").and_then(Value::as_str),
+            Some(DEFAULT_PINNED_RUNTIME_VERSION)
+        );
+    }
+
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    assert_eq!(
+        harness.lease(&lease).unwrap().image_version.as_deref(),
+        Some(DEFAULT_PINNED_RUNTIME_VERSION)
+    );
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "PASS".to_string(),
+            "2 listening socket(s), loopback only: true".to_string()
+        )]
+    );
+    let lease_detail = format!("lease {lease}");
+    let g4_images: Vec<Option<String>> = harness
+        .with_ledger(move |writer| {
+            let mut statement = writer
+                .raw_connection()
+                .prepare(
+                    "SELECT image_version FROM account_gate_audit_seq
+                     WHERE gate_id = 'G4' AND detail = ?1 ORDER BY seq",
+                )
+                .unwrap();
+            statement
+                .query_map([&lease_detail], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        })
+        .await;
+    assert_eq!(
+        g4_images,
+        [Some(DEFAULT_PINNED_RUNTIME_VERSION.to_string())]
     );
 }

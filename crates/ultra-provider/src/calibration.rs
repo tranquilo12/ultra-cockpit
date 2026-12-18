@@ -164,9 +164,14 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
             .await;
         let diagnose_ms = elapsed_ms(diagnose_started);
         match &report {
-            Ok(_) => tracing::info!(
+            Ok(report) => tracing::info!(
                 stage = "diagnose_ok",
                 runtime_version_present,
+                g4_passed = report.g4_passed,
+                tcp_listeners_count = report.tcp_listeners.len(),
+                gpu_detected = report.gpu_name.is_some(),
+                vram_mb = report.vram_mb,
+                ram_mb = report.ram_mb,
                 fetch_ms,
                 create_kernel_ms,
                 diagnose_ms,

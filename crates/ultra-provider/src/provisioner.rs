@@ -15,6 +15,22 @@ use crate::runtimes;
 use crate::types::{CreateOutcome, CreateRequest, OperationState, RuntimeResource};
 use crate::wire;
 
+/// Default pinned Colab runtime image version requested on create.
+///
+/// Google Colab's `v1beta` API omits `Runtime.version` when `"version": ""` (the rolling
+/// latest image) is requested. Pinning an explicit version from the Colab Runtime Version FAQ
+/// ensures the provider reports a concrete `Runtime.version` for Gate G4 and attach-time
+/// image verification.
+pub const DEFAULT_PINNED_RUNTIME_VERSION: &str = "2026.10";
+
+fn is_valid_runtime_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// Starts runtimes. It cannot delete one and cannot read a proxy token.
 pub trait Provisioner: Send + Sync {
     /// Send one create request. The method never sends it twice.
@@ -81,6 +97,9 @@ impl Provisioner for ColabProvisioner {
         {
             return Err(ProviderError::InvalidArgument("runtime specification"));
         }
+        if !is_valid_runtime_version(&request.version) {
+            return Err(ProviderError::InvalidArgument("runtime version"));
+        }
         let call = public_request(
             &self.http,
             &self.config,
@@ -98,7 +117,7 @@ impl Provisioner for ColabProvisioner {
                 "accelerator": spec.accelerator,
                 "shape": spec.shape,
             },
-            "version": "",
+            "version": request.version,
         }));
         Ok(match send(call).await {
             Err(error) => CreateOutcome::Ambiguous {

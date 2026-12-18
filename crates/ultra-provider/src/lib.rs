@@ -45,7 +45,7 @@ pub use config::EndpointConfig;
 pub use error::ProviderError;
 pub use jupyter::{ExecutionOutput, JupyterClient, ProxyHttpReply, ProxyWebSocket, ProxyWsMessage};
 pub use observer::{ColabObserver, Observer};
-pub use provisioner::{ColabProvisioner, Provisioner};
+pub use provisioner::{ColabProvisioner, DEFAULT_PINNED_RUNTIME_VERSION, Provisioner};
 pub use secret::{SecretProxyToken, SecretToken};
 pub use terminator::{ColabTerminator, Terminator};
 pub use types::{

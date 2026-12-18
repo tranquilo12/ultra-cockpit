@@ -47,6 +47,8 @@ pub struct CreateRequest {
     /// `uc-` and 32 lowercase hexadecimal digits.
     pub runtime_id: String,
     pub spec: HardwareSpecKey,
+    /// Pinned Colab runtime image version (for example `2026.10`). Must be non-empty.
+    pub version: String,
 }
 
 /// What is known after a create request left this machine.

@@ -8,8 +8,8 @@ use common::{Harness, create_request, l4};
 use serde_json::{Value, json};
 use ultra_provider::simulator::{Fault, QUOTA_PROJECT, Route};
 use ultra_provider::{
-    ColabObserver, ColabProvisioner, CreateOutcome, CreateRequest, Observer, OperationState,
-    ProviderError, Provisioner,
+    ColabObserver, ColabProvisioner, CreateOutcome, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION,
+    Observer, OperationState, ProviderError, Provisioner,
 };
 use uuid::Uuid;
 
@@ -53,7 +53,7 @@ async fn create_sends_the_identifiers_and_the_operation_completes() {
             "runtimeSpec": {
                 "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"
             },
-            "version": ""
+            "version": DEFAULT_PINNED_RUNTIME_VERSION
         })
     );
 
@@ -234,7 +234,23 @@ async fn invalid_input_is_an_error_and_nothing_is_sent() {
     not_v4.request_id = Uuid::from_u128(7);
     let mut no_shape = good.clone();
     no_shape.spec.shape.clear();
-    for request in [bad_id, not_v4, no_shape] {
+    let mut empty_version = good.clone();
+    empty_version.version.clear();
+    let mut spaced_version = good.clone();
+    spaced_version.version = "2026.10 ".into();
+    let mut slash_version = good.clone();
+    slash_version.version = "../2026.10".into();
+    let mut long_version = good.clone();
+    long_version.version = "a".repeat(65);
+    for request in [
+        bad_id,
+        not_v4,
+        no_shape,
+        empty_version,
+        spaced_version,
+        slash_version,
+        long_version,
+    ] {
         let result: Result<_, ProviderError> = provisioner.create_runtime(&session, &request).await;
         assert!(
             matches!(result, Err(ProviderError::InvalidArgument(_))),

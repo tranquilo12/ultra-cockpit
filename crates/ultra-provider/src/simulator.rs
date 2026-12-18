@@ -167,6 +167,8 @@ struct SimState {
     proxy_expire_wall_s: Option<i64>,
     /// Image version that a runtime read reports. `None` is `sim-image-1`.
     image_version: Option<String>,
+    runtime_versions: HashMap<String, String>,
+    echo_requested_version: bool,
     omit_image_version: bool,
     omit_masked_image_version: bool,
     kernels: BTreeSet<String>,
@@ -195,6 +197,8 @@ impl Default for SimState {
             proxy_token_expired: false,
             proxy_expire_wall_s: None,
             image_version: None,
+            runtime_versions: HashMap::new(),
+            echo_requested_version: false,
             omit_image_version: false,
             omit_masked_image_version: false,
             kernels: BTreeSet::new(),
@@ -391,7 +395,7 @@ impl Simulator {
         let response = id.as_deref().and_then(|id| {
             state.runtimes.get(id).map(|spec| {
                 let mut value = runtime_json(&origin, id, spec, true);
-                apply_version_mode(&mut value, &state, true);
+                apply_version_mode(&mut value, &state, id, true);
                 value
             })
         });
@@ -443,6 +447,12 @@ impl Simulator {
 
     pub fn omit_masked_image_version(&self, omit: bool) {
         self.shared.state().omit_masked_image_version = omit;
+    }
+
+    /// Mirror Google Colab's version semantics: echo a non-empty `version` from `CreateRuntime`,
+    /// or omit `version` when `""` (or none) was requested.
+    pub fn echo_requested_version(&self, echo: bool) {
+        self.shared.state().echo_requested_version = echo;
     }
 
     pub fn set_kernel_script(&self, script: KernelScript) {
@@ -667,13 +677,26 @@ fn runtime_json(origin: &str, id: &str, spec: &Value, with_connection: bool) -> 
     runtime
 }
 
-fn apply_version_mode(reply: &mut Value, state: &SimState, masked: bool) {
+fn apply_version_mode(reply: &mut Value, state: &SimState, runtime_id: &str, masked: bool) {
     if state.omit_image_version || (masked && state.omit_masked_image_version) {
         if let Some(obj) = reply.as_object_mut() {
             obj.remove("version");
         }
     } else if let Some(version) = &state.image_version {
         reply["version"] = json!(version);
+    } else if state.echo_requested_version {
+        match state
+            .runtime_versions
+            .get(runtime_id)
+            .filter(|v| !v.is_empty())
+        {
+            Some(version) => reply["version"] = json!(version),
+            None => {
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.remove("version");
+                }
+            }
+        }
     }
 }
 
@@ -826,7 +849,7 @@ fn handle(
                 .take(state.page_size)
                 .map(|(id, spec)| {
                     let mut value = runtime_json(origin, id, spec, !masked);
-                    apply_version_mode(&mut value, &state, masked);
+                    apply_version_mode(&mut value, &state, id, masked);
                     value
                 })
                 .collect();
@@ -842,9 +865,8 @@ fn handle(
         Route::CreateRuntime => {
             google_auth(&state, headers, true)?;
             let id = query.get("runtimeId").cloned().unwrap_or_default();
-            let spec = serde_json::from_str::<Value>(body)
-                .ok()
-                .and_then(|v| v.get("runtimeSpec").cloned());
+            let parsed = serde_json::from_str::<Value>(body).ok();
+            let spec = parsed.as_ref().and_then(|v| v.get("runtimeSpec").cloned());
             let (Some(spec), true, true) = (spec, !id.is_empty(), query.contains_key("requestId"))
             else {
                 return Err(rpc(400, "INVALID_ARGUMENT"));
@@ -853,9 +875,17 @@ fn handle(
                 return Err(rpc(409, "ALREADY_EXISTS"));
             }
             state.runtimes.insert(id.clone(), spec.clone());
+            if let Some(version) = parsed
+                .as_ref()
+                .and_then(|v| v.get("version").and_then(Value::as_str))
+            {
+                state
+                    .runtime_versions
+                    .insert(id.clone(), version.to_string());
+            }
             if state.create_immediately {
                 let mut value = runtime_json(origin, &id, &spec, true);
-                apply_version_mode(&mut value, &state, true);
+                apply_version_mode(&mut value, &state, &id, true);
                 return ok(value);
             }
             let name = format!("operations/create-{id}");
@@ -876,7 +906,7 @@ fn handle(
             {
                 connection["expireTime"] = json!(rfc3339::format(at));
             }
-            apply_version_mode(&mut reply, &state, masked);
+            apply_version_mode(&mut reply, &state, last, masked);
             ok(reply)
         }
         Route::DeleteRuntime => {
@@ -886,6 +916,7 @@ fn handle(
             }
             if !state.delete_ignored {
                 state.runtimes.remove(last);
+                state.runtime_versions.remove(last);
             }
             ok(if state.delete_reply_empty {
                 json!({})
