@@ -23,8 +23,8 @@ use ultra_provider::{
     AccountCheck, AuthError, AuthSource, CalibrationDiagnosticReport, CalibrationError,
     CalibrationExecutor, ColabAttacher, ColabObserver, ColabProvisioner, ColabTerminator,
     CreateOutcome, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION, EndpointConfig, KeychainReader,
-    Observer, OperationState, ProfileAuth, ProviderError, Provisioner, RuntimeResource,
-    SessionManager, VerifiedSession, canonical_c1_diagnostic_sha256,
+    Observer, OperationState, ProfileAuth, ProviderError, Provisioner, ProxyCheckOutcome,
+    RuntimeResource, SessionManager, VerifiedSession, canonical_c1_diagnostic_sha256,
 };
 use ultra_store::{
     AuditSeverity, CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord, LedgerWriter,
@@ -46,6 +46,12 @@ pub const ABSENT_CHECK_SPACING_S: i64 = 15;
 /// Shortest time between two account reads for an open lease.
 const OBSERVE_SPACING_S: i64 = 20;
 const MAX_PROBE_FAILURES: u32 = 3;
+/// Cold-boot grace window after a runtime is first sighted during which transient Jupyter proxy
+/// readiness errors (`GET /api/kernels`) wait without counting against `MAX_PROBE_FAILURES`.
+/// Google Colab's Runtime Version FAQ notes pinned past runtime versions can take 2–3 minutes.
+pub const PROBE_WARMUP_WINDOW_S: i64 = 240;
+/// Shortest spacing between two readiness checks during cold-boot warmup.
+const PROBE_WARMUP_SPACING_S: i64 = 10;
 /// `google.rpc.Code.RESOURCE_EXHAUSTED`: the create operation found no capacity.
 const RPC_RESOURCE_EXHAUSTED: i32 = 8;
 pub use ultra_store::G1_VALID_S;
@@ -716,6 +722,8 @@ pub(crate) async fn record_g11(
 pub struct Orchestrator {
     daemon: DaemonHandle,
     probe_failures: HashMap<String, u32>,
+    probe_ready: HashSet<String>,
+    warmup_checked_at: HashMap<String, i64>,
     observed_at: HashMap<String, i64>,
     /// Calibration leases whose diagnostic passed in this process, with the GPU memory.
     calibration_vram: HashMap<String, Option<u64>>,
@@ -740,6 +748,8 @@ impl Orchestrator {
         Self {
             daemon,
             probe_failures: HashMap::new(),
+            probe_ready: HashSet::new(),
+            warmup_checked_at: HashMap::new(),
             observed_at: HashMap::new(),
             calibration_vram: HashMap::new(),
         }
@@ -766,6 +776,28 @@ impl Orchestrator {
             return;
         }
         let leases = self.leases().await;
+        let active_ids: HashSet<&str> = leases
+            .iter()
+            .filter(|l| {
+                is_managed(l)
+                    && !matches!(
+                        l.state,
+                        LeaseState::ReleaseConfirmed
+                            | LeaseState::Settling
+                            | LeaseState::Released
+                            | LeaseState::Voided
+                    )
+            })
+            .map(|l| l.lease_id.as_str())
+            .collect();
+        self.probe_failures
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.probe_ready
+            .retain(|id| active_ids.contains(id.as_str()));
+        self.warmup_checked_at
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.calibration_vram
+            .retain(|id, _| active_ids.contains(id.as_str()));
         // Keep account readings fresh for the leases that burn or wait to burn.
         let mut profiles = HashSet::new();
         for lease in leases.iter().filter(|l| {
@@ -1261,9 +1293,45 @@ impl Orchestrator {
         } else {
             canonical_c1_diagnostic_sha256()
         };
-        let result = CalibrationExecutor::new(&provider.attacher)
-            .run(&session, &name, &program)
-            .await;
+        let executor = CalibrationExecutor::new(&provider.attacher);
+        let result = if !self.probe_ready.contains(&lease.lease_id) {
+            let now = self.daemon.now().wall_s;
+            let started_at = lease.runtime_first_seen_wall_s.unwrap_or(lease.created_wall_s);
+            let elapsed_s = now.saturating_sub(started_at);
+            let in_warmup = elapsed_s < PROBE_WARMUP_WINDOW_S;
+            if in_warmup
+                && self
+                    .warmup_checked_at
+                    .get(&lease.lease_id)
+                    .is_some_and(|at| now - at < PROBE_WARMUP_SPACING_S)
+            {
+                return false;
+            }
+            match executor.check_ready(&session, &name).await {
+                Ok(ProxyCheckOutcome::Ready(connection)) => {
+                    self.probe_ready.insert(lease.lease_id.clone());
+                    self.warmup_checked_at.remove(&lease.lease_id);
+                    executor.run_with_connection(&connection, &program).await
+                }
+                Ok(ProxyCheckOutcome::WarmingUp(error)) => {
+                    if in_warmup {
+                        self.warmup_checked_at.insert(lease.lease_id.clone(), now);
+                        info!(
+                            lease_id = %lease.lease_id,
+                            elapsed_s,
+                            remaining_warmup_s = PROBE_WARMUP_WINDOW_S - elapsed_s,
+                            %error,
+                            "waiting for runtime Jupyter proxy warmup"
+                        );
+                        return false;
+                    }
+                    return self.probe_failed(lease, &error.to_string()).await;
+                }
+                Err(error) => return self.probe_failed(lease, &error.to_string()).await,
+            }
+        } else {
+            executor.run(&session, &name, &program).await
+        };
         let report: CalibrationDiagnosticReport = match result {
             Ok(report) => report,
             // The diagnostic ran. The runtime deletion removes a kernel that stayed.
@@ -1313,6 +1381,8 @@ impl Orchestrator {
                 .insert(lease.lease_id.clone(), report.vram_mb);
         }
         self.probe_failures.remove(&lease.lease_id);
+        self.probe_ready.remove(&lease.lease_id);
+        self.warmup_checked_at.remove(&lease.lease_id);
         self.activate(lease, Some(image)).await
     }
 
@@ -1334,6 +1404,8 @@ impl Orchestrator {
         *failures += 1;
         warn!(lease_id = %lease.lease_id, why, failures = *failures, "pre-attach probe failed");
         if *failures >= MAX_PROBE_FAILURES {
+            self.probe_ready.remove(&lease.lease_id);
+            self.warmup_checked_at.remove(&lease.lease_id);
             return self
                 .stop(lease, "the pre-attach probe did not complete")
                 .await;

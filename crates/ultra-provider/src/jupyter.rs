@@ -322,6 +322,8 @@ pub struct JupyterClient {
     http: Client,
     base: Url,
     token: SecretProxyToken,
+    request_timeout: Duration,
+    create_kernel_timeout: Duration,
     /// Limit for the WebSocket connect and for its close.
     step_timeout: Duration,
 }
@@ -339,6 +341,8 @@ impl JupyterClient {
             http,
             base,
             token: connection.token.clone(),
+            request_timeout: config.request_timeout(),
+            create_kernel_timeout: config.proxy_request_timeout(),
             step_timeout: config.connect_timeout(),
         })
     }
@@ -514,10 +518,27 @@ impl JupyterClient {
         Ok(ProxyWebSocket { socket })
     }
 
+    /// Read-only check that the runtime's Jupyter proxy is accepting authenticated requests.
+    ///
+    /// Uses `GET /api/kernels` (non-mutating; creates no kernel) so cold-booting pinned runtimes
+    /// can warm up without leaking kernels.
+    pub async fn check_ready(&self) -> Result<(), ProviderError> {
+        let request = self
+            .request(Method::GET, "/api/kernels")?
+            .timeout(self.request_timeout);
+        let body = send(request).await?.success_body()?;
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .filter(Value::is_array)
+            .ok_or(ProviderError::Malformed("kernel list"))?;
+        Ok(())
+    }
+
     /// Start a Python kernel and return its ID.
     pub async fn create_kernel(&self) -> Result<String, ProviderError> {
         let request = self
             .request(Method::POST, "/api/kernels")?
+            .timeout(self.create_kernel_timeout)
             .json(&json!({ "name": "python3" }));
         let body = send(request).await?.success_body()?;
         serde_json::from_slice::<Value>(&body)
@@ -530,7 +551,10 @@ impl JupyterClient {
     /// Delete a kernel. A kernel that is already gone is a success.
     pub async fn delete_kernel(&self, id: &str) -> Result<(), ProviderError> {
         let path = format!("/api/kernels/{}", kernel_id(id)?);
-        let reply = send(self.request(Method::DELETE, &path)?).await?;
+        let request = self
+            .request(Method::DELETE, &path)?
+            .timeout(self.request_timeout);
+        let reply = send(request).await?;
         if reply.status.is_success() || reply.status == StatusCode::NOT_FOUND {
             Ok(())
         } else {
@@ -1251,6 +1275,87 @@ mod proxy_tests {
             .unwrap();
         assert_eq!(output.stdout, "hello-binary\n");
         assert!(saw_pong.load(std::sync::atomic::Ordering::SeqCst), "server did not receive Pong");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn check_ready_validates_json_array_and_proxy_auth() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let step = Arc::new(AtomicUsize::new(0));
+        let server_step = Arc::clone(&step);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let app = Router::new()
+                .fallback(any(move |request: Request| {
+                    let s = Arc::clone(&server_step);
+                    async move {
+                        assert_eq!(request.method(), Method::GET);
+                        assert_eq!(request.uri().path(), "/base/api/kernels");
+                        assert_eq!(
+                            request.headers()["x-colab-runtime-proxy-token"],
+                            "test-secret"
+                        );
+                        assert_eq!(request.headers()["x-colab-client-agent"], CLIENT_AGENT);
+                        match s.fetch_add(1, Ordering::SeqCst) {
+                            0 => (StatusCode::OK, "[]"),
+                            1 => (StatusCode::OK, "{}"),
+                            _ => (StatusCode::SERVICE_UNAVAILABLE, "not ready"),
+                        }
+                    }
+                }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let jupyter = client(&format!("http://{address}/base"));
+        assert_eq!(jupyter.check_ready().await, Ok(()));
+        assert_eq!(
+            jupyter.check_ready().await,
+            Err(ProviderError::Malformed("kernel list"))
+        );
+        assert_eq!(
+            jupyter.check_ready().await,
+            Err(ProviderError::Status {
+                status: 503,
+                rpc_status: None
+            })
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn create_kernel_respects_extended_timeout_over_check_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let app = Router::new().fallback(any(|request: Request| async move {
+                assert_eq!(request.uri().path(), "/base/api/kernels");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if request.method() == Method::POST {
+                    (StatusCode::CREATED, r#"{"id":"kernel-1"}"#)
+                } else {
+                    (StatusCode::OK, "[]")
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = crate::http::build_client_with_timeout(
+            &EndpointConfig::default(),
+            Duration::from_millis(600),
+        )
+        .unwrap();
+        let jupyter = JupyterClient {
+            http,
+            base: Url::parse(&format!("http://{address}/base")).unwrap(),
+            token: SecretProxyToken::new("test-secret"),
+            request_timeout: Duration::from_millis(150),
+            create_kernel_timeout: Duration::from_millis(600),
+            step_timeout: Duration::from_secs(3),
+        };
+        assert_eq!(jupyter.check_ready().await, Err(ProviderError::Timeout));
+        assert_eq!(jupyter.create_kernel().await, Ok("kernel-1".into()));
         task.abort();
     }
 }

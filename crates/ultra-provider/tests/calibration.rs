@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use ultra_provider::simulator::{Fault, G4_FAIL_REPORT, KernelScript, PROXY_TOKEN, Route};
 use ultra_provider::{
     Attacher, CANONICAL_C1_DIAGNOSTIC_SCRIPT, CalibrationError, CalibrationExecutor, ColabAttacher,
-    ConnectionInfo, ProviderError, SecretProxyToken, canonical_c1_diagnostic_sha256,
+    ConnectionInfo, ProviderError, ProxyCheckOutcome, SecretProxyToken,
+    canonical_c1_diagnostic_sha256,
 };
 
 const NAME: &str = "runtimes/uc-calibration";
@@ -379,4 +380,62 @@ exec(compile(script, "c1_diagnostic", "exec"), {"__name__": "__main__"})
         Some(2)
     );
     assert!(run("no-tcp-table").unwrap()["tcp_listeners"].is_null());
+}
+
+#[tokio::test]
+async fn check_ready_classifies_warmup_errors_and_fatal_failures() {
+    let (harness, attacher) = setup().await;
+    let session = harness.session().await;
+    let executor = CalibrationExecutor::new(&attacher);
+
+    let outcome = executor.check_ready(&session, NAME).await.unwrap();
+    let ProxyCheckOutcome::Ready(connection) = outcome else {
+        panic!("expected Ready");
+    };
+    assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), 1);
+    assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+
+    assert_eq!(
+        executor.run_with_connection(&connection, &"0".repeat(64)).await,
+        Err(CalibrationError::DiagnosticHashMismatch)
+    );
+    assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+
+    for fault in [
+        Fault::Unavailable,
+        Fault::Reply {
+            status: 404,
+            body: String::new(),
+        },
+        Fault::Disconnect,
+    ] {
+        harness.sim.inject_once(Route::ListKernels, fault);
+        let outcome = executor.check_ready(&session, NAME).await.unwrap();
+        assert!(
+            matches!(outcome, ProxyCheckOutcome::WarmingUp(_)),
+            "expected WarmingUp"
+        );
+    }
+
+    harness.sim.set_proxy_token_expired(true);
+    assert_eq!(
+        executor.check_ready(&session, NAME).await.unwrap_err(),
+        ProviderError::Unauthorized
+    );
+    harness.sim.set_proxy_token_expired(false);
+
+    harness.sim.inject_once(
+        Route::GetRuntime,
+        Fault::Refuse {
+            status: 404,
+            rpc_status: "NOT_FOUND",
+        },
+    );
+    assert_eq!(
+        executor.check_ready(&session, NAME).await.unwrap_err(),
+        ProviderError::Status {
+            status: 404,
+            rpc_status: Some("NOT_FOUND".into()),
+        }
+    );
 }

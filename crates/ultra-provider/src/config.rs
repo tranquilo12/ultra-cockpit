@@ -10,6 +10,8 @@ use crate::error::ProviderError;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest permitted time for one request.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Longest permitted time for a cold runtime proxy operation (such as `POST /api/kernels`).
+pub const PROXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Base URLs of the four Google surfaces. Tests point them at a loopback server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,16 @@ impl EndpointConfig {
 
     pub(crate) fn request_timeout(&self) -> Duration {
         self.request_timeout.min(REQUEST_TIMEOUT)
+    }
+
+    /// Bounded timeout for runtime proxy operations that may wait on cold kernel startup.
+    /// When a test shortens `request_timeout` below [`REQUEST_TIMEOUT`], keep that short limit.
+    pub(crate) fn proxy_request_timeout(&self) -> Duration {
+        if self.request_timeout < REQUEST_TIMEOUT {
+            self.request_timeout
+        } else {
+            PROXY_REQUEST_TIMEOUT
+        }
     }
 }
 

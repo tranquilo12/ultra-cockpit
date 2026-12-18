@@ -11,6 +11,7 @@ use crate::attacher::Attacher;
 use crate::auth::VerifiedSession;
 use crate::error::ProviderError;
 use crate::jupyter::JupyterClient;
+use crate::types::ConnectionInfo;
 
 /// The only program that C1 runs. An approval binds to its SHA-256.
 ///
@@ -73,6 +74,25 @@ pub enum CalibrationError {
     },
 }
 
+/// Result of the read-only pre-probe Jupyter proxy check.
+#[derive(Debug, Clone)]
+pub enum ProxyCheckOutcome {
+    /// `GET /api/kernels` succeeded; reuse this `ConnectionInfo` for the G4 probe.
+    Ready(ConnectionInfo),
+    /// The runtime exists on Colab, but its Jupyter proxy is still cold-booting.
+    WarmingUp(ProviderError),
+}
+
+fn is_proxy_warmup_error(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Timeout | ProviderError::Connect | ProviderError::Transport => true,
+        ProviderError::Status { status, .. } => {
+            matches!(status, 404 | 408 | 429 | 500..=599)
+        }
+        _ => false,
+    }
+}
+
 /// Runs C1. It holds an attacher only, so it cannot start or delete a runtime.
 pub struct CalibrationExecutor<'a, A: Attacher> {
     attacher: &'a A,
@@ -94,6 +114,81 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
         self
     }
 
+    async fn fetch_connection(
+        &self,
+        session: &VerifiedSession,
+        runtime_name: &str,
+    ) -> Result<(ConnectionInfo, u64), ProviderError> {
+        let fetch_started = Instant::now();
+        match self
+            .attacher
+            .fetch_connection_info(session, runtime_name)
+            .await
+        {
+            Ok(connection) => Ok((connection, elapsed_ms(fetch_started))),
+            Err(error) => {
+                let fetch_ms = elapsed_ms(fetch_started);
+                tracing::warn!(
+                    stage = "fetch_connection_failed",
+                    fetch_ms,
+                    %error,
+                    "calibration stage"
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Read-only check that fetches connection info and tests `GET /api/kernels` without starting
+    /// a kernel, distinguishing a cold-booting Jupyter proxy from fatal errors.
+    pub async fn check_ready(
+        &self,
+        session: &VerifiedSession,
+        runtime_name: &str,
+    ) -> Result<ProxyCheckOutcome, ProviderError> {
+        let (connection, fetch_ms) = self.fetch_connection(session, runtime_name).await?;
+        let runtime_version_present = connection.runtime_version.is_some();
+        let jupyter = self.attacher.jupyter(&connection)?;
+        let ready_started = Instant::now();
+        match jupyter.check_ready().await {
+            Ok(()) => {
+                let ready_ms = elapsed_ms(ready_started);
+                tracing::info!(
+                    stage = "proxy_ready",
+                    runtime_version_present,
+                    fetch_ms,
+                    ready_ms,
+                    "calibration stage"
+                );
+                Ok(ProxyCheckOutcome::Ready(connection))
+            }
+            Err(error) if is_proxy_warmup_error(&error) => {
+                let ready_ms = elapsed_ms(ready_started);
+                tracing::info!(
+                    stage = "proxy_not_ready",
+                    runtime_version_present,
+                    fetch_ms,
+                    ready_ms,
+                    %error,
+                    "calibration stage"
+                );
+                Ok(ProxyCheckOutcome::WarmingUp(error))
+            }
+            Err(error) => {
+                let ready_ms = elapsed_ms(ready_started);
+                tracing::warn!(
+                    stage = "proxy_ready_failed",
+                    runtime_version_present,
+                    fetch_ms,
+                    ready_ms,
+                    %error,
+                    "calibration stage"
+                );
+                Err(error)
+            }
+        }
+    }
+
     /// Check the approved hash, then run the diagnostic once in a new kernel.
     ///
     /// The kernel is deleted after success and after failure. A caller that drops this future
@@ -107,25 +202,7 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
         if expected_diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
             return Err(CalibrationError::DiagnosticHashMismatch);
         }
-        let fetch_started = Instant::now();
-        let connection = match self
-            .attacher
-            .fetch_connection_info(session, runtime_name)
-            .await
-        {
-            Ok(connection) => connection,
-            Err(error) => {
-                let fetch_ms = elapsed_ms(fetch_started);
-                tracing::warn!(
-                    stage = "fetch_connection_failed",
-                    fetch_ms,
-                    %error,
-                    "calibration stage"
-                );
-                return Err(error.into());
-            }
-        };
-        let fetch_ms = elapsed_ms(fetch_started);
+        let (connection, fetch_ms) = self.fetch_connection(session, runtime_name).await?;
         let runtime_version_present = connection.runtime_version.is_some();
         tracing::info!(
             stage = "connection_fetched",
@@ -133,7 +210,28 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
             fetch_ms,
             "calibration stage"
         );
-        let jupyter = self.attacher.jupyter(&connection)?;
+        self.run_on_connection(&connection, fetch_ms).await
+    }
+
+    /// Check the approved hash, then run the diagnostic once using a previously fetched connection.
+    pub async fn run_with_connection(
+        &self,
+        connection: &ConnectionInfo,
+        expected_diagnostic_sha256: &str,
+    ) -> Result<CalibrationDiagnosticReport, CalibrationError> {
+        if expected_diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
+            return Err(CalibrationError::DiagnosticHashMismatch);
+        }
+        self.run_on_connection(connection, 0).await
+    }
+
+    async fn run_on_connection(
+        &self,
+        connection: &ConnectionInfo,
+        fetch_ms: u64,
+    ) -> Result<CalibrationDiagnosticReport, CalibrationError> {
+        let runtime_version_present = connection.runtime_version.is_some();
+        let jupyter = self.attacher.jupyter(connection)?;
         let create_started = Instant::now();
         let kernel = match jupyter.create_kernel().await {
             Ok(kernel) => kernel,

@@ -83,6 +83,7 @@ pub enum Route {
     DeleteRuntime,
     GetOperation,
     WaitOperation,
+    ListKernels,
     CreateKernel,
     DeleteKernel,
     KernelChannels,
@@ -567,6 +568,7 @@ fn classify(method: &Method, path: &str) -> Option<Route> {
         "/public/v1beta/runtimespecs" if get => Route::RuntimeSpecs,
         "/public/v1beta/runtimes" if get => Route::ListRuntimes,
         "/public/v1beta/runtimes" if post => Route::CreateRuntime,
+        "/proxy/api/kernels" if get => Route::ListKernels,
         "/proxy/api/kernels" if post => Route::CreateKernel,
         _ if get && child("/public/v1beta/runtimes/").is_some() => Route::GetRuntime,
         _ if delete && child("/public/v1beta/runtimes/").is_some() => Route::DeleteRuntime,
@@ -935,6 +937,19 @@ fn handle(
                 .get(name)
                 .ok_or_else(|| rpc(404, "NOT_FOUND"))?;
             ok(operation.clone())
+        }
+        Route::ListKernels => {
+            proxy_auth(
+                &state,
+                headers,
+                text_header(headers, "x-colab-runtime-proxy-token"),
+            )?;
+            let kernels: Vec<Value> = state
+                .kernels
+                .iter()
+                .map(|id| json!({"id": id, "name": "python3"}))
+                .collect();
+            ok(Value::Array(kernels))
         }
         Route::CreateKernel => {
             proxy_auth(

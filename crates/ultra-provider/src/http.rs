@@ -1,5 +1,7 @@
 //! One bounded HTTP client builder, one bounded response reader and the Google request headers.
 
+use std::time::Duration;
+
 use reqwest::{Client, Method, RequestBuilder, StatusCode, header, redirect, retry};
 use serde_json::Value;
 
@@ -36,6 +38,13 @@ pub(crate) const CLIENT_AGENT: &str = "ultra-cockpit";
 
 /// No proxy, no redirect, no automatic retry and bounded times.
 pub(crate) fn build_client(config: &EndpointConfig) -> Result<Client, ProviderError> {
+    build_client_with_timeout(config, config.request_timeout())
+}
+
+pub(crate) fn build_client_with_timeout(
+    config: &EndpointConfig,
+    timeout: Duration,
+) -> Result<Client, ProviderError> {
     config.validate()?;
     Client::builder()
         .use_rustls_tls()
@@ -43,7 +52,7 @@ pub(crate) fn build_client(config: &EndpointConfig) -> Result<Client, ProviderEr
         .redirect(redirect::Policy::none())
         .retry(retry::never())
         .connect_timeout(config.connect_timeout())
-        .timeout(config.request_timeout())
+        .timeout(timeout)
         .tcp_nodelay(true)
         .build()
         .map_err(|_| ProviderError::ClientBuild)

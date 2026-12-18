@@ -15,7 +15,7 @@ use ultra_contract::{
     PublicIpcPayload, PublicIpcRequest, RuntimeApprovalRequest, RuntimeLeaseRequest,
 };
 use ultra_control::collectors::collect_account;
-use ultra_control::orchestrator::observe_profile;
+use ultra_control::orchestrator::{PROBE_WARMUP_WINDOW_S, observe_profile};
 use ultra_control::shutdown::{DaemonTasks, drain_and_close};
 use ultra_control::stop_worker::run_stop_worker;
 use ultra_domain::{
@@ -1921,4 +1921,102 @@ async fn initial_c1_pins_runtime_version_across_retry_and_activates_with_echoed_
         g4_images,
         [Some(DEFAULT_PINNED_RUNTIME_VERSION.to_string())]
     );
+}
+
+#[tokio::test]
+async fn initial_c1_waits_for_proxy_warmup_without_counting_probe_failures_then_activates() {
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    for fault in [
+        Fault::Unavailable,
+        Fault::Disconnect,
+        Fault::Reply {
+            status: 502,
+            body: String::new(),
+        },
+        Fault::Reply {
+            status: 504,
+            body: String::new(),
+        },
+        Fault::Reply {
+            status: 404,
+            body: String::new(),
+        },
+    ] {
+        harness.sim.inject_once(Route::ListKernels, fault);
+    }
+
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    let mut orchestrator = harness.orchestrator();
+
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+    assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), 1);
+    assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+
+    // Calling again within PROBE_WARMUP_SPACING_S does not probe again.
+    harness.clock.advance(5);
+    orchestrator.step().await;
+    assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), 1);
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+
+    for attempt in 2..=5 {
+        harness.clock.advance(10);
+        orchestrator.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+        assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), attempt);
+        assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+    }
+
+    harness.clock.advance(10);
+    orchestrator.step().await;
+    assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), 6);
+    assert_eq!(harness.sim.requests_for(Route::CreateKernel).len(), 1);
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    assert_eq!(
+        harness.lease(&lease).unwrap().image_version.as_deref(),
+        Some(DEFAULT_PINNED_RUNTIME_VERSION)
+    );
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "PASS".to_string(),
+            "2 listening socket(s), loopback only: true".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn initial_c1_stops_fail_closed_if_proxy_stays_unready_past_warmup_window() {
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    harness
+        .sim
+        .inject(Route::ListKernels, Fault::Unavailable);
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+    let mut orchestrator = harness.orchestrator();
+
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Starting));
+    assert_eq!(harness.sim.requests_for(Route::ListKernels).len(), 1);
+
+    harness.clock.advance(PROBE_WARMUP_WINDOW_S as u64);
+    for failure in 1..=2 {
+        orchestrator.step().await;
+        assert_eq!(
+            harness.state(&lease),
+            Some(LeaseState::Starting),
+            "failure={failure}"
+        );
+    }
+    orchestrator.step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert!(harness.sim.requests_for(Route::CreateKernel).is_empty());
+    assert_eq!(gate_rows(&mut harness, "G4", &lease).await, []);
+
+    harness.stop_worker().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.sim.runtime_names().is_empty());
 }

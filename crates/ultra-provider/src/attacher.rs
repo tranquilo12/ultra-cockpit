@@ -7,7 +7,7 @@ use reqwest::{Client, Method};
 use crate::auth::VerifiedSession;
 use crate::config::{EndpointConfig, secure_url};
 use crate::error::ProviderError;
-use crate::http::{build_client, public_request, send};
+use crate::http::{build_client, build_client_with_timeout, public_request, send};
 use crate::jupyter::JupyterClient;
 use crate::resource::runtime_name;
 use crate::types::ConnectionInfo;
@@ -36,7 +36,7 @@ impl ColabAttacher {
     pub fn new(config: EndpointConfig) -> Result<Self, ProviderError> {
         Ok(Self {
             api: build_client(&config)?,
-            proxy: build_client(&config)?,
+            proxy: build_client_with_timeout(&config, config.proxy_request_timeout())?,
             config,
         })
     }

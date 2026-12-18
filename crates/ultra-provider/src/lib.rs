@@ -39,7 +39,7 @@ pub use auth::{
 };
 pub use calibration::{
     CANONICAL_C1_DIAGNOSTIC_SCRIPT, CalibrationDiagnosticReport, CalibrationError,
-    CalibrationExecutor, TcpListenerRecord, canonical_c1_diagnostic_sha256,
+    CalibrationExecutor, ProxyCheckOutcome, TcpListenerRecord, canonical_c1_diagnostic_sha256,
 };
 pub use config::EndpointConfig;
 pub use error::ProviderError;
