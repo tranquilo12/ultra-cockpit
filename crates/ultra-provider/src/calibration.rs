@@ -35,15 +35,43 @@ pub struct TcpListenerRecord {
     pub is_loopback: bool,
 }
 
+const MAX_REPORTED_LISTENERS: usize = 16;
+
 impl TcpListenerRecord {
     /// The script and the address must both say loopback.
-    fn confirmed_loopback(&self) -> bool {
+    pub fn confirmed_loopback(&self) -> bool {
         self.is_loopback
             && self
                 .local_addr
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.to_canonical().is_loopback())
     }
+
+    /// Strict canonical representation (`tcp:0.0.0.0:8080` or `tcp6:[::]:8080`), never echoing
+    /// arbitrary untrusted text if `proto` or `local_addr` fails validation.
+    pub fn sanitized_endpoint(&self) -> String {
+        let proto = match self.proto.as_str() {
+            "tcp" => "tcp",
+            "tcp6" => "tcp6",
+            _ => "other",
+        };
+        match self.local_addr.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => format!("{proto}:{v4}:{}", self.port),
+            Ok(IpAddr::V6(v6)) => format!("{proto}:[{v6}]:{}", self.port),
+            Err(_) => format!("{proto}:<invalid>:{}", self.port),
+        }
+    }
+}
+
+fn format_listeners(mut endpoints: Vec<String>) -> String {
+    endpoints.sort();
+    let total = endpoints.len();
+    let shown: Vec<String> = endpoints.into_iter().take(MAX_REPORTED_LISTENERS).collect();
+    let mut joined = shown.join(",");
+    if total > MAX_REPORTED_LISTENERS {
+        joined.push_str(&format!(",+{}more", total - MAX_REPORTED_LISTENERS));
+    }
+    joined
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +84,29 @@ pub struct CalibrationDiagnosticReport {
     pub tcp_listeners: Vec<TcpListenerRecord>,
     /// Every listening socket is on loopback. It is false if the socket table was not read.
     pub g4_passed: bool,
+}
+
+impl CalibrationDiagnosticReport {
+    /// Sorted, strictly sanitized `proto:addr:port` list of every non-loopback listener.
+    pub fn non_loopback_summary(&self) -> String {
+        let endpoints = self
+            .tcp_listeners
+            .iter()
+            .filter(|l| !l.confirmed_loopback())
+            .map(TcpListenerRecord::sanitized_endpoint)
+            .collect();
+        format_listeners(endpoints)
+    }
+
+    /// Sorted, strictly sanitized `proto:addr:port` list of all reported TCP listeners.
+    pub fn all_listeners_summary(&self) -> String {
+        let endpoints = self
+            .tcp_listeners
+            .iter()
+            .map(TcpListenerRecord::sanitized_endpoint)
+            .collect();
+        format_listeners(endpoints)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -267,6 +318,8 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
                 runtime_version_present,
                 g4_passed = report.g4_passed,
                 tcp_listeners_count = report.tcp_listeners.len(),
+                non_loopback_listeners = %report.non_loopback_summary(),
+                all_listeners = %report.all_listeners_summary(),
                 gpu_detected = report.gpu_name.is_some(),
                 vram_mb = report.vram_mb,
                 ram_mb = report.ram_mb,
@@ -413,5 +466,76 @@ mod tests {
                 "{stdout}"
             );
         }
+    }
+
+    #[test]
+    fn sanitized_listener_summaries_strip_untrusted_text_and_bound_output() {
+        let mut listeners = vec![
+            TcpListenerRecord {
+                proto: "tcp".into(),
+                local_addr: "127.0.0.1".into(),
+                port: 9000,
+                is_loopback: true,
+            },
+            TcpListenerRecord {
+                proto: "tcp".into(),
+                local_addr: "0.0.0.0".into(),
+                port: 8080,
+                is_loopback: false,
+            },
+            TcpListenerRecord {
+                proto: "tcp6".into(),
+                local_addr: "::".into(),
+                port: 8080,
+                is_loopback: false,
+            },
+            TcpListenerRecord {
+                proto: "evil\nline".into(),
+                local_addr: "SECRET_TOKEN\r\nfoo".into(),
+                port: 1234,
+                is_loopback: false,
+            },
+        ];
+        let report = CalibrationDiagnosticReport {
+            gpu_name: None,
+            vram_mb: None,
+            ram_mb: None,
+            runtime_version: None,
+            tcp_listeners: listeners.clone(),
+            g4_passed: false,
+        };
+        let non_loopback = report.non_loopback_summary();
+        assert!(!non_loopback.contains("127.0.0.1:9000"));
+        assert!(!non_loopback.contains("SECRET_TOKEN"));
+        assert!(!non_loopback.contains("evil"));
+        assert_eq!(
+            non_loopback,
+            "other:<invalid>:1234,tcp6:[::]:8080,tcp:0.0.0.0:8080"
+        );
+        assert_eq!(
+            report.all_listeners_summary(),
+            "other:<invalid>:1234,tcp6:[::]:8080,tcp:0.0.0.0:8080,tcp:127.0.0.1:9000"
+        );
+
+        listeners.clear();
+        for port in 1..=18u16 {
+            listeners.push(TcpListenerRecord {
+                proto: "tcp".into(),
+                local_addr: "0.0.0.0".into(),
+                port,
+                is_loopback: false,
+            });
+        }
+        let bounded = CalibrationDiagnosticReport {
+            gpu_name: None,
+            vram_mb: None,
+            ram_mb: None,
+            runtime_version: None,
+            tcp_listeners: listeners,
+            g4_passed: false,
+        };
+        let summary = bounded.non_loopback_summary();
+        assert!(summary.ends_with(",+2more"), "{summary}");
+        assert_eq!(summary.matches("tcp:0.0.0.0:").count(), 16);
     }
 }

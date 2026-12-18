@@ -1349,6 +1349,25 @@ impl Orchestrator {
         };
         let gate = evaluate_attach_g4(report.g4_passed, Some(&image));
         let source = gate_source(lease);
+        let summary = if report.g4_passed {
+            format!(
+                "{} listening socket(s), loopback only: true",
+                report.tcp_listeners.len()
+            )
+        } else {
+            let non_loopback = report.non_loopback_summary();
+            if non_loopback.is_empty() {
+                format!(
+                    "{} listening socket(s), loopback only: false; socket table unreadable",
+                    report.tcp_listeners.len()
+                )
+            } else {
+                format!(
+                    "{} listening socket(s), loopback only: false; non-loopback: {non_loopback}",
+                    report.tcp_listeners.len()
+                )
+            }
+        };
         let recorded = record_gate(
             &self.daemon,
             lease,
@@ -1362,11 +1381,7 @@ impl Orchestrator {
                 source,
                 image_version: Some(image.clone()),
                 valid_s: G4_VALID_S,
-                summary: format!(
-                    "{} listening socket(s), loopback only: {}",
-                    report.tcp_listeners.len(),
-                    report.g4_passed
-                ),
+                summary,
             },
         )
         .await;

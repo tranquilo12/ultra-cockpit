@@ -2020,3 +2020,28 @@ async fn initial_c1_stops_fail_closed_if_proxy_stays_unready_past_warmup_window(
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
     assert!(harness.sim.runtime_names().is_empty());
 }
+
+#[tokio::test]
+async fn g4_failure_records_sanitized_non_loopback_listeners_in_audit_summary() {
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    harness
+        .sim
+        .set_kernel_script(KernelScript::Report(G4_FAIL_REPORT.into()));
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "2 listening socket(s), loopback only: false; non-loopback: tcp:0.0.0.0:22".to_string()
+        )]
+    );
+
+    harness.stop_worker().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.sim.runtime_names().is_empty());
+}
