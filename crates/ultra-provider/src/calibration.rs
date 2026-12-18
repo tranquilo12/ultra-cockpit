@@ -47,6 +47,35 @@ impl TcpListenerRecord {
                 .is_ok_and(|ip| ip.to_canonical().is_loopback())
     }
 
+    /// Narrow allowlist of Google Colab's built-in managed container listeners observed on live
+    /// runtimes (`tcp6:[::]:8080`, `tcp:172.28.0.2:6000`, `tcp:172.28.0.2:9000`).
+    ///
+    /// Any other non-loopback listener (SSH on `:22`, arbitrary wildcard ports, other container
+    /// ports, other subnets, or a script falsely claiming `is_loopback == true`) remains rejected.
+    pub fn is_allowed_colab_listener(&self) -> bool {
+        if self.is_loopback {
+            return false;
+        }
+        let Ok(ip) = self.local_addr.parse::<IpAddr>() else {
+            return false;
+        };
+        let canonical = ip.to_canonical();
+        match (self.proto.as_str(), canonical, self.port) {
+            ("tcp" | "tcp6", addr, 8080) if addr.is_unspecified() => true,
+            ("tcp", IpAddr::V4(v4), 6000 | 9000) => {
+                let octets = v4.octets();
+                octets[0] == 172 && octets[1] == 28
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff this listener passes Gate G4 (confirmed loopback or an explicitly allowlisted
+    /// Colab managed container listener).
+    pub fn passes_g4(&self) -> bool {
+        self.confirmed_loopback() || self.is_allowed_colab_listener()
+    }
+
     /// Strict canonical representation (`tcp:0.0.0.0:8080` or `tcp6:[::]:8080`), never echoing
     /// arbitrary untrusted text if `proto` or `local_addr` fails validation.
     pub fn sanitized_endpoint(&self) -> String {
@@ -82,7 +111,8 @@ pub struct CalibrationDiagnosticReport {
     /// Image version from the provider, not from the runtime's own output.
     pub runtime_version: Option<String>,
     pub tcp_listeners: Vec<TcpListenerRecord>,
-    /// Every listening socket is on loopback. It is false if the socket table was not read.
+    /// Every listening socket is loopback or an allowlisted Colab container socket. False if the
+    /// socket table was not read.
     pub g4_passed: bool,
 }
 
@@ -93,6 +123,17 @@ impl CalibrationDiagnosticReport {
             .tcp_listeners
             .iter()
             .filter(|l| !l.confirmed_loopback())
+            .map(TcpListenerRecord::sanitized_endpoint)
+            .collect();
+        format_listeners(endpoints)
+    }
+
+    /// Sorted, strictly sanitized `proto:addr:port` list of every listener that violates Gate G4.
+    pub fn disallowed_listeners_summary(&self) -> String {
+        let endpoints = self
+            .tcp_listeners
+            .iter()
+            .filter(|l| !l.passes_g4())
             .map(TcpListenerRecord::sanitized_endpoint)
             .collect();
         format_listeners(endpoints)
@@ -318,6 +359,7 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
                 runtime_version_present,
                 g4_passed = report.g4_passed,
                 tcp_listeners_count = report.tcp_listeners.len(),
+                disallowed_listeners = %report.disallowed_listeners_summary(),
                 non_loopback_listeners = %report.non_loopback_summary(),
                 all_listeners = %report.all_listeners_summary(),
                 gpu_detected = report.gpu_name.is_some(),
@@ -414,7 +456,7 @@ fn parse_report(
     let g4_passed = printed
         .tcp_listeners
         .as_ref()
-        .is_some_and(|all| all.iter().all(TcpListenerRecord::confirmed_loopback));
+        .is_some_and(|all| all.iter().all(TcpListenerRecord::passes_g4));
     Ok(CalibrationDiagnosticReport {
         gpu_name: printed.gpu_name,
         vram_mb: printed.vram_mb,
@@ -537,5 +579,90 @@ mod tests {
         let summary = bounded.non_loopback_summary();
         assert!(summary.ends_with(",+2more"), "{summary}");
         assert_eq!(summary.matches("tcp:0.0.0.0:").count(), 16);
+    }
+
+    #[test]
+    fn g4_allowlists_exact_colab_container_listeners_and_rejects_others() {
+        let entry = |proto: &str, addr: &str, port: u16, is_loopback: bool| {
+            serde_json::json!({
+                "proto": proto,
+                "local_addr": addr,
+                "port": port,
+                "is_loopback": is_loopback
+            })
+        };
+        let live_colab = serde_json::json!({
+            "gpu_name": "NVIDIA L4",
+            "vram_mb": 23034,
+            "ram_mb": 54229,
+            "tcp_listeners": [
+                entry("tcp6", "::", 8080, false),
+                entry("tcp", "172.28.0.2", 6000, false),
+                entry("tcp", "172.28.0.2", 9000, false),
+                entry("tcp", "127.0.0.1", 2222, true),
+                entry("tcp", "127.0.0.1", 3453, true),
+                entry("tcp", "127.0.0.11", 43189, true),
+                entry("tcp", "127.0.0.1", 35733, true),
+                entry("tcp", "127.0.0.1", 36233, true),
+                entry("tcp", "127.0.0.1", 36279, true),
+                entry("tcp", "127.0.0.1", 42001, true),
+                entry("tcp", "127.0.0.1", 46157, true),
+                entry("tcp", "127.0.0.1", 52947, true)
+            ]
+        })
+        .to_string();
+        let parsed = parse_report(&live_colab, Some("2026.10".into())).unwrap();
+        assert!(parsed.g4_passed);
+        assert_eq!(parsed.disallowed_listeners_summary(), "");
+
+        for allowed in [
+            ("tcp", "0.0.0.0", 8080, false),
+            ("tcp6", "::", 8080, false),
+            ("tcp", "172.28.0.12", 6000, false),
+            ("tcp", "172.28.255.254", 9000, false),
+        ] {
+            let json = serde_json::json!({
+                "gpu_name": null,
+                "vram_mb": null,
+                "ram_mb": 1,
+                "tcp_listeners": [entry(allowed.0, allowed.1, allowed.2, allowed.3)]
+            })
+            .to_string();
+            assert!(
+                parse_report(&json, None).unwrap().g4_passed,
+                "expected allowed: {allowed:?}"
+            );
+        }
+
+        for rejected in [
+            ("tcp", "0.0.0.0", 22, false),
+            ("tcp6", "::", 22, false),
+            ("tcp", "0.0.0.0", 9000, false),
+            ("tcp", "0.0.0.0", 6000, false),
+            ("tcp6", "::", 9000, false),
+            ("tcp", "172.28.0.2", 22, false),
+            ("tcp", "172.28.0.2", 8888, false),
+            ("tcp", "172.28.0.2", 8080, false),
+            ("tcp", "10.0.0.1", 6000, false),
+            ("tcp", "172.29.0.2", 6000, false),
+            ("tcp", "192.168.1.2", 9000, false),
+            ("tcp6", "172.28.0.2", 6000, false),
+            ("udp", "0.0.0.0", 8080, false),
+            ("tcp", "0.0.0.0", 8080, true),
+            ("tcp", "172.28.0.2", 6000, true),
+        ] {
+            let json = serde_json::json!({
+                "gpu_name": null,
+                "vram_mb": null,
+                "ram_mb": 1,
+                "tcp_listeners": [entry(rejected.0, rejected.1, rejected.2, rejected.3)]
+            })
+            .to_string();
+            assert!(
+                !parse_report(&json, None).unwrap().g4_passed,
+                "expected rejected: {rejected:?}"
+            );
+        }
+        assert!(!report("null").g4_passed);
     }
 }

@@ -2045,3 +2045,53 @@ async fn g4_failure_records_sanitized_non_loopback_listeners_in_audit_summary() 
     assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
     assert!(harness.sim.runtime_names().is_empty());
 }
+
+#[tokio::test]
+async fn initial_c1_passes_g4_with_observed_colab_container_sockets_and_rejects_extra_exposed_port() {
+    let colab_allowed = r#"{"gpu_name":"NVIDIA L4","vram_mb":23034,"ram_mb":54229,"tcp_listeners":[{"proto":"tcp6","local_addr":"::","port":8080,"is_loopback":false},{"proto":"tcp","local_addr":"172.28.0.2","port":6000,"is_loopback":false},{"proto":"tcp","local_addr":"172.28.0.2","port":9000,"is_loopback":false},{"proto":"tcp","local_addr":"127.0.0.1","port":3453,"is_loopback":true}]}"#;
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    harness
+        .sim
+        .set_kernel_script(KernelScript::Report(colab_allowed.into()));
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    assert_eq!(
+        harness.lease(&lease).unwrap().image_version.as_deref(),
+        Some(DEFAULT_PINNED_RUNTIME_VERSION)
+    );
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "PASS".to_string(),
+            "4 listening socket(s), loopback + allowlisted Colab sockets only: tcp6:[::]:8080,tcp:172.28.0.2:6000,tcp:172.28.0.2:9000".to_string()
+        )]
+    );
+
+    let colab_plus_ssh = r#"{"gpu_name":"NVIDIA L4","vram_mb":23034,"ram_mb":54229,"tcp_listeners":[{"proto":"tcp6","local_addr":"::","port":8080,"is_loopback":false},{"proto":"tcp","local_addr":"172.28.0.2","port":6000,"is_loopback":false},{"proto":"tcp","local_addr":"172.28.0.2","port":9000,"is_loopback":false},{"proto":"tcp","local_addr":"127.0.0.1","port":3453,"is_loopback":true},{"proto":"tcp","local_addr":"0.0.0.0","port":22,"is_loopback":false}]}"#;
+    let mut harness = Harness::start().await;
+    harness.sim.echo_requested_version(true);
+    harness
+        .sim
+        .set_kernel_script(KernelScript::Report(colab_plus_ssh.into()));
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "FAIL".to_string(),
+            "5 listening socket(s), loopback only: false; non-loopback: tcp:0.0.0.0:22"
+                .to_string()
+        )]
+    );
+
+    harness.stop_worker().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+    assert!(harness.sim.runtime_names().is_empty());
+}

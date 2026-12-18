@@ -1350,20 +1350,28 @@ impl Orchestrator {
         let gate = evaluate_attach_g4(report.g4_passed, Some(&image));
         let source = gate_source(lease);
         let summary = if report.g4_passed {
-            format!(
-                "{} listening socket(s), loopback only: true",
-                report.tcp_listeners.len()
-            )
-        } else {
             let non_loopback = report.non_loopback_summary();
             if non_loopback.is_empty() {
+                format!(
+                    "{} listening socket(s), loopback only: true",
+                    report.tcp_listeners.len()
+                )
+            } else {
+                format!(
+                    "{} listening socket(s), loopback + allowlisted Colab sockets only: {non_loopback}",
+                    report.tcp_listeners.len()
+                )
+            }
+        } else {
+            let disallowed = report.disallowed_listeners_summary();
+            if disallowed.is_empty() {
                 format!(
                     "{} listening socket(s), loopback only: false; socket table unreadable",
                     report.tcp_listeners.len()
                 )
             } else {
                 format!(
-                    "{} listening socket(s), loopback only: false; non-loopback: {non_loopback}",
+                    "{} listening socket(s), loopback only: false; non-loopback: {disallowed}",
                     report.tcp_listeners.len()
                 )
             }

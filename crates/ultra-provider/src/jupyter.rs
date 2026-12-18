@@ -324,7 +324,7 @@ pub struct JupyterClient {
     token: SecretProxyToken,
     request_timeout: Duration,
     create_kernel_timeout: Duration,
-    /// Limit for the WebSocket connect and for its close.
+    /// Limit for best-effort WebSocket close.
     step_timeout: Duration,
 }
 
@@ -511,7 +511,7 @@ impl JupyterClient {
             .max_frame_size(Some(MAX_BODY_BYTES));
         let connect = connect_async_with_config(request, Some(limits), true)
             .with_subscriber(NoSubscriber::default());
-        let (socket, _) = tokio::time::timeout(self.step_timeout, connect)
+        let (socket, _) = tokio::time::timeout(self.request_timeout, connect)
             .await
             .map_err(|_| ProviderError::Timeout)?
             .map_err(|e| ws_error(&e))?;
@@ -676,7 +676,7 @@ impl JupyterClient {
         // `tungstenite` logs the whole upgrade request, which holds the token, at trace level.
         let connect = connect_async_with_config(request, Some(limits), true)
             .with_subscriber(NoSubscriber::default());
-        let (mut socket, _) = tokio::time::timeout(self.step_timeout, connect)
+        let (mut socket, _) = tokio::time::timeout(self.request_timeout, connect)
             .await
             .map_err(|_| ProviderError::Timeout)?
             .map_err(|e| ws_error(&e))?;
@@ -1356,6 +1356,54 @@ mod proxy_tests {
         };
         assert_eq!(jupyter.check_ready().await, Err(ProviderError::Timeout));
         assert_eq!(jupyter.create_kernel().await, Ok("kernel-1".into()));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_connect_uses_request_timeout_over_step_timeout() {
+        async fn delayed_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl axum::response::IntoResponse {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ws.on_upgrade(|mut socket| async move {
+                let _ = socket.send(axum::extract::ws::Message::Text("pong".into())).await;
+            })
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(delayed_upgrade)))
+                .await
+                .unwrap();
+        });
+        let jupyter = JupyterClient {
+            http: Client::new(),
+            base: Url::parse(&format!("http://{address}/base")).unwrap(),
+            token: SecretProxyToken::new("test-secret"),
+            request_timeout: Duration::from_millis(600),
+            create_kernel_timeout: Duration::from_millis(600),
+            step_timeout: Duration::from_millis(50),
+        };
+        let mut ws = jupyter
+            .connect_websocket("/api/kernels/k/channels")
+            .await
+            .unwrap();
+        assert_eq!(
+            ws.recv().await.unwrap(),
+            Some(ProxyWsMessage::Text("pong".into()))
+        );
+
+        let too_short = JupyterClient {
+            request_timeout: Duration::from_millis(50),
+            step_timeout: Duration::from_secs(5),
+            ..jupyter
+        };
+        assert_eq!(
+            too_short
+                .connect_websocket("/api/kernels/k/channels")
+                .await
+                .err()
+                .expect("expected websocket connect timeout"),
+            ProviderError::Timeout
+        );
         task.abort();
     }
 }
