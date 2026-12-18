@@ -167,6 +167,8 @@ struct SimState {
     proxy_expire_wall_s: Option<i64>,
     /// Image version that a runtime read reports. `None` is `sim-image-1`.
     image_version: Option<String>,
+    omit_image_version: bool,
+    omit_masked_image_version: bool,
     kernels: BTreeSet<String>,
     kernel_serial: u64,
     kernel_script: KernelScript,
@@ -193,6 +195,8 @@ impl Default for SimState {
             proxy_token_expired: false,
             proxy_expire_wall_s: None,
             image_version: None,
+            omit_image_version: false,
+            omit_masked_image_version: false,
             kernels: BTreeSet::new(),
             kernel_serial: 0,
             kernel_script: KernelScript::Report(G4_PASS_REPORT.into()),
@@ -385,10 +389,11 @@ impl Simulator {
         let mut state = self.shared.state();
         let id = name.rsplit_once("create-").map(|(_, id)| id.to_string());
         let response = id.as_deref().and_then(|id| {
-            state
-                .runtimes
-                .get(id)
-                .map(|spec| runtime_json(&origin, id, spec, true))
+            state.runtimes.get(id).map(|spec| {
+                let mut value = runtime_json(&origin, id, spec, true);
+                apply_version_mode(&mut value, &state, true);
+                value
+            })
         });
         let value = match error {
             Some((code, message)) => json!({
@@ -430,6 +435,14 @@ impl Simulator {
     /// Change the image version that a read of a runtime reports.
     pub fn set_image_version(&self, version: &str) {
         self.shared.state().image_version = Some(version.into());
+    }
+
+    pub fn omit_image_version(&self, omit: bool) {
+        self.shared.state().omit_image_version = omit;
+    }
+
+    pub fn omit_masked_image_version(&self, omit: bool) {
+        self.shared.state().omit_masked_image_version = omit;
     }
 
     pub fn set_kernel_script(&self, script: KernelScript) {
@@ -654,6 +667,16 @@ fn runtime_json(origin: &str, id: &str, spec: &Value, with_connection: bool) -> 
     runtime
 }
 
+fn apply_version_mode(reply: &mut Value, state: &SimState, masked: bool) {
+    if state.omit_image_version || (masked && state.omit_masked_image_version) {
+        if let Some(obj) = reply.as_object_mut() {
+            obj.remove("version");
+        }
+    } else if let Some(version) = &state.image_version {
+        reply["version"] = json!(version);
+    }
+}
+
 /// Decode `application/x-www-form-urlencoded` text.
 fn pairs(text: &str) -> HashMap<String, String> {
     fn decode(part: &str) -> String {
@@ -795,12 +818,17 @@ fn handle(
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(0);
             let end = start.saturating_add(state.page_size);
+            let masked = query.contains_key("fields");
             let rows: Vec<Value> = state
                 .runtimes
                 .iter()
                 .skip(start)
                 .take(state.page_size)
-                .map(|(id, spec)| runtime_json(origin, id, spec, !query.contains_key("fields")))
+                .map(|(id, spec)| {
+                    let mut value = runtime_json(origin, id, spec, !masked);
+                    apply_version_mode(&mut value, &state, masked);
+                    value
+                })
                 .collect();
             let mut value = json!({});
             if !rows.is_empty() {
@@ -826,7 +854,9 @@ fn handle(
             }
             state.runtimes.insert(id.clone(), spec.clone());
             if state.create_immediately {
-                return ok(runtime_json(origin, &id, &spec, true));
+                let mut value = runtime_json(origin, &id, &spec, true);
+                apply_version_mode(&mut value, &state, true);
+                return ok(value);
             }
             let name = format!("operations/create-{id}");
             let operation = json!({"name": name, "metadata": {}});
@@ -839,15 +869,14 @@ fn handle(
                 .runtimes
                 .get(last)
                 .ok_or_else(|| rpc(404, "NOT_FOUND"))?;
-            let mut reply = runtime_json(origin, last, spec, !query.contains_key("fields"));
+            let masked = query.contains_key("fields");
+            let mut reply = runtime_json(origin, last, spec, !masked);
             if let Some(at) = state.proxy_expire_wall_s
                 && let Some(connection) = reply.get_mut("connectionInfo")
             {
                 connection["expireTime"] = json!(rfc3339::format(at));
             }
-            if let Some(version) = &state.image_version {
-                reply["version"] = json!(version);
-            }
+            apply_version_mode(&mut reply, &state, masked);
             ok(reply)
         }
         Route::DeleteRuntime => {
@@ -916,7 +945,11 @@ async fn channels(
     let script = {
         let state = shared.state();
         let query = pairs(query.as_deref().unwrap_or_default());
-        let token = query.get("colab-runtime-proxy-token").map(String::as_str);
+        let token = query
+            .get("token")
+            .or_else(|| query.get("colab-runtime-proxy-token"))
+            .map(String::as_str)
+            .or_else(|| text_header(&headers, "x-colab-runtime-proxy-token"));
         if let Err(error) = proxy_auth(&state, &headers, token) {
             return error;
         }
@@ -940,73 +973,97 @@ fn kernel_message(kind: &str, channel: &str, parent: Option<&str>, content: Valu
     Message::Text(message.to_string().into())
 }
 
+fn kernel_status(state: &str, parent: Option<&str>) -> Message {
+    kernel_message("status", "iopub", parent, json!({"execution_state": state}))
+}
+
 async fn run_kernel(shared: Arc<Shared>, mut socket: WebSocket, script: KernelScript) {
-    let Some(Ok(Message::Text(text))) = socket.recv().await else {
-        return;
-    };
-    let request: Value = serde_json::from_str(&text).unwrap_or_default();
-    let field = |pointer: &str| {
-        request
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    };
-    let id = field("/header/msg_id");
-    shared
-        .state()
-        .executed_code
-        .push(field("/content/code").to_string());
-
-    let status = |state: &str, parent| {
-        kernel_message("status", "iopub", parent, json!({"execution_state": state}))
-    };
-    let stream = |text: &str, parent| {
-        kernel_message(
-            "stream",
-            "iopub",
-            Some(parent),
-            json!({"name": "stdout", "text": text}),
-        )
-    };
-    let done = |outcome: &str| {
-        kernel_message(
-            "execute_reply",
-            "shell",
-            Some(id),
-            json!({"status": outcome}),
-        )
-    };
-
-    let mut messages = vec![status("busy", Some(id))];
-    match script {
-        KernelScript::Report(line) => {
-            let mut middle = line.len() / 2;
-            while !line.is_char_boundary(middle) {
-                middle -= 1;
+    loop {
+        let text = match socket.recv().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return,
+        };
+        let request: Value = serde_json::from_str(&text).unwrap_or_default();
+        let field = |pointer: &str| {
+            request
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        let id = field("/header/msg_id");
+        if field("/header/msg_type") == "kernel_info_request" {
+            let messages = [
+                kernel_status("busy", Some(id)),
+                kernel_message(
+                    "kernel_info_reply",
+                    "shell",
+                    Some(id),
+                    json!({"status": "ok", "protocol_version": "5.3"}),
+                ),
+                kernel_status("idle", Some(id)),
+            ];
+            for message in messages {
+                if socket.send(message).await.is_err() {
+                    return;
+                }
             }
-            messages.extend([
-                stream(&line[..middle], id),
-                stream("output of another client\n", "another-request"),
-                // The reply can overtake output, which travels on another channel.
-                done("ok"),
-                stream(&format!("{}\n", &line[middle..]), id),
-                status("idle", Some(id)),
-            ]);
+            continue;
         }
-        KernelScript::Raise(ename) => messages.extend([
-            kernel_message("error", "iopub", Some(id), json!({"ename": ename})),
-            done("error"),
-            status("idle", Some(id)),
-        ]),
-        KernelScript::Hang => {}
-        KernelScript::Disconnect => return,
-        KernelScript::Restart => messages.push(status("restarting", None)),
-    }
-    for message in messages {
-        if socket.send(message).await.is_err() {
-            return;
+        shared
+            .state()
+            .executed_code
+            .push(field("/content/code").to_string());
+
+        let stream = |text: &str, parent| {
+            kernel_message(
+                "stream",
+                "iopub",
+                Some(parent),
+                json!({"name": "stdout", "text": text}),
+            )
+        };
+        let done = |outcome: &str| {
+            kernel_message(
+                "execute_reply",
+                "shell",
+                Some(id),
+                json!({"status": outcome}),
+            )
+        };
+
+        let mut messages = vec![kernel_status("busy", Some(id))];
+        match script {
+            KernelScript::Report(line) => {
+                let mut middle = line.len() / 2;
+                while !line.is_char_boundary(middle) {
+                    middle -= 1;
+                }
+                messages.extend([
+                    stream(&line[..middle], id),
+                    stream("output of another client\n", "another-request"),
+                    // The reply can overtake output, which travels on another channel.
+                    done("ok"),
+                    stream(&format!("{}\n", &line[middle..]), id),
+                    kernel_status("idle", Some(id)),
+                ]);
+            }
+            KernelScript::Raise(ename) => messages.extend([
+                kernel_message("error", "iopub", Some(id), json!({"ename": ename})),
+                done("error"),
+                kernel_status("idle", Some(id)),
+            ]),
+            KernelScript::Hang => {}
+            KernelScript::Disconnect => return,
+            KernelScript::Restart => messages.push(kernel_status("restarting", None)),
         }
+        for message in messages {
+            if socket.send(message).await.is_err() {
+                return;
+            }
+        }
+        // Stay open until the client closes.
+        while let Some(Ok(_)) = socket.recv().await {}
+        return;
     }
-    // Stay open until the client closes.
-    while let Some(Ok(_)) = socket.recv().await {}
 }

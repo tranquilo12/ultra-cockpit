@@ -85,9 +85,28 @@ async fn c1_runs_the_script_once_and_passes_g4_for_loopback_listeners() {
         );
     }
     let upgrade = &harness.sim.requests_for(Route::KernelChannels)[0];
+    let query_pairs: Vec<(String, String)> =
+        reqwest::Url::parse(&format!("https://example.invalid/?{}", upgrade.query))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+    assert_eq!(query_pairs.len(), 2, "query={}", upgrade.query);
+    let session_pair = query_pairs
+        .iter()
+        .find(|(k, _)| k == "session_id")
+        .expect("missing session_id");
+    assert_eq!(session_pair.1.len(), 32);
+    assert!(session_pair.1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        query_pairs
+            .iter()
+            .any(|(k, v)| k == "token" && v == PROXY_TOKEN)
+    );
+    assert!(!query_pairs.iter().any(|(k, _)| k == "colab-runtime-proxy-token"));
     assert_eq!(
-        upgrade.query,
-        format!("colab-runtime-proxy-token={PROXY_TOKEN}")
+        upgrade.header("x-colab-runtime-proxy-token"),
+        Some(PROXY_TOKEN)
     );
     let create = &harness.sim.requests_for(Route::CreateKernel)[0];
     assert_eq!(

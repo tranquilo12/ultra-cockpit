@@ -1797,3 +1797,63 @@ async fn a_closed_quarantined_lease_with_a_subject_settles_after_the_cooldown() 
     harness.clock.advance(1_200);
     assert_eq!(harness.settle().await, ["legacy"]);
 }
+
+// ---------------------------------------------------------------------------
+// Initial C1: missing or empty Runtime.version vs omitted masked version
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn initial_c1_with_missing_or_empty_image_version_never_activates_and_stops() {
+    for omit in [true, false] {
+        let mut harness = Harness::start().await;
+        if omit {
+            harness.sim.omit_image_version(true);
+        } else {
+            harness.sim.set_image_version("");
+        }
+        let approval = harness.approve_calibration().await;
+        let lease = admitted(harness.start_calibration(&approval).await);
+        let mut orchestrator = harness.orchestrator();
+
+        for probe in 1..=2 {
+            orchestrator.step().await;
+            assert_eq!(
+                harness.state(&lease),
+                Some(LeaseState::Starting),
+                "omit={omit} probe={probe}"
+            );
+            assert!(!harness.snapshot().accounts[0].g11_passed);
+        }
+        orchestrator.step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::StopRequested));
+        assert!(!harness.snapshot().accounts[0].g11_passed);
+        assert_eq!(gate_rows(&mut harness, "G4", &lease).await, []);
+        assert_eq!(gate_rows(&mut harness, "G11", &lease).await, []);
+
+        harness.stop_worker().step().await;
+        assert_eq!(harness.state(&lease), Some(LeaseState::Settling));
+        assert!(harness.sim.runtime_names().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn initial_c1_with_omitted_masked_version_but_valid_unmasked_version_activates() {
+    let mut harness = Harness::start().await;
+    harness.sim.omit_masked_image_version(true);
+    let approval = harness.approve_calibration().await;
+    let lease = admitted(harness.start_calibration(&approval).await);
+
+    harness.orchestrator().step().await;
+    assert_eq!(harness.state(&lease), Some(LeaseState::Active));
+    assert_eq!(
+        harness.lease(&lease).unwrap().image_version.as_deref(),
+        Some("sim-image-1")
+    );
+    assert_eq!(
+        gate_rows(&mut harness, "G4", &lease).await,
+        [(
+            "PASS".to_string(),
+            "2 listening socket(s), loopback only: true".to_string()
+        )]
+    );
+}

@@ -1,11 +1,13 @@
 //! Jupyter kernel calls over HTTP and the default JSON WebSocket protocol.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -82,10 +84,158 @@ pub enum ProxyWsMessage {
 }
 
 /// A WebSocket that keeps its upstream address and credentials private.
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 pub struct ProxyWebSocket {
-    socket: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    socket: WsStream,
+}
+
+#[derive(Debug, Default)]
+struct ReadyState {
+    reply: bool,
+    idle: bool,
+}
+
+#[derive(Debug, Default)]
+struct ExecTrace {
+    stage: &'static str,
+    frames_text: u32,
+    frames_binary: u32,
+    frames_ping: u32,
+    kernel_info_sent: u32,
+    saw_kernel_info_reply: bool,
+    saw_ready_idle: bool,
+    saw_busy: bool,
+    saw_execute_input: bool,
+    saw_stream: bool,
+    saw_execute_reply: bool,
+    saw_execute_idle: bool,
+    unmatched_parent_msgs: u32,
+    colab_requests: u32,
+    connect_ms: u64,
+    ready_ms: u64,
+    execute_ms: u64,
+    last_msg_type: &'static str,
+}
+
+impl ExecTrace {
+    fn new() -> Self {
+        Self {
+            stage: "init",
+            last_msg_type: "none",
+            ..Self::default()
+        }
+    }
+
+    fn record_msg_type(&mut self, msg_type: &str) {
+        self.last_msg_type = allowlisted_msg_type(msg_type);
+        if msg_type == "colab_request" {
+            self.colab_requests = self.colab_requests.saturating_add(1);
+        }
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn allowlisted_msg_type(msg_type: &str) -> &'static str {
+    match msg_type {
+        "status" => "status",
+        "stream" => "stream",
+        "execute_reply" => "execute_reply",
+        "execute_result" => "execute_result",
+        "kernel_info_reply" => "kernel_info_reply",
+        "display_data" => "display_data",
+        "execute_input" => "execute_input",
+        "error" => "error",
+        "comm_open" => "comm_open",
+        "comm_msg" => "comm_msg",
+        "comm_close" => "comm_close",
+        "colab_request" => "colab_request",
+        _ => "other",
+    }
+}
+
+fn decode_default_ws_binary(bytes: &[u8]) -> Result<Value, ProviderError> {
+    const MALFORMED: ProviderError = ProviderError::Malformed("binary kernel message");
+    if bytes.first().is_some_and(|b| *b == b'{')
+        && let Ok(value) = serde_json::from_slice::<Value>(bytes)
+    {
+        return Ok(value);
+    }
+    if bytes.len() < 8 {
+        return Err(MALFORMED);
+    }
+    let nbufs = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let header_end = nbufs
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or(MALFORMED)?;
+    if nbufs < 1 || header_end > bytes.len() {
+        return Err(MALFORMED);
+    }
+    let mut offsets = Vec::with_capacity(nbufs);
+    for i in 0..nbufs {
+        let start = 4 * (i + 1);
+        let offset = u32::from_be_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]) as usize;
+        offsets.push(offset);
+    }
+    let json_start = offsets[0];
+    let json_end = offsets.get(1).copied().unwrap_or(bytes.len());
+    let ordered = offsets.windows(2).all(|w| w[0] <= w[1]);
+    let trailing_ok = offsets.last().is_some_and(|&off| off <= bytes.len());
+    if json_start < header_end || !ordered || !trailing_ok {
+        return Err(MALFORMED);
+    }
+    serde_json::from_slice(&bytes[json_start..json_end]).map_err(|_| MALFORMED)
+}
+
+async fn process_ws_frame(
+    socket: &mut WsStream,
+    frame: Option<Result<Message, WsError>>,
+    received: &mut usize,
+    trace: &mut ExecTrace,
+) -> Result<Option<Value>, ProviderError> {
+    let message = frame
+        .ok_or(ProviderError::WebSocket)?
+        .map_err(|e| ws_error(&e))?;
+    match message {
+        Message::Text(text) => {
+            trace.frames_text = trace.frames_text.saturating_add(1);
+            *received = received.saturating_add(text.len());
+            if *received > MAX_EXECUTION_BYTES {
+                return Err(ProviderError::BodyTooLarge);
+            }
+            let parsed = serde_json::from_str(&text)
+                .map_err(|_| ProviderError::Malformed("kernel message"))?;
+            Ok(Some(parsed))
+        }
+        Message::Binary(bytes) => {
+            trace.frames_binary = trace.frames_binary.saturating_add(1);
+            *received = received.saturating_add(bytes.len());
+            if *received > MAX_EXECUTION_BYTES {
+                return Err(ProviderError::BodyTooLarge);
+            }
+            decode_default_ws_binary(&bytes).map(Some)
+        }
+        Message::Ping(payload) => {
+            trace.frames_ping = trace.frames_ping.saturating_add(1);
+            socket
+                .send(Message::Pong(payload))
+                .await
+                .map_err(|e| ws_error(&e))?;
+            Ok(None)
+        }
+        Message::Close(_) => Err(ProviderError::WebSocket),
+        Message::Pong(_) | Message::Frame(_) => Ok(None),
+    }
 }
 
 impl ProxyWebSocket {
@@ -348,6 +498,9 @@ impl JupyterClient {
             .map_err(|_| ProviderError::WebSocket)?;
         request
             .headers_mut()
+            .insert(TOKEN_HEADER, self.token_header()?);
+        request
+            .headers_mut()
             .insert(AGENT_HEADER, HeaderValue::from_static(CLIENT_AGENT));
         let limits = WebSocketConfig::default()
             .max_message_size(Some(MAX_BODY_BYTES))
@@ -393,32 +546,106 @@ impl JupyterClient {
         timeout: Duration,
     ) -> Result<ExecutionOutput, ProviderError> {
         let id = kernel_id(id)?;
-        tokio::time::timeout(timeout, self.execute_without_limit(id, code))
-            .await
-            .map_err(|_| ProviderError::Timeout)?
+        let mut trace = ExecTrace::new();
+        let outcome = match tokio::time::timeout(
+            timeout,
+            self.execute_without_limit(id, code, &mut trace),
+        )
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err(ProviderError::Timeout),
+        };
+        match outcome {
+            Ok((mut socket, output)) => {
+                trace.stage = "close";
+                // The result is complete. Best-effort bounded close runs outside execution timeout.
+                let _ = tokio::time::timeout(self.step_timeout, socket.close(None)).await;
+                tracing::info!(
+                    stage = trace.stage,
+                    frames_text = trace.frames_text,
+                    frames_binary = trace.frames_binary,
+                    frames_ping = trace.frames_ping,
+                    kernel_info_sent = trace.kernel_info_sent,
+                    saw_kernel_info_reply = trace.saw_kernel_info_reply,
+                    saw_ready_idle = trace.saw_ready_idle,
+                    saw_busy = trace.saw_busy,
+                    saw_execute_input = trace.saw_execute_input,
+                    saw_stream = trace.saw_stream,
+                    saw_execute_reply = trace.saw_execute_reply,
+                    saw_execute_idle = trace.saw_execute_idle,
+                    unmatched_parent_msgs = trace.unmatched_parent_msgs,
+                    colab_requests = trace.colab_requests,
+                    connect_ms = trace.connect_ms,
+                    ready_ms = trace.ready_ms,
+                    execute_ms = trace.execute_ms,
+                    last_msg_type = trace.last_msg_type,
+                    "jupyter execution succeeded"
+                );
+                Ok(output)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    stage = trace.stage,
+                    frames_text = trace.frames_text,
+                    frames_binary = trace.frames_binary,
+                    frames_ping = trace.frames_ping,
+                    kernel_info_sent = trace.kernel_info_sent,
+                    saw_kernel_info_reply = trace.saw_kernel_info_reply,
+                    saw_ready_idle = trace.saw_ready_idle,
+                    saw_busy = trace.saw_busy,
+                    saw_execute_input = trace.saw_execute_input,
+                    saw_stream = trace.saw_stream,
+                    saw_execute_reply = trace.saw_execute_reply,
+                    saw_execute_idle = trace.saw_execute_idle,
+                    unmatched_parent_msgs = trace.unmatched_parent_msgs,
+                    colab_requests = trace.colab_requests,
+                    connect_ms = trace.connect_ms,
+                    ready_ms = trace.ready_ms,
+                    execute_ms = trace.execute_ms,
+                    last_msg_type = trace.last_msg_type,
+                    %error,
+                    "jupyter execution failed"
+                );
+                Err(error)
+            }
+        }
     }
 
     async fn execute_without_limit(
         &self,
         id: &str,
         code: &str,
-    ) -> Result<ExecutionOutput, ProviderError> {
+        trace: &mut ExecTrace,
+    ) -> Result<(WsStream, ExecutionOutput), ProviderError> {
+        enum ReadyEvent {
+            Tick,
+            Frame(Option<Result<Message, WsError>>),
+        }
+
+        trace.stage = "connect";
+        let connect_started = Instant::now();
+        let session_id = Uuid::new_v4().simple().to_string();
         let mut url = self.url(&format!("/api/kernels/{id}/channels"));
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
             .map_err(|()| ProviderError::WebSocket)?;
+        // Direct execution matches `jupyter_kernel_client` query params (`session_id` + `token`).
         url.query_pairs_mut()
-            .append_pair(TOKEN_QUERY, self.token.expose());
+            .append_pair("session_id", &session_id)
+            .append_pair("token", self.token.expose());
 
         // The request has no `Origin` header. The runtime refuses a cross-origin upgrade.
         let mut request = url
             .as_str()
             .into_client_request()
             .map_err(|_| ProviderError::WebSocket)?;
-        request.headers_mut().insert(
-            "x-colab-client-agent",
-            HeaderValue::from_static(CLIENT_AGENT),
-        );
+        request
+            .headers_mut()
+            .insert(TOKEN_HEADER, self.token_header()?);
+        request
+            .headers_mut()
+            .insert(AGENT_HEADER, HeaderValue::from_static(CLIENT_AGENT));
         let limits = WebSocketConfig::default()
             .max_message_size(Some(MAX_BODY_BYTES))
             .max_frame_size(Some(MAX_BODY_BYTES));
@@ -429,38 +656,105 @@ impl JupyterClient {
             .await
             .map_err(|_| ProviderError::Timeout)?
             .map_err(|e| ws_error(&e))?;
+        trace.connect_ms = elapsed_ms(connect_started);
 
+        let mut received = 0usize;
+        trace.stage = "kernel_ready";
+        let ready_started = Instant::now();
+        let mut ready_states: HashMap<String, ReadyState> = HashMap::new();
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        while !ready_states.values().any(|s| s.reply && s.idle) {
+            let event = tokio::select! {
+                _ = ticker.tick() => ReadyEvent::Tick,
+                frame = socket.next() => ReadyEvent::Frame(frame),
+            };
+            match event {
+                ReadyEvent::Tick => {
+                    let ki_id = Uuid::new_v4().simple().to_string();
+                    let ki_req = kernel_info_request(&ki_id, &session_id);
+                    ready_states.insert(ki_id, ReadyState::default());
+                    trace.kernel_info_sent = trace.kernel_info_sent.saturating_add(1);
+                    socket
+                        .send(Message::text(ki_req.to_string()))
+                        .await
+                        .map_err(|e| ws_error(&e))?;
+                }
+                ReadyEvent::Frame(frame) => {
+                    let Some(message) =
+                        process_ws_frame(&mut socket, frame, &mut received, trace).await?
+                    else {
+                        continue;
+                    };
+                    let text = |pointer: &str| message.pointer(pointer).and_then(Value::as_str);
+                    let channel = text("/channel").unwrap_or_default();
+                    let kind = text("/header/msg_type")
+                        .or_else(|| text("/msg_type"))
+                        .unwrap_or_default();
+                    trace.record_msg_type(kind);
+                    let state = text("/content/execution_state");
+                    if channel == "iopub"
+                        && kind == "status"
+                        && matches!(state, Some("dead" | "restarting"))
+                    {
+                        return Err(ProviderError::Kernel {
+                            ename: "a kernel restart",
+                        });
+                    }
+                    let Some(entry) = text("/parent_header/msg_id")
+                        .and_then(|parent| ready_states.get_mut(parent))
+                    else {
+                        trace.unmatched_parent_msgs = trace.unmatched_parent_msgs.saturating_add(1);
+                        continue;
+                    };
+                    match (channel, kind) {
+                        ("shell", "kernel_info_reply") => {
+                            if text("/content/status") == Some("error") {
+                                return Err(ProviderError::Kernel {
+                                    ename: "a failed execution",
+                                });
+                            }
+                            entry.reply = true;
+                            trace.saw_kernel_info_reply = true;
+                        }
+                        ("iopub", "status") if state == Some("busy") => {
+                            trace.saw_busy = true;
+                        }
+                        ("iopub", "status") if state == Some("idle") => {
+                            entry.idle = true;
+                            trace.saw_ready_idle = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        trace.ready_ms = elapsed_ms(ready_started);
+
+        trace.stage = "send_execute";
+        let exec_started = Instant::now();
         let message_id = Uuid::new_v4().simple().to_string();
-        let execute = execute_request(&message_id, code);
+        let execute = execute_request(&message_id, &session_id, code);
         socket
             .send(Message::text(execute.to_string()))
             .await
             .map_err(|e| ws_error(&e))?;
 
+        trace.stage = "await_execute";
         let mut collector = Collector::default();
-        let mut received = 0;
         while !collector.finished() {
-            let frame = socket
-                .next()
-                .await
-                .ok_or(ProviderError::WebSocket)?
-                .map_err(|e| ws_error(&e))?;
-            let text = match frame {
-                Message::Text(text) => text,
-                Message::Close(_) => return Err(ProviderError::WebSocket),
-                _ => continue,
+            let message = loop {
+                let frame = socket.next().await;
+                if let Some(msg) =
+                    process_ws_frame(&mut socket, frame, &mut received, trace).await?
+                {
+                    break msg;
+                }
             };
-            received += text.len();
-            if received > MAX_EXECUTION_BYTES {
-                return Err(ProviderError::BodyTooLarge);
-            }
-            let message: Value = serde_json::from_str(&text)
-                .map_err(|_| ProviderError::Malformed("kernel message"))?;
-            collector.accept(&message, &message_id)?;
+            collector.accept(&message, &message_id, trace)?;
         }
-        // The result is complete. A failed close changes nothing.
-        let _ = tokio::time::timeout(self.step_timeout, socket.close(None)).await;
-        collector.into_output()
+        trace.execute_ms = elapsed_ms(exec_started);
+        collector.into_output().map(|output| (socket, output))
     }
 }
 
@@ -485,29 +779,43 @@ fn ws_error(error: &WsError) -> ProviderError {
     }
 }
 
-fn execute_request(message_id: &str, code: &str) -> Value {
+fn shell_message(msg_type: &str, msg_id: &str, session_id: &str, content: Value) -> Value {
     json!({
         "header": {
-            "msg_id": message_id,
-            "msg_type": "execute_request",
+            "msg_id": msg_id,
+            "msg_type": msg_type,
             "username": CLIENT_AGENT,
-            "session": Uuid::new_v4().simple().to_string(),
+            "session": session_id,
             "date": rfc3339::format(now_wall_s()),
             "version": "5.3",
         },
+        "msg_id": msg_id,
+        "msg_type": msg_type,
         "parent_header": {},
         "metadata": {},
-        "content": {
+        "content": content,
+        "channel": "shell",
+    })
+}
+
+fn kernel_info_request(message_id: &str, session_id: &str) -> Value {
+    shell_message("kernel_info_request", message_id, session_id, json!({}))
+}
+
+fn execute_request(message_id: &str, session_id: &str, code: &str) -> Value {
+    shell_message(
+        "execute_request",
+        message_id,
+        session_id,
+        json!({
             "code": code,
             "silent": false,
             "store_history": false,
             "user_expressions": {},
             "allow_stdin": false,
             "stop_on_error": true,
-        },
-        "buffers": [],
-        "channel": "shell",
-    })
+        }),
+    )
 }
 
 /// Output of one execution. The reply and the idle status travel on separate channels, so
@@ -525,37 +833,58 @@ impl Collector {
         self.idle && self.reply_status.is_some()
     }
 
-    fn accept(&mut self, message: &Value, message_id: &str) -> Result<(), ProviderError> {
+    fn accept(
+        &mut self,
+        message: &Value,
+        message_id: &str,
+        trace: &mut ExecTrace,
+    ) -> Result<(), ProviderError> {
         let text = |pointer: &str| message.pointer(pointer).and_then(Value::as_str);
-        let kind = text("/header/msg_type").unwrap_or_default();
+        let channel = text("/channel").unwrap_or_default();
+        let kind = text("/header/msg_type")
+            .or_else(|| text("/msg_type"))
+            .unwrap_or_default();
+        trace.record_msg_type(kind);
         let state = text("/content/execution_state");
         // The server announces these without a parent, and the execution cannot finish.
-        if kind == "status" && matches!(state, Some("dead" | "restarting")) {
+        if channel == "iopub" && kind == "status" && matches!(state, Some("dead" | "restarting")) {
             return Err(ProviderError::Kernel {
                 ename: "a kernel restart",
             });
         }
         if text("/parent_header/msg_id") != Some(message_id) {
+            trace.unmatched_parent_msgs = trace.unmatched_parent_msgs.saturating_add(1);
             return Ok(());
         }
-        match kind {
-            "stream" => {
+        match (channel, kind) {
+            ("iopub", "stream") => {
+                trace.saw_stream = true;
                 let chunk = text("/content/text").unwrap_or_default();
                 match text("/content/name") {
                     Some("stderr") => self.output.stderr.push_str(chunk),
                     _ => self.output.stdout.push_str(chunk),
                 }
             }
-            "execute_result" => {
+            ("iopub", "execute_result") => {
                 self.output.result = text("/content/data/text~1plain").map(str::to_string);
             }
-            "error" => {
+            ("iopub", "execute_input") => {
+                trace.saw_execute_input = true;
+            }
+            ("iopub", "error") => {
                 self.error = Some(exception_name(text("/content/ename").unwrap_or_default()));
             }
-            "execute_reply" => {
+            ("shell", "execute_reply") => {
+                trace.saw_execute_reply = true;
                 self.reply_status = Some(text("/content/status").unwrap_or("error").to_string());
             }
-            "status" if state == Some("idle") => self.idle = true,
+            ("iopub", "status") if state == Some("busy") => {
+                trace.saw_busy = true;
+            }
+            ("iopub", "status") if state == Some("idle") => {
+                trace.saw_execute_idle = true;
+                self.idle = true;
+            }
             _ => {}
         }
         Ok(())
@@ -632,6 +961,7 @@ mod proxy_tests {
             );
             assert!(!headers.contains_key("origin"));
             assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["x-colab-runtime-proxy-token"], "test-secret");
             assert_eq!(headers["x-colab-client-agent"], CLIENT_AGENT);
             ws.on_upgrade(|mut socket| async move {
                 if let Some(Ok(frame)) = socket.recv().await {
@@ -708,6 +1038,219 @@ mod proxy_tests {
                 .iter()
                 .any(|(name, _)| name.contains("token"))
         );
+        task.abort();
+    }
+
+    fn encode_default_ws_binary(buffers: &[&[u8]]) -> Vec<u8> {
+        let nbufs = buffers.len() as u32;
+        let header_len = 4 * (buffers.len() + 1);
+        let mut out = Vec::new();
+        out.extend_from_slice(&nbufs.to_be_bytes());
+        let mut offset = header_len;
+        for buf in buffers {
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            offset += buf.len();
+        }
+        for buf in buffers {
+            out.extend_from_slice(buf);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_default_ws_binary_frame() {
+        let json_msg = br#"{"header":{"msg_type":"stream"},"channel":"iopub"}"#;
+        let multi = encode_default_ws_binary(&[json_msg, b"\x01\x02\x03"]);
+        assert_eq!(decode_default_ws_binary(&multi).unwrap()["channel"], "iopub");
+
+        let single = encode_default_ws_binary(&[json_msg]);
+        assert_eq!(
+            decode_default_ws_binary(&single).unwrap()["header"]["msg_type"],
+            "stream"
+        );
+
+        assert!(decode_default_ws_binary(b"short").is_err());
+        // nbufs = 0 is invalid.
+        assert!(decode_default_ws_binary(&[0, 0, 0, 0, 0, 0, 0, 8]).is_err());
+        // json_start < header_end is invalid.
+        assert!(decode_default_ws_binary(&[0, 0, 0, 1, 0, 0, 0, 4, b'{', b'}']).is_err());
+        // json_end > len is invalid.
+        assert!(
+            decode_default_ws_binary(&[0, 0, 0, 2, 0, 0, 0, 12, 0, 0, 0, 99, b'{', b'}']).is_err()
+        );
+        // Non-monotonic multi-buffer offsets are invalid.
+        assert!(
+            decode_default_ws_binary(&[
+                0, 0, 0, 3, 0, 0, 0, 16, 0, 0, 0, 18, 0, 0, 0, 17, b'{', b'}', b'a', b'b'
+            ])
+            .is_err()
+        );
+        // Trailing buffer offset beyond payload length is invalid.
+        assert!(
+            decode_default_ws_binary(&[
+                0, 0, 0, 3, 0, 0, 0, 16, 0, 0, 0, 18, 0, 0, 0, 99, b'{', b'}', b'a', b'b'
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_retries_kernel_info_until_iopub_ready_and_handles_binary_and_ping() {
+        let saw_pong = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_pong_server = saw_pong.clone();
+        async fn upstream(
+            axum::extract::State(saw_pong): axum::extract::State<
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+            >,
+            uri: axum::http::Uri,
+            headers: axum::http::HeaderMap,
+            ws: axum::extract::ws::WebSocketUpgrade,
+        ) -> impl axum::response::IntoResponse {
+            let parsed = Url::parse(&format!("https://example.invalid{uri}")).unwrap();
+            let pairs: std::collections::BTreeMap<String, String> =
+                parsed.query_pairs().into_owned().collect();
+            let query_session = pairs.get("session_id").cloned().unwrap_or_default();
+            assert!(!query_session.is_empty());
+            assert_eq!(
+                pairs.get("token").map(String::as_str),
+                Some("test-secret")
+            );
+            assert!(!pairs.contains_key("colab-runtime-proxy-token"));
+            assert_eq!(headers["x-colab-runtime-proxy-token"], "test-secret");
+            assert_eq!(headers["x-colab-client-agent"], CLIENT_AGENT);
+            assert!(!headers.contains_key("origin"));
+            assert!(!headers.contains_key("authorization"));
+
+            ws.on_upgrade(move |mut socket| async move {
+                use axum::extract::ws::Message as AxumMsg;
+
+                let mut ki_count = 0usize;
+                while let Some(Ok(frame)) = socket.recv().await {
+                    if let AxumMsg::Pong(payload) = &frame {
+                        if payload.as_ref() == b"hi" {
+                            saw_pong.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                    let AxumMsg::Text(text) = frame else {
+                        continue;
+                    };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let msg_type = req["header"]["msg_type"].as_str().unwrap();
+                    let msg_id = req["header"]["msg_id"].as_str().unwrap();
+                    assert_eq!(req["header"]["session"].as_str(), Some(query_session.as_str()));
+                    assert_eq!(req["msg_id"].as_str(), Some(msg_id));
+                    assert_eq!(req["msg_type"].as_str(), Some(msg_type));
+                    assert!(req.get("buffers").is_none());
+
+                    if msg_type == "kernel_info_request" {
+                        ki_count += 1;
+                        if ki_count == 1 {
+                            // Simulate slow ZMQ PUB/SUB joiner: shell replies, matching IOPub idle
+                            // never arrives, and an unrelated idle must not satisfy readiness.
+                            let reply = json!({
+                                "header": {"msg_type": "kernel_info_reply"},
+                                "parent_header": {"msg_id": msg_id},
+                                "metadata": {},
+                                "content": {"status": "ok", "protocol_version": "5.3"},
+                                "channel": "shell",
+                            });
+                            let unrelated_idle = json!({
+                                "header": {"msg_type": "status"},
+                                "parent_header": {},
+                                "metadata": {},
+                                "content": {"execution_state": "idle"},
+                                "channel": "iopub",
+                            });
+                            let _ = socket.send(AxumMsg::Text(reply.to_string().into())).await;
+                            let _ = socket
+                                .send(AxumMsg::Text(unrelated_idle.to_string().into()))
+                                .await;
+                        } else {
+                            let busy = json!({
+                                "header": {"msg_type": "status"},
+                                "parent_header": {"msg_id": msg_id},
+                                "metadata": {},
+                                "content": {"execution_state": "busy"},
+                                "channel": "iopub",
+                            });
+                            let reply = json!({
+                                "header": {"msg_type": "kernel_info_reply"},
+                                "parent_header": {"msg_id": msg_id},
+                                "metadata": {},
+                                "content": {"status": "ok", "protocol_version": "5.3"},
+                                "channel": "shell",
+                            });
+                            let idle = json!({
+                                "header": {"msg_type": "status"},
+                                "parent_header": {"msg_id": msg_id},
+                                "metadata": {},
+                                "content": {"execution_state": "idle"},
+                                "channel": "iopub",
+                            });
+                            let _ = socket.send(AxumMsg::Text(busy.to_string().into())).await;
+                            let _ = socket.send(AxumMsg::Text(reply.to_string().into())).await;
+                            let _ = socket.send(AxumMsg::Text(idle.to_string().into())).await;
+                        }
+                    } else if msg_type == "execute_request" {
+                        assert_eq!(ki_count, 2);
+                        let _ = socket.send(AxumMsg::Ping(b"hi".to_vec().into())).await;
+                        while let Some(Ok(reply_frame)) = socket.recv().await {
+                            if let AxumMsg::Pong(payload) = reply_frame
+                                && payload.as_ref() == b"hi"
+                            {
+                                saw_pong.store(true, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        let stream_json = json!({
+                            "header": {"msg_type": "stream"},
+                            "parent_header": {"msg_id": msg_id},
+                            "metadata": {},
+                            "content": {"name": "stdout", "text": "hello-binary\n"},
+                            "channel": "iopub",
+                        })
+                        .to_string();
+                        let bin = encode_default_ws_binary(&[stream_json.as_bytes()]);
+                        let _ = socket.send(AxumMsg::Binary(bin.into())).await;
+                        let reply = json!({
+                            "header": {"msg_type": "execute_reply"},
+                            "parent_header": {"msg_id": msg_id},
+                            "metadata": {},
+                            "content": {"status": "ok"},
+                            "channel": "shell",
+                        });
+                        let idle = json!({
+                            "header": {"msg_type": "status"},
+                            "parent_header": {"msg_id": msg_id},
+                            "metadata": {},
+                            "content": {"execution_state": "idle"},
+                            "channel": "iopub",
+                        });
+                        let _ = socket.send(AxumMsg::Text(reply.to_string().into())).await;
+                        let _ = socket.send(AxumMsg::Text(idle.to_string().into())).await;
+                        break;
+                    }
+                }
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(any(upstream)).with_state(saw_pong_server),
+            )
+            .await
+            .unwrap();
+        });
+        let output = client(&format!("http://{address}/base"))
+            .execute("kernel-1", "print('ok')", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, "hello-binary\n");
+        assert!(saw_pong.load(std::sync::atomic::Ordering::SeqCst), "server did not receive Pong");
         task.abort();
     }
 }

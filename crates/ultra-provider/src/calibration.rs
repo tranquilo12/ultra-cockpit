@@ -1,7 +1,7 @@
 //! Calibration C1: one fixed, read-only diagnostic on one runtime.
 
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,16 +107,94 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
         if expected_diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
             return Err(CalibrationError::DiagnosticHashMismatch);
         }
-        let connection = self
+        let fetch_started = Instant::now();
+        let connection = match self
             .attacher
             .fetch_connection_info(session, runtime_name)
-            .await?;
+            .await
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                let fetch_ms = elapsed_ms(fetch_started);
+                tracing::warn!(
+                    stage = "fetch_connection_failed",
+                    fetch_ms,
+                    %error,
+                    "calibration stage"
+                );
+                return Err(error.into());
+            }
+        };
+        let fetch_ms = elapsed_ms(fetch_started);
+        let runtime_version_present = connection.runtime_version.is_some();
+        tracing::info!(
+            stage = "connection_fetched",
+            runtime_version_present,
+            fetch_ms,
+            "calibration stage"
+        );
         let jupyter = self.attacher.jupyter(&connection)?;
-        let kernel = jupyter.create_kernel().await?;
+        let create_started = Instant::now();
+        let kernel = match jupyter.create_kernel().await {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                let create_kernel_ms = elapsed_ms(create_started);
+                tracing::warn!(
+                    stage = "create_kernel_failed",
+                    runtime_version_present,
+                    fetch_ms,
+                    create_kernel_ms,
+                    %error,
+                    "calibration stage"
+                );
+                return Err(error.into());
+            }
+        };
+        let create_kernel_ms = elapsed_ms(create_started);
+        tracing::info!(
+            stage = "kernel_created",
+            runtime_version_present,
+            fetch_ms,
+            create_kernel_ms,
+            "calibration stage"
+        );
+        let diagnose_started = Instant::now();
         let report = self
             .diagnose(&jupyter, &kernel, connection.runtime_version.clone())
             .await;
+        let diagnose_ms = elapsed_ms(diagnose_started);
+        match &report {
+            Ok(_) => tracing::info!(
+                stage = "diagnose_ok",
+                runtime_version_present,
+                fetch_ms,
+                create_kernel_ms,
+                diagnose_ms,
+                "calibration stage"
+            ),
+            Err(error) => tracing::warn!(
+                stage = "diagnose_failed",
+                runtime_version_present,
+                fetch_ms,
+                create_kernel_ms,
+                diagnose_ms,
+                %error,
+                "calibration stage"
+            ),
+        }
+        let cleanup_started = Instant::now();
         let cleanup = delete_with_one_retry(&jupyter, &kernel).await;
+        let cleanup_ms = elapsed_ms(cleanup_started);
+        tracing::info!(
+            stage = "kernel_cleanup",
+            runtime_version_present,
+            fetch_ms,
+            create_kernel_ms,
+            diagnose_ms,
+            cleanup_ms,
+            cleanup_ok = cleanup.is_ok(),
+            "calibration stage"
+        );
         match (report, cleanup) {
             (Ok(report), Ok(())) => Ok(report),
             (Ok(report), Err(source)) => Err(CalibrationError::KernelCleanup {
@@ -150,6 +228,10 @@ async fn delete_with_one_retry(jupyter: &JupyterClient, kernel: &str) -> Result<
         Err(error) if error.is_retryable() => jupyter.delete_kernel(kernel).await,
         result => result,
     }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn parse_report(
