@@ -13,6 +13,7 @@ use ultra_domain::{DataTier, Provenance, Sink, TaintLabel};
 pub struct McpToolDef {
     pub name: &'static str,
     pub description: &'static str,
+    #[serde(rename = "inputSchema")]
     pub input_schema: Value,
 }
 
@@ -181,6 +182,9 @@ mod tests {
                 "https://json-schema.org/draft/2020-12/schema"
             );
             assert_eq!(t.input_schema["additionalProperties"], false);
+            let serialized = serde_json::to_value(t).unwrap();
+            assert!(serialized.get("inputSchema").is_some());
+            assert!(serialized.get("input_schema").is_none());
         }
     }
 

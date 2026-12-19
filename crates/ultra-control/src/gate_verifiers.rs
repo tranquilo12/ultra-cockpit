@@ -83,6 +83,10 @@ async fn discover_signer_service_account(
         .filter(|a| !a.get("disabled").and_then(Value::as_bool).unwrap_or(false))
         .filter_map(|a| a.get("email").and_then(Value::as_str))
         .collect();
+    let preferred = format!("ultra-cockpit-signer@{project}.iam.gserviceaccount.com");
+    if let Some(signer) = enabled.iter().copied().find(|e| *e == preferred) {
+        return Ok(signer.to_string());
+    }
     if let Some(compute) = enabled
         .iter()
         .copied()
