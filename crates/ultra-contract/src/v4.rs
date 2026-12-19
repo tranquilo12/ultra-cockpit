@@ -140,6 +140,10 @@ pub enum PublicIpcRequest {
     },
     RunDoctor,
     RunLocalProbes,
+    RunGateVerifiers {
+        profile_id: String,
+        gates: Vec<String>,
+    },
     Search {
         query: String,
         limit: usize,
@@ -171,7 +175,8 @@ impl PublicIpcRequest {
             | Self::RefreshColab
             | Self::RefreshColabAccount { .. }
             // The probes start programs and record gate results.
-            | Self::RunLocalProbes => IpcTier::SignedClient,
+            | Self::RunLocalProbes
+            | Self::RunGateVerifiers { .. } => IpcTier::SignedClient,
             Self::Ping
             | Self::GetSnapshot
             | Self::Subscribe { .. }

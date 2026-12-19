@@ -1616,6 +1616,12 @@ impl DaemonHandle {
                 self.forward_v3(key, caller, IpcRequest::RunLocalProbes)
                     .await
             }
+            R::RunGateVerifiers { profile_id, gates } => {
+                crate::gate_verifiers::run_verifiers(self, &profile_id, &gates)
+                    .await
+                    .map_err(|e| V4Error::new("verify_gates_failed", e))?;
+                snapshot()
+            }
             R::Search { query, limit } => {
                 self.forward_v3(key, caller, IpcRequest::Search { query, limit })
                     .await
@@ -2100,11 +2106,29 @@ impl DaemonHandle {
                     self.update_doctor(doc).await;
                 }
                 if let Ok(g9) = g9_res {
+                    crate::gate_verifiers::mirror_local_gate_v6(
+                        self,
+                        DEFAULT_PROFILE_ID,
+                        g9.gate_id,
+                        g9.status,
+                        &g9.evidence_summary,
+                        &g9.detail,
+                    )
+                    .await;
                     let _ = self
                         .record_gate_internal(g9.gate_id, g9.status, g9.evidence_summary, g9.detail)
                         .await;
                 }
                 if let Ok(g10) = g10_res {
+                    crate::gate_verifiers::mirror_local_gate_v6(
+                        self,
+                        DEFAULT_PROFILE_ID,
+                        g10.gate_id,
+                        g10.status,
+                        &g10.evidence_summary,
+                        &g10.detail,
+                    )
+                    .await;
                     let _ = self
                         .record_gate_internal(
                             g10.gate_id,
@@ -2130,6 +2154,15 @@ impl DaemonHandle {
                         agy_view.buckets.len()
                     )
                 });
+                crate::gate_verifiers::mirror_local_gate_v6(
+                    self,
+                    DEFAULT_PROFILE_ID,
+                    "G12",
+                    g12_status,
+                    &g12_summary,
+                    &g12_detail,
+                )
+                .await;
                 let _ = self
                     .record_gate_internal("G12", g12_status, g12_summary, g12_detail)
                     .await;

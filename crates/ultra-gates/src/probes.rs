@@ -513,41 +513,70 @@ pub fn probe_g9_zstd() -> LocalProbeResult {
     }
 }
 
-/// Probe G10 (Python 3.12 + `sqlite3` / `sqlite_vec` availability via local toolchain).
+/// Parse stdout from the G10 Python `sqlite_vec` + `vec0` KNN verification script.
+pub fn parse_g10_output(raw: &str) -> LocalProbeResult {
+    let line = raw.trim();
+    let parts: Vec<&str> = line.split('|').collect();
+    if parts.first() == Some(&"OK") && parts.len() >= 5 && parts[4] == "knn=1" {
+        LocalProbeResult {
+            gate_id: "G10",
+            status: GateStatus::Pass,
+            evidence_summary: format!("Python {} · {} + {} (vec0 KNN)", parts[1], parts[2], parts[3]),
+            detail: "Loaded sqlite_vec extension, created in-memory vec0 virtual table, and verified KNN MATCH query returned expected rowid=1.".into(),
+        }
+    } else if parts.first() == Some(&"NO_VEC") {
+        LocalProbeResult {
+            gate_id: "G10",
+            status: GateStatus::Pending,
+            evidence_summary: format!(
+                "Python {} · sqlite_vec not installed in managed python",
+                parts.get(1).copied().unwrap_or("")
+            ),
+            detail: parts.get(3).copied().unwrap_or("sqlite_vec missing").to_string(),
+        }
+    } else {
+        LocalProbeResult {
+            gate_id: "G10",
+            status: GateStatus::Fail,
+            evidence_summary: "sqlite_vec probe returned malformed output".into(),
+            detail: line.to_string(),
+        }
+    }
+}
+
+/// Probe G10 (Python 3.12 + `sqlite3` / `sqlite_vec` `vec0` KNN query).
+/// Prefers `~/.local/share/ultra-cockpit/venv/bin/python` when present.
 pub fn probe_g10_sqlite_vec() -> LocalProbeResult {
-    let py_check = Command::new("python3")
-        .args([
-            "-c",
-            "import sys, sqlite3; v = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}';\ntry:\n import sqlite_vec\n print(f'OK|{v}|sqlite {sqlite3.sqlite_version}|sqlite_vec')\nexcept Exception as e:\n print(f'NO_VEC|{v}|sqlite {sqlite3.sqlite_version}|{e}')",
-        ])
-        .output();
+    let venv_python = std::env::var_os("HOME")
+        .map(|home| {
+            std::path::PathBuf::from(home).join(".local/share/ultra-cockpit/venv/bin/python")
+        })
+        .filter(|path| path.is_file());
+    let python_bin = venv_python
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new("python3"));
+    let script = "\
+import sqlite3, struct, sys
+v = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'
+try:
+    import sqlite_vec
+    con = sqlite3.connect(':memory:')
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    ver = con.execute('select vec_version()').fetchone()[0]
+    con.execute('CREATE VIRTUAL TABLE v USING vec0(embedding float[2])')
+    con.execute('INSERT INTO v(rowid, embedding) VALUES (?, ?), (?, ?)', (1, struct.pack('ff', 1.0, 0.0), 2, struct.pack('ff', 0.0, 1.0)))
+    row = con.execute('SELECT rowid FROM v WHERE embedding MATCH ? AND k = 1', (struct.pack('ff', 0.99, 0.01),)).fetchone()
+    assert row == (1,), f'unexpected knn row {row}'
+    print(f'OK|{v}|sqlite {sqlite3.sqlite_version}|sqlite_vec {ver}|knn=1')
+except Exception as e:
+    print(f'NO_VEC|{v}|sqlite {sqlite3.sqlite_version}|{e}')
+";
+    let py_check = Command::new(python_bin).args(["-c", script]).output();
 
     match py_check {
         Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.first() == Some(&"OK") {
-                LocalProbeResult {
-                    gate_id: "G10",
-                    status: GateStatus::Pass,
-                    evidence_summary: format!(
-                        "Python {} · {} + sqlite_vec",
-                        parts.get(1).unwrap_or(&""),
-                        parts.get(2).unwrap_or(&"sqlite3")
-                    ),
-                    detail: "Local Python sqlite3 + sqlite_vec extension imported cleanly.".into(),
-                }
-            } else {
-                LocalProbeResult {
-                    gate_id: "G10",
-                    status: GateStatus::Pending,
-                    evidence_summary: format!(
-                        "Python {} · sqlite_vec not installed in global python3",
-                        parts.get(1).unwrap_or(&"")
-                    ),
-                    detail: parts.get(3).unwrap_or(&"sqlite_vec missing").to_string(),
-                }
-            }
+            parse_g10_output(&String::from_utf8_lossy(&out.stdout))
         }
         Ok(out) => LocalProbeResult {
             gate_id: "G10",
@@ -690,5 +719,27 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, "{\"status\":\"healthy\"}!");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn parses_g10_output_states() {
+        let ok = parse_g10_output("OK|3.12.3|sqlite 3.45.3|sqlite_vec v0.1.9|knn=1\n");
+        assert_eq!(ok.gate_id, "G10");
+        assert_eq!(ok.status, GateStatus::Pass);
+        assert_eq!(
+            ok.evidence_summary,
+            "Python 3.12.3 · sqlite 3.45.3 + sqlite_vec v0.1.9 (vec0 KNN)"
+        );
+
+        let no_vec = parse_g10_output("NO_VEC|3.12.2|sqlite 3.45.0|No module named 'sqlite_vec'");
+        assert_eq!(no_vec.status, GateStatus::Pending);
+        assert!(no_vec.evidence_summary.contains("3.12.2"));
+        assert!(no_vec.detail.contains("sqlite_vec"));
+
+        let missing_knn = parse_g10_output("OK|3.12.3|sqlite 3.45.3|sqlite_vec v0.1.9");
+        assert_eq!(missing_knn.status, GateStatus::Fail);
+
+        let bad = parse_g10_output("garbage");
+        assert_eq!(bad.status, GateStatus::Fail);
     }
 }

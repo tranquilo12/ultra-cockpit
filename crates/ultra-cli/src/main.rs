@@ -158,6 +158,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run real automated safety gate verifiers (G10, G8, G5, G6, G7) via `ultra-daemon`.
+    VerifyGates {
+        /// Account alias, short code, or profile ID (defaults to `per`).
+        #[arg(long)]
+        account: Option<String>,
+        /// Comma-separated gate IDs to verify (defaults to G10,G8,G5,G6,G7).
+        #[arg(long, value_delimiter = ',')]
+        gates: Vec<String>,
+    },
     /// Retired in Release 2.0 (admission uses direct colab_checks).
     #[command(hide = true)]
     RecordBalance(Ignored),
@@ -787,6 +796,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+        Commands::VerifyGates { account, gates } => {
+            let profile_id = match account {
+                Some(ref raw) => resolve_account_id(&sock, &db, raw)?,
+                None => "per".to_string(),
+            };
+            let req_gates: Vec<String> = if gates.is_empty() {
+                vec!["G10", "G8", "G5", "G6", "G7"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                gates.iter().map(|g| g.trim().to_ascii_uppercase()).collect()
+            };
+            let snap = send_for_snapshot(
+                &sock,
+                PublicIpcRequest::RunGateVerifiers {
+                    profile_id: profile_id.clone(),
+                    gates: req_gates.clone(),
+                },
+                Duration::from_secs(240),
+            )?;
+            println!("GATE VERIFIERS  ·  account: {profile_id}");
+            for gid in &req_gates {
+                if let Some(g) = snap.gates.iter().find(|g| g.gate_id == *gid) {
+                    println!(
+                        "  [{:<7}] {:<4}  {}  ({} · {})",
+                        g.status.as_str(),
+                        g.gate_id,
+                        g.evidence_summary,
+                        g.detail,
+                        g.age_label
+                    );
+                }
+            }
+            print_status_summary(&snap);
         }
         Commands::RecordBalance(_) => {
             eprintln!(

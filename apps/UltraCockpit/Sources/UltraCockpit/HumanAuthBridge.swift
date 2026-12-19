@@ -80,7 +80,7 @@ struct HumanAuthBridge: Sendable {
         case .stopSelected, .stopAllConfirmed, .disconnect, .requestRuntime, .connectRuntime,
              .setActiveAgyAccount, .recordGcpSpend, .recordFlowUsage, .triggerReconcile,
              .syncTelemetry, .syncTelemetryWait, .refreshColab, .refreshColabAccount, .ping,
-             .getSnapshot, .subscribe, .runDoctor, .runLocalProbes, .search:
+             .getSnapshot, .subscribe, .runDoctor, .runLocalProbes, .runGateVerifiers, .search:
             // A stop must never wait for a prompt.
             throw HumanAuthError.notHumanGated
         }

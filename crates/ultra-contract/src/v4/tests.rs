@@ -173,6 +173,13 @@ fn every_request() -> Vec<(PublicIpcRequest, IpcTier)> {
         (R::RunDoctor, ReadOnly),
         (R::RunLocalProbes, SignedClient),
         (
+            R::RunGateVerifiers {
+                profile_id: s("per"),
+                gates: vec![s("G5")],
+            },
+            SignedClient,
+        ),
+        (
             R::Search {
                 query: s("q"),
                 limit: 5,
@@ -212,7 +219,7 @@ fn every_public_request_has_its_tier_and_the_table_covers_all_variants() {
     }
     let covered: BTreeSet<String> = table.iter().map(|(r, _)| variant_name(r)).collect();
     assert_eq!(covered, names_that_serde_accepts());
-    assert_eq!(covered.len(), 26);
+    assert_eq!(covered.len(), 27);
 }
 
 #[test]

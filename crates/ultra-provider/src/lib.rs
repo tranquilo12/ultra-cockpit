@@ -15,6 +15,7 @@ pub mod auth;
 pub mod calibration;
 pub mod config;
 pub mod error;
+pub mod gate_probes;
 mod http;
 pub mod jupyter;
 #[cfg(target_os = "macos")]

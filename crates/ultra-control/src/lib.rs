@@ -11,6 +11,7 @@ pub mod adc;
 pub mod attach;
 pub mod colab;
 pub mod collectors;
+pub mod gate_verifiers;
 pub mod gcp_http;
 pub mod ipc;
 pub mod lock;

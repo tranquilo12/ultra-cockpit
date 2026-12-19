@@ -891,6 +891,15 @@ public struct SubscribeRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct RunGateVerifiersRequest: Codable, Equatable, Sendable {
+    public let profile_id: String
+    public let gates: [String]
+    public init(profile_id: String, gates: [String]) {
+        self.profile_id = profile_id
+        self.gates = gates
+    }
+}
+
 public struct SearchRequest: Codable, Equatable, Sendable {
     public let query: String
     public let limit: UInt64
@@ -933,6 +942,7 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
     case subscribe(SubscribeRequest)
     case runDoctor
     case runLocalProbes
+    case runGateVerifiers(RunGateVerifiersRequest)
     case search(SearchRequest)
 
     public init(from decoder: Decoder) throws {
@@ -972,6 +982,7 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
         case "RecordFlowUsage": self = .recordFlowUsage(try container.decode(RecordFlowUsageRequest.self, forKey: key))
         case "RefreshColabAccount": self = .refreshColabAccount(try container.decode(RefreshColabAccountRequest.self, forKey: key))
         case "Subscribe": self = .subscribe(try container.decode(SubscribeRequest.self, forKey: key))
+        case "RunGateVerifiers": self = .runGateVerifiers(try container.decode(RunGateVerifiersRequest.self, forKey: key))
         case "Search": self = .search(try container.decode(SearchRequest.self, forKey: key))
         default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown request"))
         }
@@ -1054,6 +1065,9 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
         case .runLocalProbes:
             var container = encoder.singleValueContainer()
             try container.encode("RunLocalProbes")
+        case .runGateVerifiers(let payload):
+            var container = encoder.container(keyedBy: V4Key.self)
+            try container.encode(payload, forKey: V4Key(stringValue: "RunGateVerifiers")!)
         case .search(let payload):
             var container = encoder.container(keyedBy: V4Key.self)
             try container.encode(payload, forKey: V4Key(stringValue: "Search")!)

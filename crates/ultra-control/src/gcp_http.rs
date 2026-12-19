@@ -110,6 +110,24 @@ impl GcpHttpClient {
         Ok(())
     }
 
+    pub async fn google_access_token(
+        &self,
+        project: &str,
+    ) -> Result<(crate::adc::SecretToken, String), String> {
+        let (tok, qp, _from_cli) = self
+            .adc
+            .get_google_access_token_for(
+                &self.http,
+                "google-adc",
+                None,
+                None,
+                GOOGLE_SCOPE,
+                project,
+            )
+            .await?;
+        Ok((tok, qp))
+    }
+
     async fn bearer_headers_for(
         &self,
         credential_id: &str,

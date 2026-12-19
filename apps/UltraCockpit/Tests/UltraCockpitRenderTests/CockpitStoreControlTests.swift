@@ -151,6 +151,7 @@ final class CockpitStoreControlTests: XCTestCase {
         case .subscribe: "subscribe"
         case .runDoctor: "runDoctor"
         case .runLocalProbes: "runLocalProbes"
+        case .runGateVerifiers: "runGateVerifiers"
         case .search: "search"
         }
     }
