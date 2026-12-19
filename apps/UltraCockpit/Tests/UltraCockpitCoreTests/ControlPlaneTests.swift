@@ -85,6 +85,34 @@ final class ControlPlaneTests: XCTestCase {
             CanonicalCalibrationDiagnostic.defaultHardwareKey, "VARIANT_GPU/L4/SHAPE_STANDARD")
     }
 
+    func testG2SignalProbeHashMatchesTheProgramThatRuns() throws {
+        let program = try Data(contentsOf: repoRoot.appendingPathComponent(
+            "crates/ultra-provider/src/g2_signal_probe.py"))
+        let digest = SHA256.hash(data: program).map { String(format: "%02x", $0) }.joined()
+
+        XCTAssertEqual(CanonicalG2SignalProbe.sha256, digest)
+        XCTAssertEqual(CanonicalG2SignalProbe.maxTtlS, 600)
+        XCTAssertEqual(CanonicalG2SignalProbe.maxReservationMcu, 30_000)
+        XCTAssertEqual(
+            CanonicalG2SignalProbe.defaultHardwareKey, "VARIANT_GPU/L4/SHAPE_STANDARD")
+        XCTAssertEqual(CanonicalG3IdleProbe.defaultTtlS, 7_200)
+        XCTAssertEqual(CanonicalG3IdleProbe.jobLabel, "g3-idle-cutoff-probe")
+    }
+
+    func testApprovalSummaryDecodesWithAndWithoutDiagnosticHash() throws {
+        let withoutHash =
+            #"{"approval_id":"appr-1","kind":"Runtime","profile_id":"per","owner_id":"ultra-cockpit","hardware_key":"VARIANT_GPU/L4/SHAPE_STANDARD","max_ttl_s":7200,"max_reservation_mcu":10990,"expires_wall_s":1797003700,"consumed_by_lease_id":null}"#
+        let decodedWithout = try JSONDecoder().decode(
+            ApprovalSummaryView.self, from: Data(withoutHash.utf8))
+        XCTAssertNil(decodedWithout.diagnostic_sha256)
+
+        let withHash =
+            #"{"approval_id":"appr-2","kind":"Calibration","profile_id":"per","owner_id":"ultra-cockpit","hardware_key":"VARIANT_GPU/L4/SHAPE_STANDARD","max_ttl_s":600,"max_reservation_mcu":30000,"expires_wall_s":1797003700,"consumed_by_lease_id":null,"diagnostic_sha256":"\#(CanonicalG2SignalProbe.sha256)"}"#
+        let decodedWith = try JSONDecoder().decode(
+            ApprovalSummaryView.self, from: Data(withHash.utf8))
+        XCTAssertEqual(decodedWith.diagnostic_sha256, CanonicalG2SignalProbe.sha256)
+    }
+
     // MARK: - Snapshot decoding
 
     private let v4Keys = [

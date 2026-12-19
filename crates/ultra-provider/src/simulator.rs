@@ -43,6 +43,10 @@ pub const QUOTA_PROJECT: &str = "sim-quota-project";
 pub const G4_PASS_REPORT: &str = r#"{"gpu_name":"NVIDIA L4","vram_mb":23034,"ram_mb":54272,"tcp_listeners":[{"proto":"tcp","local_addr":"127.0.0.1","port":8888,"is_loopback":true},{"proto":"tcp6","local_addr":"::1","port":3000,"is_loopback":true}]}"#;
 /// A diagnostic report with one listener that other hosts can reach.
 pub const G4_FAIL_REPORT: &str = r#"{"gpu_name":"NVIDIA L4","vram_mb":23034,"ram_mb":54272,"tcp_listeners":[{"proto":"tcp","local_addr":"127.0.0.1","port":8888,"is_loopback":true},{"proto":"tcp","local_addr":"0.0.0.0","port":22,"is_loopback":false}]}"#;
+/// A G2 signal-probe report verifying SIGSTOP queuing, SIGCONT delivery, checkpoint flush, and cleanup.
+pub const G2_PASS_REPORT: &str = r#"{"child_pid":4242,"stopped_state":"T","stayed_stopped_after_sigterm":true,"sigterm_queued_ms":2005,"sigterm_received_after_sigcont":true,"checkpoint_written":true,"checkpoint_cleaned":true,"exit_code":0,"elapsed_ms":2130}"#;
+/// A G2 signal-probe report where the child did not write its checkpoint after SIGCONT.
+pub const G2_FAIL_REPORT: &str = r#"{"child_pid":4242,"stopped_state":"T","stayed_stopped_after_sigterm":true,"sigterm_queued_ms":2005,"sigterm_received_after_sigcont":false,"checkpoint_written":false,"checkpoint_cleaned":true,"exit_code":2,"elapsed_ms":2130}"#;
 
 const SUBSCRIPTION: &str = include_str!("../fixtures/subscription.json");
 const RUNTIME_SPECS: &str = include_str!("../fixtures/runtimespecs.json");
@@ -368,6 +372,12 @@ impl Simulator {
                 "shape": "SHAPE_STANDARD",
             }),
         );
+    }
+
+    /// Remove a runtime directly to simulate Google Colab reclaiming it without a DELETE call.
+    pub fn remove_runtime(&self, name: &str) -> bool {
+        let id = name.strip_prefix("runtimes/").unwrap_or(name);
+        self.shared.state().runtimes.remove(id).is_some()
     }
 
     pub fn runtime_names(&self) -> Vec<String> {

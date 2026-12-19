@@ -33,7 +33,7 @@ use ultra_engine::{
 };
 use ultra_gates::probes::{probe_g9_zstd, probe_g10_sqlite_vec};
 use ultra_gates::run_host_doctor;
-use ultra_provider::canonical_c1_diagnostic_sha256;
+use ultra_provider::CalibrationProgram;
 use ultra_store::{
     CALIBRATION_MAX_RESERVATION_MCU, CALIBRATION_MAX_TTL_S, InMemoryTelemetry, LedgerKind,
     LedgerWriter, NewApproval, OutboxStatus, PendingOutboxItem, ProfileReconcile,
@@ -1403,10 +1403,10 @@ impl DaemonHandle {
                 self.issue_approval_v4(approval).await
             }
             R::ApproveCalibration(wanted) => {
-                if wanted.diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
+                if CalibrationProgram::from_sha256(&wanted.diagnostic_sha256).is_none() {
                     return Err(V4Error::new(
                         "rejected",
-                        "The diagnostic hash does not match the program of this build.",
+                        "The diagnostic hash does not match a program of this build.",
                     ));
                 }
                 if wanted.max_ttl_s.0 == 0
@@ -1441,12 +1441,12 @@ impl DaemonHandle {
                 ttl_s,
                 diagnostic_sha256,
             } => {
-                if diagnostic_sha256 != canonical_c1_diagnostic_sha256() {
+                let Some(program) = CalibrationProgram::from_sha256(&diagnostic_sha256) else {
                     return Err(V4Error::new(
                         "rejected",
-                        "The diagnostic hash does not match the program of this build.",
+                        "The diagnostic hash does not match a program of this build.",
                     ));
-                }
+                };
                 let id = approval_id.clone();
                 let approval = self
                     .ledger_read(move |writer| writer.approval_record(&id))
@@ -1466,7 +1466,7 @@ impl DaemonHandle {
                     sleep_policy: approval.sleep_policy,
                     ttl_s,
                     tail_s: None,
-                    job_label: "calibration C1".into(),
+                    job_label: program.job_label().into(),
                     approval_id: Some(approval_id),
                     replacing_lease_id: None,
                 };
@@ -1721,6 +1721,7 @@ impl DaemonHandle {
                     max_reservation_mcu: approval.max_reservation_mcu,
                     expires_wall_s: approval.expires_wall_s,
                     consumed_by_lease_id: None,
+                    diagnostic_sha256: approval.diagnostic_sha256,
                 })
             })
             .await?;

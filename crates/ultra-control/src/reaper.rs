@@ -13,7 +13,9 @@ use ultra_domain::LeaseState;
 use ultra_engine::{BlindVerdict, SleepDetection, blind_verdict};
 use ultra_store::{AuditSeverity, RuntimeLeaseRecord};
 
-use crate::orchestrator::{is_managed, observe_profile, past_deadline};
+use crate::orchestrator::{
+    is_managed, observe_profile, past_deadline, record_g3_deadline_failure,
+};
 use crate::runtime::DaemonHandle;
 
 /// Deadlines and blindness of v4 leases need this tick.
@@ -71,6 +73,7 @@ impl Reaper {
             .copied()
             .partition(|l| past_deadline(l, now.wall_s, now.monotonic_ns));
         for lease in overdue {
+            record_g3_deadline_failure(daemon, lease).await;
             stop(daemon, lease, "deadline", "the lease passed its deadline").await;
         }
         // After a wake, read the accounts again before judging them.
@@ -86,6 +89,7 @@ impl Reaper {
         let now = daemon.now();
         for lease in running {
             if past_deadline(lease, now.wall_s, now.monotonic_ns) {
+                record_g3_deadline_failure(daemon, lease).await;
                 stop(daemon, lease, "deadline", "the lease passed its deadline").await;
                 continue;
             }

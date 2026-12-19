@@ -1610,7 +1610,7 @@ fn read_runtime_views(
     let approvals = {
         let mut stmt = conn.prepare_cached(
             "SELECT approval_id, kind, profile_id, owner_id, hardware_key, max_ttl_s,
-                    max_reservation_mcu, expires_wall_s
+                    max_reservation_mcu, expires_wall_s, diagnostic_sha256
              FROM approvals
              WHERE consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL
                AND expires_wall_s > ?1
@@ -1631,6 +1631,7 @@ fn read_runtime_views(
                 max_reservation_mcu: MilliCu(r.get(6)?),
                 expires_wall_s: r.get(7)?,
                 consumed_by_lease_id: None,
+                diagnostic_sha256: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?

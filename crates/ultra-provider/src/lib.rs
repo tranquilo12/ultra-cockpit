@@ -39,8 +39,9 @@ pub use auth::{
     SessionManager, VerifiedSession,
 };
 pub use calibration::{
-    CANONICAL_C1_DIAGNOSTIC_SCRIPT, CalibrationDiagnosticReport, CalibrationError,
-    CalibrationExecutor, ProxyCheckOutcome, TcpListenerRecord, canonical_c1_diagnostic_sha256,
+    CANONICAL_C1_DIAGNOSTIC_SCRIPT, CANONICAL_G2_SIGNAL_PROBE_SCRIPT, CalibrationDiagnosticReport,
+    CalibrationError, CalibrationExecutor, CalibrationProgram, G2SignalReport, ProxyCheckOutcome,
+    TcpListenerRecord, canonical_c1_diagnostic_sha256, canonical_g2_signal_probe_sha256,
 };
 pub use config::EndpointConfig;
 pub use error::ProviderError;

@@ -22,6 +22,9 @@ use crate::{
 
 pub const PROTOCOL_VERSION_V4: u32 = 4;
 
+/// Job label marking a zero-attach G3 unattended idle-cutoff probe lease.
+pub const G3_IDLE_CUTOFF_JOB_LABEL: &str = "g3-idle-cutoff-probe";
+
 /// Trust tier of a public request. The daemon selects its checks from the tier.
 ///
 /// Tier 4 is not in this enum: see [`InternalDaemonCommand`].
@@ -340,6 +343,8 @@ pub struct ApprovalSummaryView {
     pub max_reservation_mcu: MilliCu,
     pub expires_wall_s: i64,
     pub consumed_by_lease_id: Option<String>,
+    #[serde(default)]
+    pub diagnostic_sha256: Option<String>,
 }
 
 /// Local connection data only: a loopback URL and a short-lived local session ID.

@@ -67,6 +67,7 @@ struct LaunchCalibrationView: View {
             composer
             pendingRuntimeApprovals
             calibration
+            safetyDrills
         }
         .onAppear(perform: chooseDefaults)
     }
@@ -265,7 +266,10 @@ struct LaunchCalibrationView: View {
     // MARK: - Approvals and launch
 
     private var pendingRuntimeApprovals: some View {
-        let pending = snapshot.pendingApprovals.filter { $0.kind == .runtime }
+        let pending = snapshot.pendingApprovals.filter {
+            $0.kind == .runtime
+                && store.issuedRuntimeJobLabels[$0.approval_id] != CanonicalG3IdleProbe.jobLabel
+        }
         return CCSection(title: "Approved, not launched") {
             if pending.isEmpty {
                 CCNote("No runtime approval is open.")
@@ -351,7 +355,11 @@ struct LaunchCalibrationView: View {
     // MARK: - Calibration C1
 
     private var calibration: some View {
-        let pending = snapshot.pendingApprovals.filter { $0.kind == .calibration }
+        let pending = snapshot.pendingApprovals.filter {
+            $0.kind == .calibration
+                && ($0.diagnostic_sha256 == nil
+                    || $0.diagnostic_sha256 == CanonicalCalibrationDiagnostic.sha256)
+        }
         let account = account(calibrationAccountId)
         let verified = account?.profile.verifiedSubjectId != nil
         return CCSection(title: "Calibration C1", note: "One bounded measurement run.") {
@@ -419,6 +427,162 @@ struct LaunchCalibrationView: View {
                 }
             }
             refusal(calibration: true)
+        }
+    }
+
+    // MARK: - Safety Drills (G2 & G3)
+
+    private var g3Hardware: HardwareCatalogItemView? {
+        snapshot.hardwareCatalog.first {
+            $0.hardware_key == CanonicalG3IdleProbe.defaultHardwareKey
+        }
+    }
+
+    private var g3AdmissionRate: Int64? {
+        guard let hw = g3Hardware, hw.allocatable else { return nil }
+        return hw.calibrated_rate_mcu_h
+    }
+
+    private var g3Estimate: RuntimeLaunchEstimate? {
+        guard let rate = g3AdmissionRate, let account = account(calibrationAccountId) else {
+            return nil
+        }
+        return SafetyEngine.estimateLaunch(
+            snapshot: snapshot, profileId: account.profile.profileId, ownerId: calibrationOwnerId,
+            rateMcuH: rate, ttlS: CanonicalG3IdleProbe.defaultTtlS, nowWallS: store.clockWallS)
+    }
+
+    private var safetyDrills: some View {
+        let account = account(calibrationAccountId)
+        let verified = account?.profile.verifiedSubjectId != nil
+        let pendingG2 = snapshot.pendingApprovals.filter {
+            $0.kind == .calibration && $0.diagnostic_sha256 == CanonicalG2SignalProbe.sha256
+        }
+        let pendingG3 = snapshot.pendingApprovals.filter {
+            $0.kind == .runtime
+                && store.issuedRuntimeJobLabels[$0.approval_id] == CanonicalG3IdleProbe.jobLabel
+        }
+        let maxG3BurnMcu = g3AdmissionRate.map { ($0 * Int64(CanonicalG3IdleProbe.defaultTtlS) + 3_599) / 3_600 }
+        return CCSection(
+            title: "Safety Drills — G2 & G3",
+            note: "Touch ID approved, zero-attach verification on \(account?.profile.displayLabel ?? "selected account")."
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("G2 · SIGSTOP / SIGTERM probe")
+                    .font(CC.body.weight(.semibold))
+                    .foregroundStyle(HudInk.primary(scheme))
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    CCFact(label: "Hardware", value: "GPU L4 STANDARD")
+                    CCFact(
+                        label: "Limits",
+                        value: "≤ \(CC.cu(CanonicalG2SignalProbe.maxReservationMcu)) CU reserved · ≤ 600 s active · ~0.10 CU actual")
+                    CCFact(label: "Program", value: "SIGSTOP state T -> queued SIGTERM -> SIGCONT checkpoint + cleanup")
+                    CCFact(label: "SHA-256", value: CanonicalG2SignalProbe.sha256)
+                    CCFact(label: "Local proxy", value: "Off during probe; daemon calls DELETE after result")
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 16) {
+                    CCNote("Uses the account and owner selected in Calibration C1 above.")
+                    Spacer(minLength: 0)
+                    Button("Approve G2") {
+                        guard let account else { return }
+                        let request = CalibrationApprovalRequest(
+                            profile_id: account.profile.profileId, owner_id: calibrationOwnerId,
+                            hardware_key: CanonicalG2SignalProbe.defaultHardwareKey,
+                            diagnostic_sha256: CanonicalG2SignalProbe.sha256,
+                            max_ttl_s: CanonicalG2SignalProbe.maxTtlS,
+                            max_reservation_mcu: CanonicalG2SignalProbe.maxReservationMcu,
+                            expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS)
+                        Task { await store.approveCalibration(request) }
+                    }
+                    .buttonStyle(CCButtonStyle())
+                    .disabled(!verified || store.isControlBusy)
+                    .accessibilityHint("Asks for Touch ID or your password to approve G2.")
+                }
+                if pendingG2.isEmpty {
+                    CCNote("No G2 probe approval is open.")
+                } else {
+                    approvalGrid(pendingG2) { approval in
+                        let busy = snapshot.runtimeLeases.contains {
+                            $0.workload == .calibration && $0.profile_id == approval.profile_id
+                                && !$0.state.isTerminal
+                        }
+                        Button(busy ? "In use" : "Start G2") {
+                            Task {
+                                await store.startCalibration(
+                                    approvalId: approval.approval_id, profileId: approval.profile_id,
+                                    ttlS: min(approval.max_ttl_s, CanonicalG2SignalProbe.maxTtlS),
+                                    diagnosticSha256: CanonicalG2SignalProbe.sha256)
+                            }
+                        }
+                        .buttonStyle(CCButtonStyle(role: .focal))
+                        .disabled(busy || store.isControlBusy)
+                        .accessibilityLabel("Start G2 signal probe with approval \(approval.approval_id)")
+                    }
+                }
+
+                CCRule()
+
+                Text("G3 · Unattended idle cutoff soak")
+                    .font(CC.body.weight(.semibold))
+                    .foregroundStyle(HudInk.primary(scheme))
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    CCFact(
+                        label: "Hardware",
+                        value: g3AdmissionRate.map { "GPU L4 STANDARD · \(CC.cu($0)) CU/h measured" }
+                            ?? "GPU L4 STANDARD · not calibrated")
+                    CCFact(label: "Hard TTL", value: "120 min (7,200 s) · StopOnSleep")
+                    CCFact(
+                        label: "Reservation ceiling",
+                        value: g3Estimate.map { "\(CC.cu($0.ceilingMcu)) CU" } ?? "unavailable")
+                    CCFact(
+                        label: "Max 2h burn",
+                        value: maxG3BurnMcu.map { "≤ \(CC.cu($0)) CU ceiling" } ?? "unavailable")
+                    CCFact(label: "Local proxy", value: "Off (passive list_runtimes only)")
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 16) {
+                    CCNote("Passes when Google drops the idle runtime twice (≥ 15 s apart); fails if it survives 120 min.")
+                    Spacer(minLength: 0)
+                    Button("Approve G3") {
+                        guard let account, let draft = g3Estimate else { return }
+                        let request = RuntimeApprovalRequest(
+                            profile_id: account.profile.profileId, owner_id: calibrationOwnerId,
+                            hardware_key: CanonicalG3IdleProbe.defaultHardwareKey,
+                            workload: CanonicalG3IdleProbe.workload,
+                            sleep_policy: CanonicalG3IdleProbe.sleepPolicy,
+                            max_ttl_s: CanonicalG3IdleProbe.defaultTtlS,
+                            max_reservation_mcu: draft.ceilingMcu,
+                            expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS)
+                        Task {
+                            let result = await store.approveRuntime(
+                                request, jobLabel: CanonicalG3IdleProbe.jobLabel)
+                            message = result.message
+                        }
+                    }
+                    .buttonStyle(CCButtonStyle())
+                    .disabled(!verified || g3Estimate == nil || store.isControlBusy)
+                    .accessibilityHint("Asks for Touch ID or your password to approve G3.")
+                }
+                if pendingG3.isEmpty {
+                    CCNote("No G3 soak approval is open.")
+                } else {
+                    approvalGrid(pendingG3) { approval in
+                        Button("Start G3") {
+                            let request = RuntimeLeaseRequest(
+                                profile_id: approval.profile_id, owner_id: approval.owner_id,
+                                hardware_key: approval.hardware_key,
+                                workload: CanonicalG3IdleProbe.workload,
+                                sleep_policy: CanonicalG3IdleProbe.sleepPolicy,
+                                ttl_s: approval.max_ttl_s, tail_s: nil,
+                                job_label: CanonicalG3IdleProbe.jobLabel,
+                                approval_id: approval.approval_id, replacing_lease_id: nil)
+                            Task { await store.requestRuntime(request) }
+                        }
+                        .buttonStyle(CCButtonStyle(role: .focal))
+                        .disabled(store.isControlBusy)
+                        .accessibilityLabel("Start G3 idle cutoff soak with approval \(approval.approval_id)")
+                    }
+                }
+            }
         }
     }
 }

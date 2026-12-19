@@ -1120,6 +1120,24 @@ public enum CanonicalCalibrationDiagnostic {
     public static let defaultHardwareKey = "VARIANT_GPU/L4/SHAPE_STANDARD"
 }
 
+/// The bounds of the pinned G2 SIGSTOP/SIGTERM signal probe. The daemon enforces them.
+public enum CanonicalG2SignalProbe {
+    /// SHA-256 of `crates/ultra-provider/src/g2_signal_probe.py`. A test compares them.
+    public static let sha256 = "214be07a908e21409625fc2b2d93270c3336ef61330a72b59db2cc952c089323"
+    public static let maxTtlS: UInt64 = 600
+    public static let maxReservationMcu: Int64 = 30_000
+    public static let defaultHardwareKey = "VARIANT_GPU/L4/SHAPE_STANDARD"
+}
+
+/// Defaults for the zero-attach G3 unattended idle-cutoff soak (`opt-3a` + `opt-4b`).
+public enum CanonicalG3IdleProbe {
+    public static let jobLabel = "g3-idle-cutoff-probe"
+    public static let defaultTtlS: UInt64 = 7_200
+    public static let defaultHardwareKey = "VARIANT_GPU/L4/SHAPE_STANDARD"
+    public static let workload: WorkloadProfile = .interactiveCompute
+    public static let sleepPolicy: SleepPolicy = .stopOnSleep
+}
+
 // MARK: - IPC Protocol v3
 
 public enum IpcRequest: Sendable, Equatable {

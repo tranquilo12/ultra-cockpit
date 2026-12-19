@@ -13,7 +13,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use ultra_contract::{
     AccountProfileView, AccountReading, ApprovalKind, ColabAuth, ColabCheck, ColabInventory,
-    ColabIssue, ColabStage, DEFAULT_PROFILE_ID, ExternalRuntime, GateStatus,
+    ColabIssue, ColabStage, DEFAULT_PROFILE_ID, ExternalRuntime, G3_IDLE_CUTOFF_JOB_LABEL,
+    GateStatus,
 };
 use ultra_domain::{
     G11Sample, G11Verdict, HardwareSpecKey, LeaseState, MilliCu, SleepPolicy, WorkloadProfile,
@@ -21,10 +22,11 @@ use ultra_domain::{
 };
 use ultra_provider::{
     AccountCheck, AuthError, AuthSource, CalibrationDiagnosticReport, CalibrationError,
-    CalibrationExecutor, ColabAttacher, ColabObserver, ColabProvisioner, ColabTerminator,
-    CreateOutcome, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION, EndpointConfig, KeychainReader,
-    Observer, OperationState, ProfileAuth, ProviderError, Provisioner, ProxyCheckOutcome,
-    RuntimeResource, SessionManager, VerifiedSession, canonical_c1_diagnostic_sha256,
+    CalibrationExecutor, CalibrationProgram, ColabAttacher, ColabObserver, ColabProvisioner,
+    ColabTerminator, CreateOutcome, CreateRequest, DEFAULT_PINNED_RUNTIME_VERSION, EndpointConfig,
+    G2SignalReport, KeychainReader, Observer, OperationState, ProfileAuth, ProviderError,
+    Provisioner, ProxyCheckOutcome, RuntimeResource, SessionManager, VerifiedSession,
+    canonical_c1_diagnostic_sha256,
 };
 use ultra_store::{
     AuditSeverity, CreateResolution, CreateSend, GATE_POLICY_REV, GateEvidenceRecord, LedgerWriter,
@@ -55,6 +57,8 @@ const PROBE_WARMUP_SPACING_S: i64 = 10;
 /// `google.rpc.Code.RESOURCE_EXHAUSTED`: the create operation found no capacity.
 const RPC_RESOURCE_EXHAUSTED: i32 = 8;
 pub use ultra_store::G1_VALID_S;
+pub const G2_VALID_S: i64 = 30 * 86_400;
+pub const G3_VALID_S: i64 = 30 * 86_400;
 pub const G4_VALID_S: i64 = 30 * 86_400;
 pub const G11_VALID_S: i64 = 7 * 86_400;
 /// A first sighting this long after the earlier reading leaves time in which the runtime can
@@ -727,6 +731,10 @@ pub struct Orchestrator {
     observed_at: HashMap<String, i64>,
     /// Calibration leases whose diagnostic passed in this process, with the GPU memory.
     calibration_vram: HashMap<String, Option<u64>>,
+    /// Wall time when a zero-attach G3 idle-cutoff lease became active.
+    g3_idle_started_at: HashMap<String, i64>,
+    /// Wall time of the first confirmed absence for a G3 idle-cutoff lease.
+    g3_absent_first_wall_s: HashMap<String, i64>,
 }
 
 /// True if the daemon admitted this lease through the v4 path, which sets a deadline.
@@ -752,6 +760,8 @@ impl Orchestrator {
             warmup_checked_at: HashMap::new(),
             observed_at: HashMap::new(),
             calibration_vram: HashMap::new(),
+            g3_idle_started_at: HashMap::new(),
+            g3_absent_first_wall_s: HashMap::new(),
         }
     }
 
@@ -797,6 +807,10 @@ impl Orchestrator {
         self.warmup_checked_at
             .retain(|id, _| active_ids.contains(id.as_str()));
         self.calibration_vram
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.g3_idle_started_at
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.g3_absent_first_wall_s
             .retain(|id, _| active_ids.contains(id.as_str()));
         // Keep account readings fresh for the leases that burn or wait to burn.
         let mut profiles = HashSet::new();
@@ -860,6 +874,7 @@ impl Orchestrator {
         // Nothing may start, attach or retry past the deadline, also if the reaper did not tick.
         let now = self.daemon.now();
         if past_deadline(lease, now.wall_s, now.monotonic_ns) {
+            record_g3_deadline_failure(&self.daemon, lease).await;
             self.stop(lease, "the lease passed its deadline").await;
             return false;
         }
@@ -1021,9 +1036,9 @@ impl Orchestrator {
         }
     }
 
-    /// The hash of the diagnostic that the person approved for this calibration. `None` refuses
+    /// The pinned program and hash that the person approved for this calibration. `None` refuses
     /// each create and each run; a lease whose approval does not fit is stopped.
-    async fn approved_program(&self, lease: &RuntimeLeaseRecord) -> Option<String> {
+    async fn approved_program(&self, lease: &RuntimeLeaseRecord) -> Option<(CalibrationProgram, String)> {
         let approval = match &lease.approval_id {
             Some(id) => {
                 let id = id.clone();
@@ -1050,7 +1065,7 @@ impl Orchestrator {
                         .is_none_or(|by| *by == lease.lease_id)
             })
             .and_then(|a| a.diagnostic_sha256)
-            .filter(|sha| *sha == canonical_c1_diagnostic_sha256());
+            .and_then(|sha| CalibrationProgram::from_sha256(&sha).map(|p| (p, sha)));
         if program.is_none() {
             self.stop(
                 lease,
@@ -1285,16 +1300,16 @@ impl Orchestrator {
         };
         let calibration = lease.workload == WorkloadProfile::Calibration;
         // A calibration runs the program that the person approved, and no other.
-        let program = if calibration {
+        let (program_kind, program_sha) = if calibration {
             match self.approved_program(lease).await {
                 Some(program) => program,
                 None => return false,
             }
         } else {
-            canonical_c1_diagnostic_sha256()
+            (CalibrationProgram::C1, canonical_c1_diagnostic_sha256())
         };
         let executor = CalibrationExecutor::new(&provider.attacher);
-        let result = if !self.probe_ready.contains(&lease.lease_id) {
+        let ready_connection = if !self.probe_ready.contains(&lease.lease_id) {
             let now = self.daemon.now().wall_s;
             let started_at = lease.runtime_first_seen_wall_s.unwrap_or(lease.created_wall_s);
             let elapsed_s = now.saturating_sub(started_at);
@@ -1311,7 +1326,7 @@ impl Orchestrator {
                 Ok(ProxyCheckOutcome::Ready(connection)) => {
                     self.probe_ready.insert(lease.lease_id.clone());
                     self.warmup_checked_at.remove(&lease.lease_id);
-                    executor.run_with_connection(&connection, &program).await
+                    Some(connection)
                 }
                 Ok(ProxyCheckOutcome::WarmingUp(error)) => {
                     if in_warmup {
@@ -1330,7 +1345,62 @@ impl Orchestrator {
                 Err(error) => return self.probe_failed(lease, &error.to_string()).await,
             }
         } else {
-            executor.run(&session, &name, &program).await
+            None
+        };
+        if program_kind == CalibrationProgram::G2Signal {
+            let result = match ready_connection.as_ref() {
+                Some(connection) => {
+                    executor
+                        .run_g2_with_connection(connection, &program_sha)
+                        .await
+                }
+                None => executor.run_g2(&session, &name, &program_sha).await,
+            };
+            let report: G2SignalReport = match result {
+                Ok(report) => report,
+                Err(CalibrationError::G2KernelCleanup { report, source }) => {
+                    warn!(%source, "the G2 probe kernel was not deleted");
+                    *report
+                }
+                Err(error) => return self.probe_failed(lease, &error.to_string()).await,
+            };
+            let recorded = record_gate(
+                &self.daemon,
+                lease,
+                Evidence {
+                    gate_id: "G2",
+                    status: if report.g2_passed {
+                        GateStatus::Pass
+                    } else {
+                        GateStatus::Fail
+                    },
+                    source: TrustedGateSource::CalibrationExecutor,
+                    image_version: report.runtime_version.clone(),
+                    valid_s: G2_VALID_S,
+                    summary: report.summary(),
+                },
+            )
+            .await;
+            if !recorded {
+                return false;
+            }
+            self.probe_failures.remove(&lease.lease_id);
+            self.probe_ready.remove(&lease.lease_id);
+            self.warmup_checked_at.remove(&lease.lease_id);
+            let reason = if report.g2_passed {
+                "G2 signal probe complete"
+            } else {
+                "G2 signal probe failed"
+            };
+            return self.stop(lease, reason).await;
+        }
+        let result = match ready_connection.as_ref() {
+            Some(connection) => {
+                executor
+                    .run_with_connection(connection, &program_sha)
+                    .await
+            }
+            None => executor.run(&session, &name, &program_sha).await,
         };
         let report: CalibrationDiagnosticReport = match result {
             Ok(report) => report,
@@ -1406,7 +1476,12 @@ impl Orchestrator {
         self.probe_failures.remove(&lease.lease_id);
         self.probe_ready.remove(&lease.lease_id);
         self.warmup_checked_at.remove(&lease.lease_id);
-        self.activate(lease, Some(image)).await
+        let activated = self.activate(lease, Some(image)).await;
+        if activated && lease.job_label == G3_IDLE_CUTOFF_JOB_LABEL {
+            self.g3_idle_started_at
+                .insert(lease.lease_id.clone(), self.daemon.now().wall_s);
+        }
+        activated
     }
 
     /// `ACTIVE`, with the image that G4 verified, in one transaction.
@@ -1481,6 +1556,12 @@ impl Orchestrator {
 
     /// End a calibration as soon as its sample shows the burn rate, or at once if it runs away.
     async fn sample_calibration(&mut self, lease: &RuntimeLeaseRecord) -> bool {
+        if matches!(
+            self.approved_program(lease).await,
+            Some((CalibrationProgram::G2Signal, _))
+        ) {
+            return self.stop(lease, "G2 signal probe complete").await;
+        }
         let Some(from) = lease.runtime_first_seen_wall_s else {
             return false;
         };
@@ -1570,7 +1651,102 @@ impl Orchestrator {
                 )
                 .await;
         }
+        if lease.job_label == G3_IDLE_CUTOFF_JOB_LABEL {
+            return self.watch_g3_idle_cutoff(lease).await;
+        }
         false
+    }
+
+    /// Observe a zero-attach G3 idle-cutoff lease passively via `list_runtimes`.
+    ///
+    /// Never calls `get_runtime` while the runtime is still listed so the probe does not poke the
+    /// instance. Only after `list_runtimes` omits it does this confirm absence via `sight()`,
+    /// requiring two confirmations at least [`ABSENT_CHECK_SPACING_S`] apart before recording G3.
+    async fn watch_g3_idle_cutoff(&mut self, lease: &RuntimeLeaseRecord) -> bool {
+        let (Some(provider), Some(name), Some(from), Some(subject)) = (
+            self.daemon.provider(),
+            lease.runtime_name(),
+            lease.runtime_first_seen_wall_s,
+            lease.verified_subject_id.clone(),
+        ) else {
+            return false;
+        };
+        let (profile, now) = (lease.profile_id.clone(), self.daemon.now().wall_s);
+        let omitted = self
+            .daemon
+            .ledger_read(move |writer| writer.verified_readings(&profile, &subject, from, now))
+            .await
+            .ok()
+            .and_then(|readings| {
+                readings.last().and_then(|r| {
+                    r.listed_runtimes
+                        .as_ref()
+                        .map(|list| !list.iter().any(|entry| entry == &name))
+                })
+            })
+            .unwrap_or(false);
+        if !omitted {
+            self.g3_absent_first_wall_s.remove(&lease.lease_id);
+            return false;
+        }
+        let Some(session) = self.session_for(lease).await else {
+            return false;
+        };
+        match sight(&provider, &session, &name).await {
+            Sighting::Present(_) => {
+                self.g3_absent_first_wall_s.remove(&lease.lease_id);
+                false
+            }
+            Sighting::Unknown => false,
+            Sighting::Absent => {
+                let now = self.daemon.now().wall_s;
+                let first_absent = *self
+                    .g3_absent_first_wall_s
+                    .entry(lease.lease_id.clone())
+                    .or_insert(now);
+                if now.saturating_sub(first_absent) < ABSENT_CHECK_SPACING_S {
+                    return false;
+                }
+                let idle_start = self
+                    .g3_idle_started_at
+                    .get(&lease.lease_id)
+                    .copied()
+                    .or(lease.runtime_first_seen_wall_s)
+                    .unwrap_or(lease.created_wall_s);
+                let idle_cutoff_s = first_absent.saturating_sub(idle_start).max(1);
+                let image_label = lease.image_version.as_deref().unwrap_or("unknown");
+                let summary = format!(
+                    "Unattended {} idle cutoff confirmed in {}s ({}m) on image {}; provider dropped without stop",
+                    lease.hardware_key,
+                    idle_cutoff_s,
+                    idle_cutoff_s / 60,
+                    image_label
+                );
+                let recorded = record_gate(
+                    &self.daemon,
+                    lease,
+                    Evidence {
+                        gate_id: "G3",
+                        status: GateStatus::Pass,
+                        source: TrustedGateSource::DaemonInternal,
+                        image_version: lease.image_version.clone(),
+                        valid_s: G3_VALID_S,
+                        summary,
+                    },
+                )
+                .await;
+                if !recorded {
+                    return false;
+                }
+                self.g3_absent_first_wall_s.remove(&lease.lease_id);
+                self.g3_idle_started_at.remove(&lease.lease_id);
+                self.stop(
+                    lease,
+                    &format!("G3 natural idle cutoff observed after {idle_cutoff_s}s"),
+                )
+                .await
+            }
+        }
     }
 
     /// True if the newest reading since the first sighting of this lease lists its runtime and
@@ -1798,6 +1974,43 @@ pub(crate) async fn record_sighting(
         }
     }
     saved
+}
+
+/// Record a trusted v6 `G3` failure when an active zero-attach G3 idle-cutoff lease hits its
+/// hard TTL deadline without the provider reclaiming it first.
+pub(crate) async fn record_g3_deadline_failure(daemon: &DaemonHandle, lease: &RuntimeLeaseRecord) {
+    if lease.job_label != G3_IDLE_CUTOFF_JOB_LABEL
+        || lease.state != LeaseState::Active
+        || lease.runtime_id.is_none()
+        || lease.stop_requested_wall_s.is_some()
+    {
+        return;
+    }
+    let id = lease.lease_id.clone();
+    if daemon
+        .ledger_read(move |writer| writer.lease_failed_gate(&id, "G3"))
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let summary = format!(
+        "Unattended {} survived full {}s TTL without provider idle cutoff; stopped by daemon deadline",
+        lease.hardware_key, lease.ttl_s.0
+    );
+    let _ = record_gate(
+        daemon,
+        lease,
+        Evidence {
+            gate_id: "G3",
+            status: GateStatus::Fail,
+            source: TrustedGateSource::DaemonInternal,
+            image_version: lease.image_version.clone(),
+            valid_s: G3_VALID_S,
+            summary,
+        },
+    )
+    .await;
 }
 
 /// Count one proof of absence, at most one in each [`ABSENT_CHECK_SPACING_S`].

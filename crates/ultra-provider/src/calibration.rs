@@ -19,11 +19,106 @@ use crate::types::ConnectionInfo;
 /// file, opens no connection and reads no credential.
 pub const CANONICAL_C1_DIAGNOSTIC_SCRIPT: &str = include_str!("c1_diagnostic.py");
 
+/// The only program that G2 runs. An approval binds to its SHA-256.
+///
+/// It spawns a local child process that traps `SIGTERM`, suspends it with `SIGSTOP`, verifies it
+/// stays in state `T` while `SIGTERM` is queued for 2 s, resumes it with `SIGCONT`, and verifies
+/// `SIGTERM` delivery, checkpoint flush+fsync, cleanup, and exit code 0.
+pub const CANONICAL_G2_SIGNAL_PROBE_SCRIPT: &str = include_str!("g2_signal_probe.py");
+
 /// Longest time for the diagnostic execution.
 pub const C1_EXECUTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn canonical_c1_diagnostic_sha256() -> String {
     hex::encode(Sha256::digest(CANONICAL_C1_DIAGNOSTIC_SCRIPT.as_bytes()))
+}
+
+pub fn canonical_g2_signal_probe_sha256() -> String {
+    hex::encode(Sha256::digest(CANONICAL_G2_SIGNAL_PROBE_SCRIPT.as_bytes()))
+}
+
+/// Pinned programs executable through the Human-Gated `Calibration` approval flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationProgram {
+    C1,
+    G2Signal,
+}
+
+impl CalibrationProgram {
+    pub fn from_sha256(sha256: &str) -> Option<Self> {
+        if sha256 == canonical_c1_diagnostic_sha256() {
+            Some(Self::C1)
+        } else if sha256 == canonical_g2_signal_probe_sha256() {
+            Some(Self::G2Signal)
+        } else {
+            None
+        }
+    }
+
+    pub fn sha256(self) -> String {
+        match self {
+            Self::C1 => canonical_c1_diagnostic_sha256(),
+            Self::G2Signal => canonical_g2_signal_probe_sha256(),
+        }
+    }
+
+    pub const fn script(self) -> &'static str {
+        match self {
+            Self::C1 => CANONICAL_C1_DIAGNOSTIC_SCRIPT,
+            Self::G2Signal => CANONICAL_G2_SIGNAL_PROBE_SCRIPT,
+        }
+    }
+
+    pub const fn job_label(self) -> &'static str {
+        match self {
+            Self::C1 => "calibration C1",
+            Self::G2Signal => "g2-signal-probe",
+        }
+    }
+}
+
+/// Structured result of the G2 `SIGSTOP`/`SIGTERM`/`SIGCONT` signal-delivery probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct G2SignalReport {
+    pub child_pid: u32,
+    pub stopped_state: String,
+    pub stayed_stopped_after_sigterm: bool,
+    pub sigterm_queued_ms: u64,
+    pub sigterm_received_after_sigcont: bool,
+    pub checkpoint_written: bool,
+    pub checkpoint_cleaned: bool,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    /// Image version from the provider, not from the runtime's own output.
+    pub runtime_version: Option<String>,
+    /// Strictly evaluated in Rust from the measured fields.
+    pub g2_passed: bool,
+}
+
+impl G2SignalReport {
+    pub fn summary(&self) -> String {
+        if self.g2_passed {
+            format!(
+                "SIGSTOP state={}, SIGTERM queued {}ms, SIGCONT handled+checkpointed (exit {} in {}ms)",
+                self.stopped_state, self.sigterm_queued_ms, self.exit_code, self.elapsed_ms
+            )
+        } else {
+            let state = if self.stopped_state.is_empty() {
+                "none"
+            } else {
+                &self.stopped_state
+            };
+            format!(
+                "G2 failed: state={state}, stayed_stopped={}, queued={}ms, handled={}, ckpt_written={}, ckpt_cleaned={}, exit={}",
+                self.stayed_stopped_after_sigterm,
+                self.sigterm_queued_ms,
+                self.sigterm_received_after_sigcont,
+                self.checkpoint_written,
+                self.checkpoint_cleaned,
+                self.exit_code
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +257,12 @@ pub enum CalibrationError {
     #[error("the kernel was not deleted: {source}")]
     KernelCleanup {
         report: Box<CalibrationDiagnosticReport>,
+        source: ProviderError,
+    },
+    /// The G2 signal probe ran, but its kernel can still exist.
+    #[error("the G2 kernel was not deleted: {source}")]
+    G2KernelCleanup {
+        report: Box<G2SignalReport>,
         source: ProviderError,
     },
 }
@@ -408,6 +509,133 @@ impl<'a, A: Attacher> CalibrationExecutor<'a, A> {
         }
     }
 
+    /// Check the approved hash, then run the G2 signal probe once in a new kernel.
+    pub async fn run_g2(
+        &self,
+        session: &VerifiedSession,
+        runtime_name: &str,
+        expected_diagnostic_sha256: &str,
+    ) -> Result<G2SignalReport, CalibrationError> {
+        if expected_diagnostic_sha256 != canonical_g2_signal_probe_sha256() {
+            return Err(CalibrationError::DiagnosticHashMismatch);
+        }
+        let (connection, fetch_ms) = self.fetch_connection(session, runtime_name).await?;
+        let runtime_version_present = connection.runtime_version.is_some();
+        tracing::info!(
+            stage = "g2_connection_fetched",
+            runtime_version_present,
+            fetch_ms,
+            "calibration stage"
+        );
+        self.run_g2_on_connection(&connection, fetch_ms).await
+    }
+
+    /// Check the approved hash, then run the G2 signal probe once using a previously fetched
+    /// connection.
+    pub async fn run_g2_with_connection(
+        &self,
+        connection: &ConnectionInfo,
+        expected_diagnostic_sha256: &str,
+    ) -> Result<G2SignalReport, CalibrationError> {
+        if expected_diagnostic_sha256 != canonical_g2_signal_probe_sha256() {
+            return Err(CalibrationError::DiagnosticHashMismatch);
+        }
+        self.run_g2_on_connection(connection, 0).await
+    }
+
+    async fn run_g2_on_connection(
+        &self,
+        connection: &ConnectionInfo,
+        fetch_ms: u64,
+    ) -> Result<G2SignalReport, CalibrationError> {
+        let runtime_version_present = connection.runtime_version.is_some();
+        let jupyter = self.attacher.jupyter(connection)?;
+        let create_started = Instant::now();
+        let kernel = match jupyter.create_kernel().await {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                let create_kernel_ms = elapsed_ms(create_started);
+                tracing::warn!(
+                    stage = "g2_create_kernel_failed",
+                    runtime_version_present,
+                    fetch_ms,
+                    create_kernel_ms,
+                    %error,
+                    "calibration stage"
+                );
+                return Err(error.into());
+            }
+        };
+        let create_kernel_ms = elapsed_ms(create_started);
+        tracing::info!(
+            stage = "g2_kernel_created",
+            runtime_version_present,
+            fetch_ms,
+            create_kernel_ms,
+            "calibration stage"
+        );
+        let probe_started = Instant::now();
+        let report = match jupyter
+            .execute(&kernel, CANONICAL_G2_SIGNAL_PROBE_SCRIPT, self.timeout)
+            .await
+        {
+            Ok(output) => parse_g2_report(&output.stdout, connection.runtime_version.clone()),
+            Err(error) => Err(error.into()),
+        };
+        let probe_ms = elapsed_ms(probe_started);
+        match &report {
+            Ok(report) => tracing::info!(
+                stage = "g2_probe_ok",
+                runtime_version_present,
+                g2_passed = report.g2_passed,
+                stopped_state = %report.stopped_state,
+                sigterm_queued_ms = report.sigterm_queued_ms,
+                checkpoint_written = report.checkpoint_written,
+                checkpoint_cleaned = report.checkpoint_cleaned,
+                exit_code = report.exit_code,
+                fetch_ms,
+                create_kernel_ms,
+                probe_ms,
+                "calibration stage"
+            ),
+            Err(error) => tracing::warn!(
+                stage = "g2_probe_failed",
+                runtime_version_present,
+                fetch_ms,
+                create_kernel_ms,
+                probe_ms,
+                %error,
+                "calibration stage"
+            ),
+        }
+        let cleanup_started = Instant::now();
+        let cleanup = delete_with_one_retry(&jupyter, &kernel).await;
+        let cleanup_ms = elapsed_ms(cleanup_started);
+        tracing::info!(
+            stage = "g2_kernel_cleanup",
+            runtime_version_present,
+            fetch_ms,
+            create_kernel_ms,
+            probe_ms,
+            cleanup_ms,
+            cleanup_ok = cleanup.is_ok(),
+            "calibration stage"
+        );
+        match (report, cleanup) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Ok(report), Err(source)) => Err(CalibrationError::G2KernelCleanup {
+                report: Box::new(report),
+                source,
+            }),
+            (Err(error), cleanup) => {
+                if let Err(source) = cleanup {
+                    tracing::warn!(%source, "the G2 probe kernel was not deleted");
+                }
+                Err(error)
+            }
+        }
+    }
+
     async fn diagnose(
         &self,
         jupyter: &JupyterClient,
@@ -464,6 +692,53 @@ fn parse_report(
         runtime_version,
         tcp_listeners: printed.tcp_listeners.unwrap_or_default(),
         g4_passed,
+    })
+}
+
+fn parse_g2_report(
+    stdout: &str,
+    runtime_version: Option<String>,
+) -> Result<G2SignalReport, CalibrationError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Printed {
+        child_pid: u32,
+        stopped_state: String,
+        stayed_stopped_after_sigterm: bool,
+        sigterm_queued_ms: u64,
+        sigterm_received_after_sigcont: bool,
+        checkpoint_written: bool,
+        checkpoint_cleaned: bool,
+        exit_code: i32,
+        elapsed_ms: u64,
+    }
+
+    let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return Err(CalibrationError::MalformedReport);
+    };
+    let printed: Printed =
+        serde_json::from_str(line).map_err(|_| CalibrationError::MalformedReport)?;
+    let g2_passed = printed.child_pid > 0
+        && printed.stopped_state == "T"
+        && printed.stayed_stopped_after_sigterm
+        && printed.sigterm_queued_ms >= 1_500
+        && printed.sigterm_received_after_sigcont
+        && printed.checkpoint_written
+        && printed.checkpoint_cleaned
+        && printed.exit_code == 0;
+    Ok(G2SignalReport {
+        child_pid: printed.child_pid,
+        stopped_state: printed.stopped_state,
+        stayed_stopped_after_sigterm: printed.stayed_stopped_after_sigterm,
+        sigterm_queued_ms: printed.sigterm_queued_ms,
+        sigterm_received_after_sigcont: printed.sigterm_received_after_sigcont,
+        checkpoint_written: printed.checkpoint_written,
+        checkpoint_cleaned: printed.checkpoint_cleaned,
+        exit_code: printed.exit_code,
+        elapsed_ms: printed.elapsed_ms,
+        runtime_version,
+        g2_passed,
     })
 }
 
@@ -664,5 +939,135 @@ mod tests {
             );
         }
         assert!(!report("null").g4_passed);
+    }
+
+    #[test]
+    fn calibration_program_dispatch_matches_exact_sha256() {
+        let c1 = canonical_c1_diagnostic_sha256();
+        let g2 = canonical_g2_signal_probe_sha256();
+        assert_ne!(c1, g2);
+        assert_eq!(
+            CalibrationProgram::from_sha256(&c1),
+            Some(CalibrationProgram::C1)
+        );
+        assert_eq!(
+            CalibrationProgram::from_sha256(&g2),
+            Some(CalibrationProgram::G2Signal)
+        );
+        assert_eq!(CalibrationProgram::from_sha256("deadbeef"), None);
+        assert_eq!(CalibrationProgram::C1.job_label(), "calibration C1");
+        assert_eq!(
+            CalibrationProgram::G2Signal.job_label(),
+            "g2-signal-probe"
+        );
+        assert_eq!(
+            CalibrationProgram::C1.script(),
+            CANONICAL_C1_DIAGNOSTIC_SCRIPT
+        );
+        assert_eq!(
+            CalibrationProgram::G2Signal.script(),
+            CANONICAL_G2_SIGNAL_PROBE_SCRIPT
+        );
+    }
+
+    #[test]
+    fn g2_report_requires_every_signal_and_checkpoint_invariant() {
+        let base = serde_json::json!({
+            "child_pid": 4242,
+            "stopped_state": "T",
+            "stayed_stopped_after_sigterm": true,
+            "sigterm_queued_ms": 2005,
+            "sigterm_received_after_sigcont": true,
+            "checkpoint_written": true,
+            "checkpoint_cleaned": true,
+            "exit_code": 0,
+            "elapsed_ms": 2130
+        });
+        let pass = parse_g2_report(&base.to_string(), Some("2026.10".into())).unwrap();
+        assert!(pass.g2_passed);
+        assert_eq!(pass.runtime_version.as_deref(), Some("2026.10"));
+        assert!(pass.summary().contains("SIGSTOP state=T"));
+        assert!(pass.summary().contains("2005ms"));
+
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("child_pid", serde_json::json!(0)),
+            ("stopped_state", serde_json::json!("S")),
+            ("stayed_stopped_after_sigterm", serde_json::json!(false)),
+            ("sigterm_queued_ms", serde_json::json!(1499)),
+            ("sigterm_received_after_sigcont", serde_json::json!(false)),
+            ("checkpoint_written", serde_json::json!(false)),
+            ("checkpoint_cleaned", serde_json::json!(false)),
+            ("exit_code", serde_json::json!(1)),
+        ];
+        for (field, value) in cases {
+            let mut mutated = base.clone();
+            mutated[field] = value;
+            let parsed = parse_g2_report(&mutated.to_string(), None).unwrap();
+            assert!(!parsed.g2_passed, "expected fail when {field} mutated");
+            assert!(parsed.summary().starts_with("G2 failed:"));
+        }
+
+        let mut extra = base.clone();
+        extra["extra"] = serde_json::json!(1);
+        assert_eq!(
+            parse_g2_report(&extra.to_string(), None),
+            Err(CalibrationError::MalformedReport)
+        );
+        assert_eq!(
+            parse_g2_report("line1\nline2", None),
+            Err(CalibrationError::MalformedReport)
+        );
+    }
+
+    #[tokio::test]
+    async fn calibration_executor_runs_g2_against_simulator_and_rejects_wrong_hash() {
+        use std::sync::Arc;
+
+        use crate::auth::{AuthSource, MockKeychainReader, ProfileAuth, SessionManager};
+        use crate::simulator::{G2_PASS_REPORT, KernelScript, Simulator, oauth_credential_json};
+
+        let sim = Simulator::start().await.unwrap();
+        sim.add_runtime("uc-g2sim", "VARIANT_GPU", "L4");
+        sim.set_kernel_script(KernelScript::Report(G2_PASS_REPORT.into()));
+
+        let keychain = Arc::new(MockKeychainReader::default());
+        keychain.insert("svc", "acct", oauth_credential_json());
+        let sessions = SessionManager::new(sim.config(), keychain).unwrap();
+        let session = sessions
+            .session(&ProfileAuth {
+                profile_id: "per".into(),
+                source: AuthSource::OauthKeychain {
+                    service: "svc".into(),
+                    account: "acct".into(),
+                },
+                quota_project: Some("sim-quota-project".into()),
+                expected_subject_id: None,
+            })
+            .await
+            .unwrap();
+        let attacher = crate::attacher::ColabAttacher::new(sim.config()).unwrap();
+        let executor = CalibrationExecutor::new(&attacher);
+
+        assert_eq!(
+            executor
+                .run_g2(
+                    &session,
+                    "runtimes/uc-g2sim",
+                    &canonical_c1_diagnostic_sha256()
+                )
+                .await,
+            Err(CalibrationError::DiagnosticHashMismatch)
+        );
+        let report = executor
+            .run_g2(
+                &session,
+                "runtimes/uc-g2sim",
+                &canonical_g2_signal_probe_sha256(),
+            )
+            .await
+            .unwrap();
+        assert!(report.g2_passed);
+        assert_eq!(sim.open_kernels(), 0);
+        assert_eq!(sim.executed_code(), vec![CANONICAL_G2_SIGNAL_PROBE_SCRIPT]);
     }
 }

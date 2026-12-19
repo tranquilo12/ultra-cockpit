@@ -94,6 +94,7 @@ final class CockpitStore {
     private(set) var lastAdmission: AdmissionOutcome?
     /// Approvals that this app issued, with the values that a launch must repeat.
     private(set) var issuedRuntimeApprovals: [String: RuntimeApprovalRequest] = [:]
+    private(set) var issuedRuntimeJobLabels: [String: String] = [:]
     /// Approvals and launches. Separate from `isBusyAction`, so a sync never blocks them.
     private(set) var isControlBusy: Bool = false
     private(set) var ledgerAgeKnown: Bool = false
@@ -271,6 +272,7 @@ final class CockpitStore {
                 // The proxies and the approval details belong to the old daemon.
                 activeConnectionsByLeaseId = [:]
                 issuedRuntimeApprovals = [:]
+                issuedRuntimeJobLabels = [:]
                 lastAdmission = nil
             }
             lastDaemonInstanceId = id
@@ -935,10 +937,13 @@ final class CockpitStore {
     }
 
     @discardableResult
-    func approveRuntime(_ request: RuntimeApprovalRequest) async -> ActionResult {
+    func approveRuntime(
+        _ request: RuntimeApprovalRequest, jobLabel: String? = nil
+    ) async -> ActionResult {
         await control(.approveRuntime(request), needsApproval: true, timeout: 10.0) { payload in
             guard case .approvalIssued(let approval) = payload else { return nil }
             issuedRuntimeApprovals[approval.approval_id] = request
+            if let jobLabel { issuedRuntimeJobLabels[approval.approval_id] = jobLabel }
             return ActionResult(ok: true, message: "Approved \(approval.approval_id)")
         }
     }
@@ -960,7 +965,10 @@ final class CockpitStore {
             lastAdmission = AdmissionOutcome(
                 isCalibration: isCalibration, approvalId: approvalId, profileId: profileId,
                 leaseId: leaseId, decision: decision)
-            if let approvalId, !isCalibration { issuedRuntimeApprovals[approvalId] = nil }
+            if let approvalId, !isCalibration {
+                issuedRuntimeApprovals[approvalId] = nil
+                issuedRuntimeJobLabels[approvalId] = nil
+            }
             return ActionResult(ok: true, message: "Admitted \(leaseId)")
         case .runtimeRejected(let decision):
             lastAdmission = AdmissionOutcome(
@@ -975,11 +983,14 @@ final class CockpitStore {
     }
 
     @discardableResult
-    func startCalibration(approvalId: String, profileId: String, ttlS: UInt64) async -> ActionResult {
+    func startCalibration(
+        approvalId: String, profileId: String, ttlS: UInt64,
+        diagnosticSha256: String = CanonicalCalibrationDiagnostic.sha256
+    ) async -> ActionResult {
         let request = PublicIpcRequest.startCalibration(
             StartCalibrationRequest(
                 approval_id: approvalId, profile_id: profileId, ttl_s: ttlS,
-                diagnostic_sha256: CanonicalCalibrationDiagnostic.sha256))
+                diagnostic_sha256: diagnosticSha256))
         return await control(
             request, needsApproval: true, timeout: 60.0, keepKeyOnUnknownResult: true
         ) { payload in

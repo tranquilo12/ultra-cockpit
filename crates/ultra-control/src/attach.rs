@@ -28,7 +28,7 @@ use tokio::sync::watch;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 use tracing::warn;
-use ultra_contract::RuntimeConnectionView;
+use ultra_contract::{G3_IDLE_CUTOFF_JOB_LABEL, RuntimeConnectionView};
 use ultra_domain::{LeaseState, WorkloadProfile};
 use ultra_engine::ClockSample;
 use ultra_provider::{
@@ -169,6 +169,11 @@ impl AttachProxyRegistry {
         if lease.workload == WorkloadProfile::Calibration {
             return Err(AttachError::Rejected(
                 "Interactive proxy is disabled during calibration.",
+            ));
+        }
+        if lease.job_label == G3_IDLE_CUTOFF_JOB_LABEL {
+            return Err(AttachError::Rejected(
+                "Interactive proxy is disabled during the G3 idle-cutoff probe.",
             ));
         }
         if !is_usable(&lease, &daemon.now()) {

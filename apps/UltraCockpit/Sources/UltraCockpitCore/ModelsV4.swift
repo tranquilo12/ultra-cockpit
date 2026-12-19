@@ -588,7 +588,8 @@ public struct ApprovalSummaryView: Codable, Equatable, Sendable {
     public let max_reservation_mcu: Int64
     public let expires_wall_s: Int64
     public let consumed_by_lease_id: String?
-    public init(approval_id: String, kind: ApprovalKind, profile_id: String, owner_id: String, hardware_key: String, max_ttl_s: UInt64, max_reservation_mcu: Int64, expires_wall_s: Int64, consumed_by_lease_id: String?) {
+    public let diagnostic_sha256: String?
+    public init(approval_id: String, kind: ApprovalKind, profile_id: String, owner_id: String, hardware_key: String, max_ttl_s: UInt64, max_reservation_mcu: Int64, expires_wall_s: Int64, consumed_by_lease_id: String?, diagnostic_sha256: String? = nil) {
         self.approval_id = approval_id
         self.kind = kind
         self.profile_id = profile_id
@@ -598,10 +599,25 @@ public struct ApprovalSummaryView: Codable, Equatable, Sendable {
         self.max_reservation_mcu = max_reservation_mcu
         self.expires_wall_s = expires_wall_s
         self.consumed_by_lease_id = consumed_by_lease_id
+        self.diagnostic_sha256 = diagnostic_sha256
     }
 
     private enum CodingKeys: String, CodingKey {
-        case approval_id, kind, profile_id, owner_id, hardware_key, max_ttl_s, max_reservation_mcu, expires_wall_s, consumed_by_lease_id
+        case approval_id, kind, profile_id, owner_id, hardware_key, max_ttl_s, max_reservation_mcu, expires_wall_s, consumed_by_lease_id, diagnostic_sha256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        approval_id = try container.decode(String.self, forKey: .approval_id)
+        kind = try container.decode(ApprovalKind.self, forKey: .kind)
+        profile_id = try container.decode(String.self, forKey: .profile_id)
+        owner_id = try container.decode(String.self, forKey: .owner_id)
+        hardware_key = try container.decode(String.self, forKey: .hardware_key)
+        max_ttl_s = try container.decode(UInt64.self, forKey: .max_ttl_s)
+        max_reservation_mcu = try container.decode(Int64.self, forKey: .max_reservation_mcu)
+        expires_wall_s = try container.decode(Int64.self, forKey: .expires_wall_s)
+        consumed_by_lease_id = try container.decodeIfPresent(String.self, forKey: .consumed_by_lease_id)
+        diagnostic_sha256 = try container.decodeIfPresent(String.self, forKey: .diagnostic_sha256)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -615,6 +631,7 @@ public struct ApprovalSummaryView: Codable, Equatable, Sendable {
         try container.encode(max_reservation_mcu, forKey: .max_reservation_mcu)
         try container.encode(expires_wall_s, forKey: .expires_wall_s)
         try container.encode(consumed_by_lease_id, forKey: .consumed_by_lease_id)
+        try container.encodeIfPresent(diagnostic_sha256, forKey: .diagnostic_sha256)
     }
 }
 
