@@ -2612,3 +2612,61 @@ fn a_stop_on_sleep_lease_that_slept_cannot_become_active() {
     );
     assert_eq!(state, "UNKNOWN");
 }
+
+#[test]
+fn snapshot_reports_settlement_cooldown_countdown_and_post_cooldown_wait() {
+    let mut w = sent();
+    let release_at = T0 + 10;
+    w.record_stop_selected("stop-cooldown", &["l1".to_string()], "test", T0 + 5)
+        .unwrap();
+    w.raw_connection()
+        .execute(
+            "UPDATE leases SET state = 'RELEASE_CONFIRMED', release_confirmed_wall_s = ?1 WHERE lease_id = 'l1'",
+            params![release_at],
+        )
+        .unwrap();
+    w.raw_connection()
+        .execute(
+            "UPDATE leases SET state = 'SETTLING' WHERE lease_id = 'l1'",
+            [],
+        )
+        .unwrap();
+
+    let read_at = |wall_s: i64| {
+        crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            wall_s,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: wall_s,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap()
+    };
+
+    let during = read_at(release_at + 60);
+    assert_eq!(during.settlement.cooldown_remaining_s, Some(1_140));
+    assert_eq!(during.settlement.label, "Settlement cooldown (19m 00s left)");
+    assert!(during.settlement.awaiting_balance_refresh);
+    assert_eq!(
+        during.admission_reason,
+        "Settlement cooldown (19m 00s left)."
+    );
+
+    let after = read_at(release_at + 1_200);
+    assert_eq!(after.settlement.cooldown_remaining_s, None);
+    assert_eq!(
+        after.settlement.label,
+        "Awaiting post-cooldown balance read"
+    );
+    assert!(after.settlement.awaiting_balance_refresh);
+    assert_eq!(
+        after.admission_reason,
+        "Awaiting post-cooldown balance read."
+    );
+}

@@ -481,7 +481,11 @@ struct PopoverView: View {
                     leaseRow(lease)
                 }
             }
-            if let snap, connected, snap.settlement.awaitingBalanceRefresh || snap.reconciliationPending {
+            if let snap, connected,
+               snap.reconciliationPending
+                || (snap.settlement.awaitingBalanceRefresh
+                    && (SafetyEngine.remainingCooldownS(snapshot: snap, nowWallS: store.clockWallS) ?? 0) == 0)
+            {
                 Text(snap.settlement.label)
                     .font(.system(size: 11))
                     .foregroundStyle(HudInk.warning(colorScheme))

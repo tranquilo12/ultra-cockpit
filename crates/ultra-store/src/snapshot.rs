@@ -1021,16 +1021,34 @@ pub fn read_snapshot_with_in_memory_telemetry(
         || ledger_leases
             .iter()
             .any(|l| matches!(l.state, LeaseState::Unknown | LeaseState::StopRequested));
+    let cooldown_s = policy.settle_cooldown_s.0 as i64;
+    let lease_cooldown = ledger_leases
+        .iter()
+        .filter(|l| matches!(l.state, LeaseState::Settling | LeaseState::ReleaseConfirmed))
+        .filter_map(|l| l.release_confirmed_wall_s)
+        .map(|at| at.saturating_add(cooldown_s).saturating_sub(now_wall_s).max(0) as u64)
+        .max();
+    let timeline_cooldown = v4
+        .timelines
+        .iter()
+        .filter_map(|t| t.cooldown_remaining_s)
+        .max();
+    let cooldown_remaining_s = lease_cooldown
+        .into_iter()
+        .chain(timeline_cooldown)
+        .max()
+        .filter(|&rem| rem > 0);
     let settlement = SettlementStatusView {
         label: if unresolved {
-            "Release unverified"
+            "Release unverified".into()
+        } else if let Some(rem) = cooldown_remaining_s {
+            format!("Settlement cooldown ({}m {:02}s left)", rem / 60, rem % 60)
         } else if settling {
-            "Settlement unverified"
+            "Awaiting post-cooldown balance read".into()
         } else {
-            "No pending local settlement"
-        }
-        .into(),
-        cooldown_remaining_s: None,
+            "No pending local settlement".into()
+        },
+        cooldown_remaining_s,
         awaiting_balance_refresh: settling,
     };
 
