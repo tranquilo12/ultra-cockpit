@@ -727,4 +727,143 @@ final class SafetyEngineTests: XCTestCase {
         XCTAssertEqual(floorHeader.badge, "BLOCKED")
         XCTAssertTrue(floorHeader.subline.contains("LSC"))
     }
+
+    func testHudHeaderReflectsReadyAndActiveForCalibratedAccounts() throws {
+        let now: Int64 = 1_797_000_100
+        let readyReason = "Interactive launches ready on PER (L4 3.140 CU/h)."
+
+        func makeMonitor(subjectChar: String, balanceMcu: Int64, rateMcuH: Int64 = 0) throws -> ColabMonitor {
+            let sub = String(repeating: subjectChar, count: 64)
+            let data: [String: Any] = [
+                "check": [
+                    "checked_wall_s": now,
+                    "auth": "oauth",
+                    "account_id": sub,
+                    "stage": "usage",
+                    "reading": [
+                        "observed_wall_s": now,
+                        "balance_mcu": balanceMcu,
+                        "rate_mcu_h": rateMcuH,
+                        "active_assignments": rateMcuH > 0 ? 1 : 0
+                    ],
+                    "inventory": ["tier": "PRO_PLUS", "runtimes": [], "eligible": ["GPU L4 STANDARD"]]
+                ],
+                "history_account_id": sub,
+                "history": [[
+                    "observed_wall_s": now,
+                    "balance_mcu": balanceMcu,
+                    "rate_mcu_h": rateMcuH,
+                    "active_assignments": rateMcuH > 0 ? 1 : 0
+                ]],
+                "stale": false,
+                "storage_error": false,
+                "max_age_s": 900,
+                "local_reserved_mcu": 0,
+                "pending_mcu": 0
+            ]
+            return try JSONDecoder().decode(ColabMonitor.self, from: JSONSerialization.data(withJSONObject: data))
+        }
+
+        let perProfile = AccountProfileView(profileId: "per", alias: "Personal", shortCode: "PER", displayOrder: 0)
+        let lscProfile = AccountProfileView(profileId: "lsc", alias: "LSC", shortCode: "LSC", displayOrder: 1)
+
+        func makeSnap(per: AccountSnapshotView, lsc: AccountSnapshotView) -> CockpitSnapshot {
+            let base = makeHealthySnapshot(capturedWallS: now, admissionState: .allow)
+            return CockpitSnapshot(
+                protocolVersion: 3,
+                snapshotSeq: base.snapshotSeq,
+                capturedWallS: now,
+                ledgerAgeS: 2,
+                daemonConnected: true,
+                reconciliationPending: false,
+                admissionState: .allow,
+                admissionReason: readyReason,
+                macBindingStatus: base.macBindingStatus,
+                colabSocketEvidence: .pass,
+                colabSocketDetail: "ok",
+                activeLeases: [],
+                combinedRateMcuH: 0,
+                maxCombinedRateMcuH: 18_000,
+                outboxPending: [],
+                settlement: base.settlement,
+                allowances: base.allowances,
+                owners: [],
+                gates: base.gates,
+                benchReceipts: [],
+                doctor: base.doctor,
+                recentEvents: [],
+                colabApi: per.colabApi,
+                accounts: [per, lsc]
+            )
+        }
+
+        let perReady = AccountSnapshotView(
+            profile: perProfile,
+            colabBalanceRecorded: true,
+            colabAvailableMcu: 1_399_463,
+            g1Passed: true,
+            g11Passed: true,
+            monitor: try makeMonitor(subjectChar: "a", balanceMcu: 1_399_463)
+        )
+        let lscPending = AccountSnapshotView(
+            profile: lscProfile,
+            colabBalanceRecorded: true,
+            colabAvailableMcu: 2_500_000,
+            g1Passed: false,
+            g11Passed: false,
+            monitor: try makeMonitor(subjectChar: "b", balanceMcu: 2_500_000)
+        )
+        let readySnap = makeSnap(per: perReady, lsc: lscPending)
+
+        let fleetReady = SafetyEngine.deriveHudHeader(
+            snapshot: readySnap,
+            daemonConnected: true,
+            selectedAccountId: nil,
+            nowWallS: now
+        )
+        XCTAssertEqual(fleetReady.badge, "READY")
+        XCTAssertEqual(fleetReady.subline, readyReason)
+
+        let perHeader = SafetyEngine.deriveHudHeader(
+            snapshot: readySnap,
+            daemonConnected: true,
+            selectedAccountId: "per",
+            nowWallS: now
+        )
+        XCTAssertEqual(perHeader.badge, "READY")
+
+        let lscHeader = SafetyEngine.deriveHudHeader(
+            snapshot: readySnap,
+            daemonConnected: true,
+            selectedAccountId: "lsc",
+            nowWallS: now
+        )
+        XCTAssertEqual(lscHeader.badge, "MONITOR")
+
+        let perBurning = AccountSnapshotView(
+            profile: perProfile,
+            colabBalanceRecorded: true,
+            colabAvailableMcu: 1_399_000,
+            g1Passed: true,
+            g11Passed: true,
+            monitor: try makeMonitor(subjectChar: "a", balanceMcu: 1_399_000, rateMcuH: 3_140)
+        )
+        let activeHeader = SafetyEngine.deriveHudHeader(
+            snapshot: makeSnap(per: perBurning, lsc: lscPending),
+            daemonConnected: true,
+            selectedAccountId: nil,
+            nowWallS: now
+        )
+        XCTAssertEqual(activeHeader.badge, "ACTIVE")
+        XCTAssertEqual(activeHeader.tone, .active)
+
+        let staleHeader = SafetyEngine.deriveHudHeader(
+            snapshot: readySnap,
+            daemonConnected: true,
+            selectedAccountId: nil,
+            nowWallS: now + 901
+        )
+        XCTAssertEqual(staleHeader.badge, "MONITOR")
+        XCTAssertEqual(staleHeader.subline, "Refresh the stale balance.")
+    }
 }

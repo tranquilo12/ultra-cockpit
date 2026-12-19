@@ -982,11 +982,30 @@ pub fn read_snapshot_with_in_memory_telemetry(
         }
     }
 
-    let colab_socket_evidence = match colab_socket_state_s.as_str() {
-        "PASS" => SocketEvidenceState::Pass,
-        "STALE" => SocketEvidenceState::Stale,
-        "VIOLATION" => SocketEvidenceState::Violation,
-        _ => SocketEvidenceState::Unknown,
+    let has_runtime_control: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtimes')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let v4 = if has_runtime_control {
+        read_runtime_views(conn, now_wall_s, policy.settle_cooldown_s.0)?
+    } else {
+        RuntimeViews::default()
+    };
+
+    let (colab_socket_evidence, colab_socket_detail) = match latest_by_gate.get("G4") {
+        Some((_, GateStatus::Pass, sum, _, _)) => (SocketEvidenceState::Pass, sum.clone()),
+        Some((_, GateStatus::Stale, sum, _, _)) => (SocketEvidenceState::Stale, sum.clone()),
+        Some((_, GateStatus::Fail, sum, _, _)) => (SocketEvidenceState::Violation, sum.clone()),
+        _ => (
+            match colab_socket_state_s.as_str() {
+                "PASS" => SocketEvidenceState::Pass,
+                "STALE" => SocketEvidenceState::Stale,
+                "VIOLATION" => SocketEvidenceState::Violation,
+                _ => SocketEvidenceState::Unknown,
+            },
+            colab_socket_detail,
+        ),
     };
 
     let any_pending_mcu = accounts
@@ -1015,14 +1034,131 @@ pub fn read_snapshot_with_in_memory_telemetry(
         awaiting_balance_refresh: settling,
     };
 
-    let admission_state = AdmissionBannerState::Blocked;
-    let mut admission_reason = String::from("Monitoring only. Runtime control is disabled.");
-    if unresolved || settling {
-        admission_reason.push_str(&format!(" {}.", settlement.label));
-    }
-    if let Some(gate) = first_non_pass_gate {
-        admission_reason.push_str(&format!(" {gate}."));
-    }
+    let max_combined_rate_mcu_h = policy
+        .max_combined_rate_mcu_h
+        .0
+        .saturating_mul(rate_cap_scale);
+
+    let (admission_state, admission_reason) = if !has_runtime_control {
+        let mut reason = String::from("Monitoring only. Runtime control is disabled.");
+        if unresolved || settling {
+            reason.push_str(&format!(" {}.", settlement.label));
+        }
+        if let Some(gate) = first_non_pass_gate {
+            reason.push_str(&format!(" {gate}."));
+        }
+        (AdmissionBannerState::Blocked, reason)
+    } else if any_account_recon {
+        (
+            AdmissionBannerState::Blocked,
+            "Reconciliation pending.".to_string(),
+        )
+    } else if !doctor.mac_loopback_ok {
+        (
+            AdmissionBannerState::Blocked,
+            "Mac loopback check failed.".to_string(),
+        )
+    } else if colab_socket_evidence == SocketEvidenceState::Violation {
+        (
+            AdmissionBannerState::Blocked,
+            "Colab socket violation (G4 FAIL).".to_string(),
+        )
+    } else if let Some(failed) = gates.iter().find(|g| g.status == GateStatus::Fail) {
+        (
+            AdmissionBannerState::Blocked,
+            format!("Gate {} FAIL.", failed.gate_id),
+        )
+    } else if v4.alert.is_some() {
+        (
+            AdmissionBannerState::Blocked,
+            "Operator attention required.".to_string(),
+        )
+    } else if combined_rate > max_combined_rate_mcu_h
+        || accounts.iter().any(|a| {
+            a.profile.enabled
+                && a.duplicate_of_profile_id.is_none()
+                && a.combined_rate_mcu_h.0 > a.max_combined_rate_mcu_h.0
+        })
+    {
+        (
+            AdmissionBannerState::Blocked,
+            "Combined burn rate exceeds cap.".to_string(),
+        )
+    } else if unresolved || settling {
+        (AdmissionBannerState::Hold, format!("{}.", settlement.label))
+    } else if !fleet_colab_recorded {
+        (
+            AdmissionBannerState::Blocked,
+            "No current Colab balance reading.".to_string(),
+        )
+    } else if let Some(floor_acct) = accounts.iter().find(|a| {
+        a.profile.enabled
+            && a.duplicate_of_profile_id.is_none()
+            && a.colab_balance_recorded
+            && a.colab_available_mcu <= a.colab_floor_mcu
+    }) {
+        (
+            AdmissionBannerState::Blocked,
+            format!(
+                "{} at or below {} CU reserve floor.",
+                floor_acct.profile.short_code,
+                floor_acct.colab_floor_mcu.format_cu_short()
+            ),
+        )
+    } else if accounts.is_empty() && fleet_colab_available_mcu <= MilliCu::SOFT_FLOOR.0 {
+        (
+            AdmissionBannerState::Blocked,
+            format!(
+                "Colab balance at or below {} CU reserve floor.",
+                MilliCu::SOFT_FLOOR.format_cu_short()
+            ),
+        )
+    } else {
+        let ready_accounts: Vec<&str> = accounts
+            .iter()
+            .filter(|a| {
+                a.profile.enabled
+                    && a.duplicate_of_profile_id.is_none()
+                    && !a.reconciliation_pending
+                    && a.colab_balance_recorded
+                    && a.colab_available_mcu > a.colab_floor_mcu
+                    && a.g1_passed
+                    && a.g11_passed
+            })
+            .map(|a| a.profile.short_code.as_str())
+            .collect();
+        let allocatable_hw: Vec<String> =
+            v4.catalog.iter().filter_map(short_hardware_label).collect();
+        if ready_accounts.is_empty() || allocatable_hw.is_empty() {
+            (
+                AdmissionBannerState::Blocked,
+                "Calibration required (run C1 to unlock launches).".to_string(),
+            )
+        } else if max_combined_rate_mcu_h > 0 && combined_rate >= max_combined_rate_mcu_h {
+            (
+                AdmissionBannerState::Hold,
+                "Combined burn rate cap in use.".to_string(),
+            )
+        } else {
+            let hw_summary = if allocatable_hw.len() > 3 {
+                format!(
+                    "{}, +{} more",
+                    allocatable_hw[..3].join(", "),
+                    allocatable_hw.len() - 3
+                )
+            } else {
+                allocatable_hw.join(", ")
+            };
+            (
+                AdmissionBannerState::Allow,
+                format!(
+                    "Interactive launches ready on {} ({}).",
+                    ready_accounts.join(", "),
+                    hw_summary
+                ),
+            )
+        }
+    };
 
     let mac_binding_status = if doctor.mac_loopback_ok {
         "Loopback only".to_string()
@@ -1037,16 +1173,6 @@ pub fn read_snapshot_with_in_memory_telemetry(
         None
     };
 
-    let has_runtime_control: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtimes')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    let v4 = if has_runtime_control {
-        read_runtime_views(conn, now_wall_s, policy.settle_cooldown_s.0)?
-    } else {
-        RuntimeViews::default()
-    };
     let active_leases = ledger_leases
         .into_iter()
         .filter(|l| !unnamed.contains(&l.lease_id))
@@ -1068,12 +1194,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
         colab_socket_detail,
         active_leases,
         combined_rate_mcu_h: MilliCu(combined_rate),
-        max_combined_rate_mcu_h: MilliCu(
-            policy
-                .max_combined_rate_mcu_h
-                .0
-                .saturating_mul(rate_cap_scale),
-        ),
+        max_combined_rate_mcu_h: MilliCu(max_combined_rate_mcu_h),
         outbox_pending,
         settlement,
         allowances: AllowanceSummaryView {
@@ -1117,6 +1238,20 @@ pub fn read_snapshot_with_in_memory_telemetry(
         pending_approvals: v4.approvals,
         stop_worker_alert: v4.alert,
     })
+}
+
+fn short_hardware_label(item: &HardwareCatalogItemView) -> Option<String> {
+    if !(item.eligible && item.allocatable) {
+        return None;
+    }
+    let rate = item.calibrated_rate_mcu_h?;
+    let mut parts = item.hardware_key.split('/');
+    let base = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(accel), Some("SHAPE_HIGHMEM"), None) => format!("{accel} HIGHMEM"),
+        (Some(_), Some(accel), Some(_), None) => accel.to_string(),
+        _ => item.hardware_key.clone(),
+    };
+    Some(format!("{base} {:.3} CU/h", rate.0 as f64 / 1000.0))
 }
 
 /// The Release 2.0 parts of a snapshot.

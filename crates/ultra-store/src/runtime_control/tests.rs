@@ -1892,6 +1892,144 @@ fn snapshot_surfaces_trusted_v6_account_gates_and_marks_expired_ones_stale() {
     assert!(!expired.accounts[0].g11_passed);
 }
 
+#[test]
+fn snapshot_admission_banner_and_socket_evidence_reflect_v6_calibration_state() {
+    use ultra_contract::{AdmissionBannerState, SocketEvidenceState};
+    let mut w = simulation();
+    let alice = subject('a');
+    w.raw_connection()
+        .execute(
+            "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+            [&alice],
+        )
+        .unwrap();
+
+    let read_at = |w: &LedgerWriter, wall_s: i64, mac_loopback_ok: bool| {
+        crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            wall_s,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: wall_s,
+                all_passed: mac_loopback_ok,
+                mac_loopback_ok,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap()
+    };
+
+    // 1. Fresh v6 ledger with fresh verified balance but no C1 gates yet.
+    w.record_colab_check_for_profile("per", &check(T0 + 10, Some('a'), Some(1_400_000)))
+        .unwrap();
+    let initial = read_at(&w, T0 + 10, true);
+    assert_eq!(initial.admission_state, AdmissionBannerState::Blocked);
+    assert_eq!(
+        initial.admission_reason,
+        "Calibration required (run C1 to unlock launches)."
+    );
+    assert_eq!(initial.colab_socket_evidence, SocketEvidenceState::Unknown);
+
+    // 2. Trusted v6 G1/G4/G11 PASS + calibrated allocatable L4 -> Allow + Pass socket evidence.
+    let g4_summary =
+        "12 listening socket(s), loopback + allowlisted Colab sockets only: tcp6:[::]:8080";
+    for (gate_id, hw, img, summary, exp) in [
+        ("G1", Some(L4), None, "teardown in 2s", Some(T0 + 30 * 86_400)),
+        ("G4", Some(L4), Some("2026.10"), g4_summary, Some(T0 + 3_600)),
+        ("G11", Some(L4), None, "3140 mCU/h", Some(T0 + 100)),
+    ] {
+        w.record_gate_evidence_v6(&GateEvidenceRecord {
+            profile_id: "per",
+            gate_id,
+            status: GateStatus::Pass,
+            tail_s_unlocked: None,
+            evidence_summary: summary,
+            detail: "trusted v6 gate",
+            verified_wall_s: T0 + 10,
+            verified_subject_id: &alice,
+            hardware_key: hw,
+            image_version: img,
+            policy_rev: GATE_POLICY_REV,
+            expires_wall_s: exp,
+            evidence_hash: "sha256-hash",
+            source: TrustedGateSource::CalibrationExecutor,
+        })
+        .unwrap();
+    }
+    let key = HardwareSpecKey::from_accelerator(Accelerator::L4Ada);
+    let entry = HardwareCatalogEntry::new(key, true, Some((MilliCu(3_140), T0 + 10)), Some(23_034));
+    w.upsert_hardware_catalog(&entry, T0 + 10).unwrap();
+
+    let ready = read_at(&w, T0 + 10, true);
+    assert_eq!(ready.admission_state, AdmissionBannerState::Allow);
+    assert_eq!(
+        ready.admission_reason,
+        "Interactive launches ready on PER (L4 3.140 CU/h)."
+    );
+    assert_eq!(ready.colab_socket_evidence, SocketEvidenceState::Pass);
+    assert_eq!(ready.colab_socket_detail, g4_summary);
+
+    // 3. G11 expired -> Blocked (Calibration required...).
+    w.record_colab_check_for_profile("per", &check(T0 + 100, Some('a'), Some(1_400_000)))
+        .unwrap();
+    let g11_expired = read_at(&w, T0 + 100, true);
+    assert_eq!(g11_expired.admission_state, AdmissionBannerState::Blocked);
+    assert_eq!(
+        g11_expired.admission_reason,
+        "Calibration required (run C1 to unlock launches)."
+    );
+    assert_eq!(g11_expired.colab_socket_evidence, SocketEvidenceState::Pass);
+
+    // 4. G4 expired -> SocketEvidenceState::Stale.
+    w.record_colab_check_for_profile("per", &check(T0 + 3_600, Some('a'), Some(1_400_000)))
+        .unwrap();
+    let g4_expired = read_at(&w, T0 + 3_600, true);
+    assert_eq!(g4_expired.colab_socket_evidence, SocketEvidenceState::Stale);
+
+    // 5. Newer G4 FAIL -> Violation + Blocked.
+    w.record_gate_evidence_v6(&GateEvidenceRecord {
+        profile_id: "per",
+        gate_id: "G4",
+        status: GateStatus::Fail,
+        tail_s_unlocked: None,
+        evidence_summary: "unexpected listener tcp:0.0.0.0:22",
+        detail: "trusted v6 gate",
+        verified_wall_s: T0 + 3_610,
+        verified_subject_id: &alice,
+        hardware_key: Some(L4),
+        image_version: Some("2026.10"),
+        policy_rev: GATE_POLICY_REV,
+        expires_wall_s: Some(T0 + 7_200),
+        evidence_hash: "sha256-hash-fail",
+        source: TrustedGateSource::CalibrationExecutor,
+    })
+    .unwrap();
+    w.record_colab_check_for_profile("per", &check(T0 + 3_610, Some('a'), Some(1_400_000)))
+        .unwrap();
+    let g4_fail = read_at(&w, T0 + 3_610, true);
+    assert_eq!(g4_fail.colab_socket_evidence, SocketEvidenceState::Violation);
+    assert_eq!(g4_fail.admission_state, AdmissionBannerState::Blocked);
+    assert_eq!(
+        g4_fail.admission_reason,
+        "Colab socket violation (G4 FAIL)."
+    );
+
+    // 6. mac_loopback_ok == false takes priority over G4 FAIL.
+    let loopback_fail = read_at(&w, T0 + 3_610, false);
+    assert_eq!(loopback_fail.admission_state, AdmissionBannerState::Blocked);
+    assert_eq!(loopback_fail.admission_reason, "Mac loopback check failed.");
+
+    // 7. reconciliation_pending == 1 takes highest priority.
+    w.raw_connection()
+        .execute("UPDATE ledger_state SET reconciliation_pending = 1 WHERE id = 1", [])
+        .unwrap();
+    let recon = read_at(&w, T0 + 3_610, false);
+    assert_eq!(recon.admission_state, AdmissionBannerState::Blocked);
+    assert_eq!(recon.admission_reason, "Reconciliation pending.");
+}
+
 // ---------------------------------------------------------------------------
 // Hardening: lane parity, immutability, send deadlines, nonces and account gates
 // ---------------------------------------------------------------------------

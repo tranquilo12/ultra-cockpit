@@ -549,9 +549,24 @@ public enum SafetyEngine {
             } else {
                 acctAge = ""
             }
+            let acctReady = acctCur != nil
+                && admission.state == .allow
+                && acct.g1Passed
+                && acct.g11Passed
+                && !acct.reconciliationPending
+                && acct.duplicateOfProfileId == nil
+            let badge: String
+            let tone: SemanticTone
+            if let cur = acctCur {
+                badge = cur.rateMcuH > 0 ? "ACTIVE" : (acctReady ? "READY" : "MONITOR")
+                tone = cur.rateMcuH > 0 ? .active : .neutral
+            } else {
+                badge = "MONITOR"
+                tone = .warning
+            }
             return HudHeaderStatus(
-                badge: "MONITOR",
-                tone: acctCur != nil ? .neutral : .warning,
+                badge: badge,
+                tone: tone,
                 outlinedDot: acctCur == nil,
                 headlineMeta: laneMeta,
                 subline: acctMonitor.connection(at: nowWallS, connected: true),
@@ -567,23 +582,26 @@ public enum SafetyEngine {
             let anyFresh = !freshReadings.isEmpty
             let totalLiveRate = freshReadings.reduce(Int64(0)) { $0 + $1.rateMcuH }
             let headerTone: SemanticTone = anyFresh ? (totalLiveRate > 0 ? .active : .neutral) : .warning
+            let badge = !anyFresh ? "MONITOR" : (totalLiveRate > 0 ? "ACTIVE" : (admission.state == .allow ? "READY" : "MONITOR"))
             return HudHeaderStatus(
-                badge: "MONITOR",
+                badge: badge,
                 tone: headerTone,
                 outlinedDot: !anyFresh,
                 headlineMeta: laneMeta,
-                subline: snap.admissionReason,
+                subline: admission.reason,
                 syncFreshnessLabel: freshness
             )
         }
 
         if let monitor {
+            let badge = current == nil ? "MONITOR" : (current!.rateMcuH > 0 ? "ACTIVE" : (admission.state == .allow ? "READY" : "MONITOR"))
+            let tone: SemanticTone = current == nil ? .warning : (current!.rateMcuH > 0 ? .active : .neutral)
             return HudHeaderStatus(
-                badge: "MONITOR",
-                tone: current != nil ? .neutral : .warning,
+                badge: badge,
+                tone: tone,
                 outlinedDot: current == nil,
                 headlineMeta: laneMeta,
-                subline: snap.admissionReason,
+                subline: admission.reason,
                 syncFreshnessLabel: monitor.history.isEmpty ? "" : CockpitFormatters.ageShort(admission.effectiveLedgerAgeS)
             )
         }
