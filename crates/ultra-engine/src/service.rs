@@ -1,15 +1,18 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use thiserror::Error;
 use ultra_contract::{
-    AccountProfileView, CockpitSnapshot, DEFAULT_PROFILE_ID, DoctorReport, GateStatus, KillOutcome,
+    AccountAgyStatusView, AccountProfileView, CockpitSnapshot, DEFAULT_PROFILE_ID, DoctorReport,
+    GateStatus, KillOutcome,
 };
 use ultra_domain::{
     Accelerator, AdmissionDecision, AdmissionPolicy, BenchReceipt, LeaseState, MicroUsd, MilliCu,
     Seconds,
 };
 use ultra_store::{
-    InMemoryTelemetry, LedgerWriter, OutboxStatus, PendingOutboxItem, StoreError,
+    AgyAttributionOutcome, InMemoryTelemetry, LedgerWriter, OutboxStatus, PendingOutboxItem,
+    StoreError,
     snapshot::{read_snapshot_from_conn, read_snapshot_with_in_memory_telemetry},
 };
 use uuid::Uuid;
@@ -132,6 +135,47 @@ impl CockpitEngine {
         Ok(self
             .writer
             .upsert_active_agy_quota(observed_wall_s, ok, payload_json)?)
+    }
+
+    pub fn upsert_agy_quota_with_identity(
+        &mut self,
+        observed_email_hash: Option<&str>,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+    ) -> Result<AgyAttributionOutcome, EngineError> {
+        Ok(self.writer.upsert_agy_quota_with_identity(
+            observed_email_hash,
+            observed_wall_s,
+            ok,
+            payload_json,
+        )?)
+    }
+
+    pub fn update_account_email_hash(
+        &mut self,
+        profile_id: &str,
+        email_hash: &str,
+    ) -> Result<(), EngineError> {
+        Ok(self
+            .writer
+            .update_account_email_hash(profile_id, email_hash)?)
+    }
+
+    pub fn check_agy_account_match(
+        &self,
+        profile_id: &str,
+        observed_email_hash: &str,
+    ) -> Result<Result<(), String>, EngineError> {
+        Ok(self
+            .writer
+            .check_agy_account_match(profile_id, observed_email_hash)?)
+    }
+
+    pub fn read_account_agy_cache(
+        &self,
+    ) -> Result<(Option<String>, HashMap<String, AccountAgyStatusView>), EngineError> {
+        Ok(self.writer.read_account_agy_cache()?)
     }
 
     pub fn upsert_account_telemetry(

@@ -391,6 +391,7 @@ pub(crate) async fn record_account_read(
     let failure = check.issue;
     let reconcile = read.ok().map(|read| ProfileReconcile {
         verified_subject_id: read.verified_subject_id,
+        verified_email_hash: read.verified_email_hash,
         specs: read
             .runtime_specs
             .ok()

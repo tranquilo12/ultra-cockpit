@@ -612,7 +612,7 @@ struct PopoverView: View {
                         HairlineButton(
                             title: "Set active",
                             isDisabled: store.isBusyAction,
-                            help: "Tag \(acct.profile.alias) as the active signed-in agy CLI account"
+                            help: "Verify and tag \(acct.profile.alias) as the active signed-in agy CLI account"
                         ) {
                             store.setActiveAgyAccount(profileId: acct.profile.profileId)
                         }
@@ -686,7 +686,7 @@ struct PopoverView: View {
                     }
                 }
             } else if isInactiveSingle {
-                Text("No cached snapshot yet — sign into agy with this account, then select Set active.")
+                Text("No cached snapshot yet — sign into agy with this account, then sync or select Set active.")
                     .font(.system(size: 11))
                     .foregroundStyle(HudInk.muted(colorScheme))
                     .lineLimit(2)

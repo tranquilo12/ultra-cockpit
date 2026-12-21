@@ -4,7 +4,7 @@ use std::future::Future;
 
 use reqwest::{Client, header};
 
-use crate::auth::{VerifiedSession, fetch_subject_id};
+use crate::auth::{VerifiedSession, fetch_identity, fetch_subject_id};
 use crate::config::{EndpointConfig, join};
 use crate::error::ProviderError;
 use crate::http::{CLIENT_AGENT, build_client, public_request, send};
@@ -60,10 +60,13 @@ impl ColabObserver {
         &self,
         session: &VerifiedSession,
     ) -> Result<AccountCheck, ProviderError> {
-        let subject = self.verified_subject_id(session).await?;
-        if subject != session.verified_subject_id() {
+        let identity = fetch_identity(&self.http, &self.config, session.access_token()).await?;
+        if identity.verified_subject_id != session.verified_subject_id() {
             return Err(ProviderError::SubjectMismatch);
         }
+        let verified_email_hash = identity
+            .verified_email_hash
+            .or_else(|| session.verified_email_hash().map(str::to_string));
         let (usage, subscription, runtime_specs, runtime_inventory) = tokio::join!(
             self.usage(session),
             self.subscription(session),
@@ -76,7 +79,8 @@ impl ColabObserver {
             tracing::warn!(%error, "runtime inventory is incomplete");
         }
         Ok(AccountCheck {
-            verified_subject_id: subject,
+            verified_subject_id: identity.verified_subject_id,
+            verified_email_hash,
             usage,
             subscription,
             runtime_specs,

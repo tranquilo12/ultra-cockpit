@@ -187,7 +187,8 @@ def observe(session, checkpoint=None):
     timings = {}
     reader = ReadSession(session)
     try:
-        sub = reader.get(IDENTITY)["sub"]
+        userinfo = reader.get(IDENTITY)
+        sub = userinfo["sub"]
         if not isinstance(sub, str) or not sub or len(sub) > 255:
             raise ValueError()
     except Exception as exc:
@@ -195,11 +196,29 @@ def observe(session, checkpoint=None):
         return {"stage": "identity", "issue": "identity" if issue == "invalid_reading" else issue,
                 "timings_ms": {"identity": int((time.monotonic() - started) * 1000)}}
 
+    email_hash = None
+    raw_email = userinfo.get("email")
+    if (
+        userinfo.get("email_verified") is not False
+        and isinstance(raw_email, str)
+    ):
+        norm_email = raw_email.strip().lower()
+        if (
+            0 < len(norm_email) <= 320
+            and not any(ch.isspace() for ch in norm_email)
+            and norm_email.count("@") == 1
+        ):
+            local, domain = norm_email.split("@", 1)
+            if local and "." in domain:
+                email_hash = hashlib.sha256(norm_email.encode()).hexdigest()
+
     timings["identity"] = int((time.monotonic() - started) * 1000)
     usage_start = time.monotonic()
     inventory = {}
     result = {"stage": "usage", "account_id": hashlib.sha256(sub.encode()).hexdigest(),
               "inventory": inventory, "timings_ms": timings}
+    if email_hash is not None:
+        result["email_hash"] = email_hash
     try:
         info = Client(Prod(), reader).get_consumption_user_info()
         balance = info.paid_compute_units_balance

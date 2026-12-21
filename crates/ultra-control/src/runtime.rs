@@ -121,7 +121,10 @@ impl SnapshotBundle {
 /// Typed telemetry update payload so daemon memory never round-trips through JSON strings.
 #[derive(Debug, Clone)]
 pub enum TypedTelemetry {
-    AgyQuota(AgyQuotaView),
+    AgyQuota {
+        view: AgyQuotaView,
+        account_email_hash: Option<String>,
+    },
     GcpBilling(GcpBillingView),
     LocalServices(Vec<LiveServiceProbeView>),
     ColabApi(ColabApiStatusView),
@@ -142,7 +145,7 @@ pub enum TypedTelemetry {
 impl TypedTelemetry {
     fn source_key(&self) -> &str {
         match self {
-            Self::AgyQuota(_) => "agy_quota",
+            Self::AgyQuota { .. } => "agy_quota",
             Self::GcpBilling(_) | Self::AccountGcpBilling { .. } => "gcp_billing",
             Self::LocalServices(_) => "local_services",
             Self::ColabApi(_) | Self::AccountColabApi { .. } => "colab_api",
@@ -160,7 +163,7 @@ impl TypedTelemetry {
 
     fn apply_to_memory(&self, mem: &mut InMemoryTelemetry) {
         match self {
-            Self::AgyQuota(v) => mem.agy_quota = Some(v.clone()),
+            Self::AgyQuota { view, .. } => mem.agy_quota = Some(view.clone()),
             Self::GcpBilling(v) => {
                 mem.gcp_billing = Some(v.clone());
                 mem.account_gcp_billing
@@ -578,6 +581,11 @@ impl DaemonHandle {
                     .insert(acct.profile.profile_id.clone(), agy.clone());
             }
         }
+        if let Ok((active_pid, agy_map)) = engine.read_account_agy_cache() {
+            initial_telemetry.active_agy_profile_id = active_pid;
+            initial_telemetry.account_agy_cache = agy_map;
+            initial_telemetry.account_agy_synced = true;
+        }
         let initial_snap = engine.capture_snapshot_with_telemetry(
             initial_clock.wall_s,
             true,
@@ -638,6 +646,7 @@ impl DaemonHandle {
                 rt.block_on(async move {
                     let mut cached_doctor = initial_doctor;
                     let mut telemetry = initial_telemetry;
+                    let mut last_agy_sample: Option<(i64, bool, String, Option<String>)> = None;
                     let mut staged_msg: Option<ActorMsg> = None;
                     let mut shutdown_reply = None;
 
@@ -743,6 +752,30 @@ impl DaemonHandle {
                                     telemetry.colab_verified = ok;
                                     telemetry.colab_storage_error = !ok;
                                 }
+                                if ok
+                                    && reconcile
+                                        .as_deref()
+                                        .and_then(|r| r.verified_email_hash.as_deref())
+                                        .is_some()
+                                {
+                                    if let Some((obs, agy_ok, ref agy_json, ref agy_hash)) =
+                                        last_agy_sample
+                                    {
+                                        let _ = engine.upsert_agy_quota_with_identity(
+                                            agy_hash.as_deref(),
+                                            obs,
+                                            agy_ok,
+                                            agy_json.as_str(),
+                                        );
+                                    }
+                                    if let Ok((active_pid, agy_map)) =
+                                        engine.read_account_agy_cache()
+                                    {
+                                        telemetry.active_agy_profile_id = active_pid;
+                                        telemetry.account_agy_cache = agy_map;
+                                        telemetry.account_agy_synced = true;
+                                    }
+                                }
                                 publisher.publish(
                                     &mut engine,
                                     now.wall_s,
@@ -790,25 +823,30 @@ impl DaemonHandle {
                                             item.payload_json.as_str(),
                                             item.audit_note.as_deref(),
                                         ));
-                                        if let TypedTelemetry::AgyQuota(ref view) = item.payload
-                                            && let Ok(active_pid) = engine.upsert_active_agy_quota(
+                                        if let TypedTelemetry::AgyQuota {
+                                            ref account_email_hash,
+                                            ..
+                                        } = item.payload
+                                        {
+                                            last_agy_sample = Some((
+                                                item.observed_wall_s,
+                                                item.ok,
+                                                item.payload_json.clone(),
+                                                account_email_hash.clone(),
+                                            ));
+                                            let _ = engine.upsert_agy_quota_with_identity(
+                                                account_email_hash.as_deref(),
                                                 item.observed_wall_s,
                                                 item.ok,
                                                 item.payload_json.as_str(),
-                                            )
-                                        {
-                                            telemetry.active_agy_profile_id =
-                                                Some(active_pid.clone());
-                                            telemetry.account_agy_cache.insert(
-                                                active_pid,
-                                                AccountAgyStatusView {
-                                                    is_active_cli_account: true,
-                                                    observed_wall_s: view
-                                                        .observed_wall_s
-                                                        .or(Some(item.observed_wall_s)),
-                                                    quota: Some(view.clone()),
-                                                },
                                             );
+                                            if let Ok((active_pid, agy_map)) =
+                                                engine.read_account_agy_cache()
+                                            {
+                                                telemetry.active_agy_profile_id = active_pid;
+                                                telemetry.account_agy_cache = agy_map;
+                                                telemetry.account_agy_synced = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2084,6 +2122,50 @@ impl DaemonHandle {
                     payload: IpcPayload::SearchResults(hits),
                 };
             }
+            IpcRequest::SetActiveAgyAccount { profile_id } => {
+                if !crate::collectors::CollectorConfig::from_env().disabled {
+                    let sample = crate::collectors::collect_agy_quota_sample(true).await;
+                    if let Ok(json) = serde_json::to_string(&sample.view) {
+                        let obs = sample.view.observed_wall_s.unwrap_or_else(now_wall_s);
+                        let ok = sample.view.ok;
+                        self.apply_telemetry_typed(
+                            TypedTelemetry::AgyQuota {
+                                view: sample.view.clone(),
+                                account_email_hash: sample.account_email_hash.clone(),
+                            },
+                            obs,
+                            ok,
+                            json,
+                            None,
+                        )
+                        .await;
+                    }
+                    if let Some(ref email_hash) = sample.account_email_hash {
+                        let pid = profile_id.clone();
+                        let hash = email_hash.clone();
+                        let check = self
+                            .ledger_read(move |writer| writer.check_agy_account_match(&pid, &hash))
+                            .await;
+                        match check {
+                            Ok(Ok(())) => {}
+                            Ok(Err(reason)) => {
+                                return error_resp(
+                                    envelope.idempotency_key,
+                                    "agy_account_mismatch",
+                                    &reason,
+                                );
+                            }
+                            Err(err) => {
+                                return error_resp(
+                                    envelope.idempotency_key,
+                                    "active_agy_error",
+                                    &err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             IpcRequest::RunLocalProbes => {
                 // With collectors off, only the read-only host audit runs: no external program.
                 if crate::collectors::CollectorConfig::from_env().disabled {
@@ -2097,12 +2179,13 @@ impl DaemonHandle {
                         payload: IpcPayload::Snapshot(self.latest_snapshot_arc()),
                     };
                 }
-                let (doc_res, g9_res, g10_res, agy_view) = tokio::join!(
+                let (doc_res, g9_res, g10_res, agy_sample) = tokio::join!(
                     tokio::task::spawn_blocking(run_host_doctor),
                     tokio::task::spawn_blocking(probe_g9_zstd),
                     tokio::task::spawn_blocking(probe_g10_sqlite_vec),
-                    crate::collectors::collect_agy_quota(),
+                    crate::collectors::collect_agy_quota_sample(true),
                 );
+                let agy_view = agy_sample.view;
                 if let Ok(doc) = doc_res {
                     self.update_doctor(doc).await;
                 }
@@ -2172,7 +2255,10 @@ impl DaemonHandle {
                     let ok = agy_view.ok;
                     let note = format!("Probe updated Agy quota: {}", agy_view.summary_label);
                     self.apply_telemetry_typed(
-                        TypedTelemetry::AgyQuota(agy_view),
+                        TypedTelemetry::AgyQuota {
+                            view: agy_view,
+                            account_email_hash: agy_sample.account_email_hash,
+                        },
                         obs,
                         ok,
                         json,
@@ -2223,6 +2309,17 @@ impl DaemonHandle {
         self.record_observation(profile_id, check, None)
             .await
             .is_some()
+    }
+
+    pub(crate) async fn record_account_email_hash(
+        &self,
+        profile_id: &str,
+        email_hash: &str,
+    ) -> Result<(), StoreError> {
+        let pid = profile_id.to_string();
+        let hash = email_hash.to_string();
+        self.ledger(move |writer| writer.update_account_email_hash(&pid, &hash))
+            .await
     }
 
     /// Store one account check and what the same read showed, in one transaction. `None` if it
@@ -2831,19 +2928,25 @@ fn handle_envelope(
         IpcRequest::SetActiveAgyAccount { profile_id } => {
             match engine.set_active_agy_account(&profile_id, now_wall_s) {
                 Ok(()) => {
-                    telemetry.active_agy_profile_id = Some(profile_id.clone());
-                    for (pid, st) in &mut telemetry.account_agy_cache {
-                        st.is_active_cli_account = *pid == profile_id;
+                    if let Ok((active_pid, agy_map)) = engine.read_account_agy_cache() {
+                        telemetry.active_agy_profile_id = active_pid;
+                        telemetry.account_agy_cache = agy_map;
+                        telemetry.account_agy_synced = true;
+                    } else {
+                        telemetry.active_agy_profile_id = Some(profile_id.clone());
+                        for (pid, st) in &mut telemetry.account_agy_cache {
+                            st.is_active_cli_account = *pid == profile_id;
+                        }
+                        telemetry
+                            .account_agy_cache
+                            .entry(profile_id)
+                            .and_modify(|st| st.is_active_cli_account = true)
+                            .or_insert(AccountAgyStatusView {
+                                is_active_cli_account: true,
+                                observed_wall_s: None,
+                                quota: None,
+                            });
                     }
-                    telemetry
-                        .account_agy_cache
-                        .entry(profile_id)
-                        .and_modify(|st| st.is_active_cli_account = true)
-                        .or_insert(AccountAgyStatusView {
-                            is_active_cli_account: true,
-                            observed_wall_s: None,
-                            quota: None,
-                        });
                     match engine.capture_snapshot_with_telemetry(
                         now_wall_s,
                         true,

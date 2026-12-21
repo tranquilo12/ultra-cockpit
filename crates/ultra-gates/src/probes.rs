@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use ultra_contract::{AgyQuotaBucketView, AgyQuotaView, GateStatus, LiveServiceProbeView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +361,34 @@ fn probe_cockpit_mcp(checked_wall_s: i64) -> LiveServiceProbeView {
             checked_wall_s,
         },
     }
+}
+
+/// Pure parser for unmodified `agy login --status` output.
+/// Extracts the signed-in email and immediately returns its lowercase SHA-256 hex digest
+/// so plaintext email addresses never enter logs, SQLite, IPC, or snapshots.
+pub fn parse_agy_login_status_email_hash(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(pos) = lower.find("signed in as ") else {
+            continue;
+        };
+        let rest = &trimmed[pos + "signed in as ".len()..];
+        let token = rest
+            .split_whitespace()
+            .next()?
+            .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '(' | '"' | '\'' | '<' | '>'));
+        if token.is_empty() || token.len() > 320 || token.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let (local, domain) = token.split_once('@')?;
+        if local.is_empty() || domain.is_empty() || !domain.contains('.') || domain.contains('@') {
+            continue;
+        }
+        let normalized = token.to_ascii_lowercase();
+        return Some(hex::encode(Sha256::digest(normalized.as_bytes())));
+    }
+    None
 }
 
 /// Pure parser for unmodified `agy usage --json` output.
@@ -741,5 +770,24 @@ mod tests {
 
         let bad = parse_g10_output("garbage");
         assert_eq!(bad.status, GateStatus::Fail);
+    }
+
+    #[test]
+    fn parses_agy_login_status_email_hash_without_exposing_pii() {
+        let expected = hex::encode(Sha256::digest(b"user@example.com"));
+        assert_eq!(
+            parse_agy_login_status_email_hash("Signed in as user@example.com (Google OAuth).\n"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_agy_login_status_email_hash("Signed in as USER@Example.COM.\n"),
+            Some(expected)
+        );
+        assert_eq!(parse_agy_login_status_email_hash("Not signed in.\n"), None);
+        assert_eq!(parse_agy_login_status_email_hash(""), None);
+        assert_eq!(
+            parse_agy_login_status_email_hash("Signed in as invalid-no-at (Google OAuth)."),
+            None
+        );
     }
 }

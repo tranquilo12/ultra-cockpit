@@ -7,8 +7,15 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const AGY_FRESH_TTL: Duration = Duration::from_secs(30);
-static AGY_CACHE: OnceLock<RwLock<Option<(Instant, AgyQuotaView)>>> = OnceLock::new();
+static AGY_CACHE: OnceLock<RwLock<Option<(Instant, AgyQuotaSample)>>> = OnceLock::new();
 static AGY_FLIGHT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Live `agy usage --json` sample paired with the hashed email digest from `agy login --status`.
+#[derive(Debug, Clone)]
+pub struct AgyQuotaSample {
+    pub view: AgyQuotaView,
+    pub account_email_hash: Option<String>,
+}
 
 use serde_json::Value;
 use tokio::process::Command;
@@ -21,7 +28,9 @@ use ultra_contract::{
 };
 use ultra_domain::{LeaseState, MicroUsd, MilliCu};
 use ultra_gates::cached_agy_version;
-use ultra_gates::probes::{parse_agy_usage_json, probe_local_services};
+use ultra_gates::probes::{
+    parse_agy_login_status_email_hash, parse_agy_usage_json, probe_local_services,
+};
 use ultra_gates::run_host_doctor;
 
 use crate::gcp_http::{GcpHttpClient, resolve_gcp_project_fast};
@@ -259,27 +268,36 @@ pub async fn discover_bq_billing_table(project: &str, explicit: Option<&str>) ->
     DEFAULT_BQ_TABLE.to_string()
 }
 
-pub async fn collect_agy_quota() -> AgyQuotaView {
+pub async fn collect_agy_login_email_hash() -> Option<String> {
+    match run_cmd_stdout("agy", &["login", "--status"], Duration::from_secs(6)).await {
+        Ok(raw) => parse_agy_login_status_email_hash(&raw),
+        Err(_) => None,
+    }
+}
+
+pub async fn collect_agy_quota_sample(bypass_cache: bool) -> AgyQuotaSample {
     let cache = AGY_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read()
+    if !bypass_cache
+        && let Ok(guard) = cache.read()
         && let Some((ts, ref cached)) = *guard
         && ts.elapsed() < AGY_FRESH_TTL
-        && cached.ok
+        && cached.view.ok
     {
         let mut fresh = cached.clone();
-        fresh.observed_wall_s = Some(now_wall_s());
+        fresh.view.observed_wall_s = Some(now_wall_s());
         return fresh;
     }
 
     let flight = AGY_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(()));
     let _flight_guard = flight.lock().await;
-    if let Ok(guard) = cache.read()
+    if !bypass_cache
+        && let Ok(guard) = cache.read()
         && let Some((ts, ref cached)) = *guard
         && ts.elapsed() < AGY_FRESH_TTL
-        && cached.ok
+        && cached.view.ok
     {
         let mut fresh = cached.clone();
-        fresh.observed_wall_s = Some(now_wall_s());
+        fresh.view.observed_wall_s = Some(now_wall_s());
         return fresh;
     }
 
@@ -287,27 +305,37 @@ pub async fn collect_agy_quota() -> AgyQuotaView {
     let version = match tokio::task::spawn_blocking(cached_agy_version).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
-            return AgyQuotaView {
-                observed_wall_s: Some(now),
-                cli_version: "unavailable".into(),
-                ok: false,
-                summary_label: "agy CLI unavailable".into(),
-                buckets: Vec::new(),
-                error: Some(e),
+            return AgyQuotaSample {
+                view: AgyQuotaView {
+                    observed_wall_s: Some(now),
+                    cli_version: "unavailable".into(),
+                    ok: false,
+                    summary_label: "agy CLI unavailable".into(),
+                    buckets: Vec::new(),
+                    error: Some(e),
+                },
+                account_email_hash: None,
             };
         }
         Err(e) => {
-            return AgyQuotaView {
-                observed_wall_s: Some(now),
-                cli_version: "unavailable".into(),
-                ok: false,
-                summary_label: "agy CLI unavailable".into(),
-                buckets: Vec::new(),
-                error: Some(e.to_string()),
+            return AgyQuotaSample {
+                view: AgyQuotaView {
+                    observed_wall_s: Some(now),
+                    cli_version: "unavailable".into(),
+                    ok: false,
+                    summary_label: "agy CLI unavailable".into(),
+                    buckets: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+                account_email_hash: None,
             };
         }
     };
-    let view = match run_cmd_stdout("agy", &["usage", "--json"], Duration::from_secs(15)).await {
+    let (usage_res, account_email_hash) = tokio::join!(
+        run_cmd_stdout("agy", &["usage", "--json"], Duration::from_secs(15)),
+        collect_agy_login_email_hash(),
+    );
+    let view = match usage_res {
         Ok(raw) => match parse_agy_usage_json(&raw, &version, now) {
             Ok(view) => view,
             Err(e) => AgyQuotaView {
@@ -328,12 +356,20 @@ pub async fn collect_agy_quota() -> AgyQuotaView {
             error: Some(e),
         },
     };
-    if view.ok
+    let sample = AgyQuotaSample {
+        view,
+        account_email_hash,
+    };
+    if sample.view.ok
         && let Ok(mut guard) = cache.write()
     {
-        *guard = Some((Instant::now(), view.clone()));
+        *guard = Some((Instant::now(), sample.clone()));
     }
-    view
+    sample
+}
+
+pub async fn collect_agy_quota() -> AgyQuotaView {
+    collect_agy_quota_sample(false).await.view
 }
 
 pub async fn collect_gcp_billing(project: &str, table: &str) -> GcpBillingView {
@@ -578,7 +614,12 @@ async fn run_fast_cycle(daemon: &DaemonHandle) {
     }
 }
 
-async fn apply_agy_view(daemon: &DaemonHandle, view: AgyQuotaView, state: &mut SyncLogState) {
+async fn apply_agy_sample(
+    daemon: &DaemonHandle,
+    sample: AgyQuotaSample,
+    state: &mut SyncLogState,
+) {
+    let view = sample.view;
     let now = view.observed_wall_s.unwrap_or_else(now_wall_s);
     let note = if state.agy_ok != Some(view.ok) {
         state.agy_ok = Some(view.ok);
@@ -599,7 +640,16 @@ async fn apply_agy_view(daemon: &DaemonHandle, view: AgyQuotaView, state: &mut S
     let bucket_count = view.buckets.len();
     if let Ok(json) = serde_json::to_string(&view) {
         daemon
-            .apply_telemetry_typed(TypedTelemetry::AgyQuota(view), now, ok, json, note)
+            .apply_telemetry_typed(
+                TypedTelemetry::AgyQuota {
+                    view,
+                    account_email_hash: sample.account_email_hash,
+                },
+                now,
+                ok,
+                json,
+                note,
+            )
             .await;
     }
     if ok && !state.g12_recorded {
@@ -706,15 +756,19 @@ pub(crate) async fn collect_all_accounts(daemon: &DaemonHandle) {
     for profile in profiles {
         set.spawn(async move {
             let pid = profile.profile_id.clone();
-            let check = crate::monitor::collect_for_account(&profile, at).await;
-            (pid, check)
+            let (check, email_hash) =
+                crate::monitor::collect_for_account_with_email(&profile, at).await;
+            (pid, check, email_hash)
         });
     }
     while let Some(res) = set.join_next().await {
-        if let Ok((pid, check)) = res
-            && !daemon.record_colab_for_profile(&pid, check).await
-        {
-            tracing::warn!(profile_id = %pid, "Colab ledger update failed");
+        if let Ok((pid, check, email_hash)) = res {
+            if let Some(ref eh) = email_hash {
+                let _ = daemon.record_account_email_hash(&pid, eh).await;
+            }
+            if !daemon.record_colab_for_profile(&pid, check).await {
+                tracing::warn!(profile_id = %pid, "Colab ledger update failed");
+            }
         }
     }
 }
@@ -737,7 +791,13 @@ pub(crate) async fn collect_single_account(daemon: &DaemonHandle, profile_id: &s
             .inspect_err(|error| tracing::warn!(profile_id, %error, "account check failed"))
             .is_ok();
     }
-    let check = crate::monitor::collect_for_account(&profile, now_wall_s()).await;
+    let (check, email_hash) =
+        crate::monitor::collect_for_account_with_email(&profile, now_wall_s()).await;
+    if let Some(ref eh) = email_hash {
+        let _ = daemon
+            .record_account_email_hash(&profile.profile_id, eh)
+            .await;
+    }
     daemon
         .record_colab_for_profile(&profile.profile_id, check)
         .await
@@ -838,8 +898,8 @@ async fn collect_project_metadata(daemon: &DaemonHandle, project: &str) {
 }
 
 async fn run_agy_cycle(daemon: &DaemonHandle, state: &mut SyncLogState) {
-    let view = collect_agy_quota().await;
-    apply_agy_view(daemon, view, state).await;
+    let sample = collect_agy_quota_sample(false).await;
+    apply_agy_sample(daemon, sample, state).await;
 }
 
 async fn run_billing_cycle(
@@ -863,13 +923,13 @@ async fn run_parallel_full_sync(
 ) {
     let ((), agy_res, bq_res, (), (), ()) = tokio::join!(
         run_fast_cycle(daemon),
-        collect_agy_quota(),
+        collect_agy_quota_sample(true),
         collect_gcp_billing(project, bq_table),
         collect_all_accounts(daemon),
         collect_project_metadata(daemon, project),
         collect_secondary_accounts_gcp(daemon),
     );
-    apply_agy_view(daemon, agy_res, state).await;
+    apply_agy_sample(daemon, agy_res, state).await;
     apply_billing_view(daemon, bq_res, state).await;
     daemon.mark_sync_completed();
 }
@@ -921,8 +981,8 @@ pub async fn run_telemetry_loop(
                         tbl
                     },
                     async {
-                        let agy = collect_agy_quota().await;
-                        apply_agy_view(&daemon, agy, &mut log_state).await;
+                        let agy = collect_agy_quota_sample(true).await;
+                        apply_agy_sample(&daemon, agy, &mut log_state).await;
                     },
                     collect_all_accounts(&daemon),
                     collect_project_metadata(&daemon, &project),

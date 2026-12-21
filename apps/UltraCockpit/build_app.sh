@@ -155,7 +155,7 @@ release_schema_version() {
     version="$(tr -d '[:space:]' <"$release/schema_version")"
   else
     version="$(LC_ALL=C grep -a -o -E \
-      '000[0-9]_(initial|live_telemetry|frontier_indexes|colab_monitor|multi_account|runtime_control)' \
+      '000[0-9]_(initial|live_telemetry|frontier_indexes|colab_monitor|multi_account|runtime_control|agy_account_identity)' \
       "$release/ultra-daemon" | cut -c1-4 | sort -u | tail -n 1 | sed 's/^0*//')" || version=""
   fi
   [[ "$version" =~ ^[0-9]+$ ]] || die "cannot tell the schema version of release: $release"

@@ -5,7 +5,7 @@ use ultra_domain::verified_rev21_plan;
 use crate::{LedgerKind, StoreError, append_audit_event};
 
 /// Highest schema version that this build can read and write.
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub struct Migration {
     pub version: i64,
@@ -43,6 +43,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "0006_runtime_control",
         sql: include_str!("../migrations/0006_runtime_control.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "0007_agy_account_identity",
+        sql: include_str!("../migrations/0007_agy_account_identity.sql"),
     },
 ];
 

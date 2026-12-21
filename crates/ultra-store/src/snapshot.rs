@@ -45,6 +45,7 @@ pub struct InMemoryTelemetry {
     pub account_colab_api: HashMap<String, ColabApiStatusView>,
     pub active_agy_profile_id: Option<String>,
     pub account_agy_cache: HashMap<String, AccountAgyStatusView>,
+    pub account_agy_synced: bool,
 }
 
 /// Short-transaction read-only snapshot reader for `cockpit.db`.
@@ -534,48 +535,22 @@ pub fn read_snapshot_with_in_memory_telemetry(
         for (pid, api_view) in &mem.account_colab_api {
             account_api_map.insert(pid.clone(), api_view.clone());
         }
-        for (pid, agy_status) in &mem.account_agy_cache {
-            account_agy_map.insert(pid.clone(), agy_status.clone());
-        }
-        if let Some(ref active_pid) = mem.active_agy_profile_id {
-            for (pid, st) in &mut account_agy_map {
-                st.is_active_cli_account = pid == active_pid;
+        if mem.account_agy_synced {
+            account_agy_map = mem.account_agy_cache.clone();
+        } else {
+            for (pid, agy_status) in &mem.account_agy_cache {
+                account_agy_map.insert(pid.clone(), agy_status.clone());
             }
-            if let Some(ref live_q) = agy_quota {
-                account_agy_map.insert(
-                    active_pid.clone(),
-                    AccountAgyStatusView {
-                        is_active_cli_account: true,
-                        observed_wall_s: live_q.observed_wall_s,
-                        quota: Some(live_q.clone()),
-                    },
-                );
+            if let Some(ref active_pid) = mem.active_agy_profile_id {
+                for (pid, st) in &mut account_agy_map {
+                    st.is_active_cli_account = pid == active_pid;
+                }
             }
         }
     }
 
-    // Ensure the active agy account reflects live agy_quota if present in memory/cache.
-    if let Some(ref live_q) = agy_quota {
-        let active_pid = account_agy_map
-            .iter()
-            .find(|(_, v)| v.is_active_cli_account)
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-        let entry = account_agy_map
-            .entry(active_pid)
-            .or_insert(AccountAgyStatusView {
-                is_active_cli_account: true,
-                observed_wall_s: live_q.observed_wall_s,
-                quota: None,
-            });
-        if entry.quota.is_none()
-            || live_q.observed_wall_s.unwrap_or(0) >= entry.observed_wall_s.unwrap_or(0)
-        {
-            entry.is_active_cli_account = true;
-            entry.observed_wall_s = live_q.observed_wall_s;
-            entry.quota = Some(live_q.clone());
-        }
-    }
+    // Never fall back to DEFAULT_PROFILE_ID when no profile is verified active in `account_agy_cache`:
+    // an unattributed or other-account agy CLI session must not contaminate Personal (per).
 
     // Build per-account snapshots + duplicate-subject guard + fleet rollups.
     let mut accounts: Vec<AccountSnapshotView> = Vec::with_capacity(profiles.len());

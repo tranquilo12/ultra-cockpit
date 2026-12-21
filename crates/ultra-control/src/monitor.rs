@@ -18,6 +18,8 @@ struct Probe {
     stage: ColabStage,
     issue: Option<ColabIssue>,
     account_id: Option<String>,
+    #[serde(default)]
+    email_hash: Option<String>,
     usage: Option<String>,
     usage_raw: Option<UsageRaw>,
     timings_ms: Option<BTreeMap<String, u64>>,
@@ -50,25 +52,33 @@ fn failure(
     }
 }
 
-fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
-    let invalid = || failure(auth, at, ColabStage::Cli, ColabIssue::InvalidReading);
+fn valid_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn decode_with_email(auth: ColabAuth, at: i64, bytes: &[u8]) -> (ColabCheck, Option<String>) {
+    let invalid = || (failure(auth, at, ColabStage::Cli, ColabIssue::InvalidReading), None);
     let Ok(probe) = serde_json::from_slice::<Probe>(bytes) else {
         return invalid();
     };
     let Some(id) = probe.account_id else {
-        return failure(
-            auth,
-            at,
-            probe.stage,
-            probe.issue.unwrap_or(ColabIssue::Identity),
+        return (
+            failure(
+                auth,
+                at,
+                probe.stage,
+                probe.issue.unwrap_or(ColabIssue::Identity),
+            ),
+            None,
         );
     };
-    if id.len() != 64
-        || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || probe.stage != ColabStage::Usage
-    {
+    if !valid_hex64(&id) || probe.stage != ColabStage::Usage {
         return invalid();
     }
+    let email_hash = probe
+        .email_hash
+        .map(|h| h.to_ascii_lowercase())
+        .filter(|h| valid_hex64(h));
     if let Some(timings) = &probe.timings_ms {
         tracing::debug!(
             refresh = ?timings.get("refresh"), identity = ?timings.get("identity"),
@@ -98,7 +108,7 @@ fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
         rate_mcu_h: r.rate_mcu_h,
         active_assignments: r.active_assignments,
     });
-    ColabCheck {
+    let check = ColabCheck {
         checked_wall_s: at,
         auth,
         account_id: Some(id),
@@ -108,7 +118,13 @@ fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
             .then_some(probe.issue.unwrap_or(ColabIssue::InvalidReading)),
         reading,
         inventory: probe.inventory,
-    }
+    };
+    (check, email_hash)
+}
+
+#[cfg(test)]
+fn decode(auth: ColabAuth, at: i64, bytes: &[u8]) -> ColabCheck {
+    decode_with_email(auth, at, bytes).0
 }
 
 pub(crate) async fn collect(at: i64) -> ColabCheck {
@@ -131,17 +147,27 @@ pub(crate) async fn collect(at: i64) -> ColabCheck {
 }
 
 pub(crate) async fn collect_for_account(profile: &AccountProfileView, at: i64) -> ColabCheck {
+    collect_for_account_with_email(profile, at).await.0
+}
+
+pub(crate) async fn collect_for_account_with_email(
+    profile: &AccountProfileView,
+    at: i64,
+) -> (ColabCheck, Option<String>) {
     let auth = if profile.profile_id == DEFAULT_PROFILE_ID {
         match std::env::var("ULTRA_COLAB_AUTH").as_deref() {
             Ok("adc") => ColabAuth::Adc,
             Ok("oauth") => ColabAuth::Oauth,
             Err(std::env::VarError::NotPresent) => profile.colab_auth,
             _ => {
-                return failure(
-                    ColabAuth::Invalid,
-                    at,
-                    ColabStage::Credentials,
-                    ColabIssue::Configuration,
+                return (
+                    failure(
+                        ColabAuth::Invalid,
+                        at,
+                        ColabStage::Credentials,
+                        ColabIssue::Configuration,
+                    ),
+                    None,
                 );
             }
         }
@@ -149,14 +175,17 @@ pub(crate) async fn collect_for_account(profile: &AccountProfileView, at: i64) -
         profile.colab_auth
     };
     if auth == ColabAuth::Invalid {
-        return failure(
-            ColabAuth::Invalid,
-            at,
-            ColabStage::Credentials,
-            ColabIssue::Configuration,
+        return (
+            failure(
+                ColabAuth::Invalid,
+                at,
+                ColabStage::Credentials,
+                ColabIssue::Configuration,
+            ),
+            None,
         );
     }
-    let fail = |issue| failure(auth, at, ColabStage::Cli, issue);
+    let fail = |issue| (failure(auth, at, ColabStage::Cli, issue), None);
     let Some(cli) = resolve_colab_bin() else {
         return fail(ColabIssue::CliMissing);
     };
@@ -220,12 +249,22 @@ pub(crate) async fn collect_for_account(profile: &AccountProfileView, at: i64) -
             cmd.env("GOOGLE_APPLICATION_CREDENTIALS", path);
         }
     }
-    run_helper(cmd, auth, at, Duration::from_secs(18)).await
+    run_helper_with_email(cmd, auth, at, Duration::from_secs(18)).await
 }
 
-async fn run_helper(mut cmd: Command, auth: ColabAuth, at: i64, limit: Duration) -> ColabCheck {
+#[cfg(test)]
+async fn run_helper(cmd: Command, auth: ColabAuth, at: i64, limit: Duration) -> ColabCheck {
+    run_helper_with_email(cmd, auth, at, limit).await.0
+}
+
+async fn run_helper_with_email(
+    mut cmd: Command,
+    auth: ColabAuth,
+    at: i64,
+    limit: Duration,
+) -> (ColabCheck, Option<String>) {
     const FRAME_LIMIT: usize = 65_536;
-    let fail = |issue| failure(auth, at, ColabStage::Cli, issue);
+    let fail = |issue| (failure(auth, at, ColabStage::Cli, issue), None);
     let Ok(mut child) = cmd.stdout(Stdio::piped()).kill_on_drop(true).spawn() else {
         return fail(ColabIssue::CliUnsupported);
     };
@@ -260,11 +299,11 @@ async fn run_helper(mut cmd: Command, auth: ColabAuth, at: i64, limit: Duration)
     if frame.len() > FRAME_LIMIT {
         return fail(ColabIssue::InvalidReading);
     }
-    let check = decode(auth, at, frame);
+    let (check, email_hash) = decode_with_email(auth, at, frame);
     if timed_out && check.reading.is_none() {
         fail(ColabIssue::Timeout)
     } else {
-        check
+        (check, email_hash)
     }
 }
 

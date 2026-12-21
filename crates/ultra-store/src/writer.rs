@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use ultra_contract::{AccountProfileView, DEFAULT_PROFILE_ID, GateStatus, KillOutcome};
+use ultra_contract::{
+    AccountAgyStatusView, AccountProfileView, AgyQuotaView, DEFAULT_PROFILE_ID, GateStatus,
+    KillOutcome,
+};
 use ultra_domain::{
     Accelerator, AdmissionInput, AdmissionPolicy, BenchReceipt, DataTier, HardwareSpecKey,
     LeaseState, MicroUsd, MilliCu, Provenance, Seconds, TaintLabel, admission::ActiveLeaseSummary,
@@ -15,6 +19,21 @@ use crate::{
     migrations::{migrate, stored_ledger_kind},
     monitor::{auth_key, parse_auth_key},
 };
+
+/// Result of attributing a live `agy usage --json` sample to an enrolled profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyAttributionOutcome {
+    /// Attributed to this profile (matched by verified email digest or explicit active tag).
+    Matched {
+        profile_id: String,
+        auto_switched: bool,
+    },
+    /// Signed-in email digest is known, but one or more enabled accounts have not yet recorded
+    /// their verified email digest. Fail closed until account identity checks complete.
+    AwaitingAccountIdentity,
+    /// Signed-in email digest does not match any enrolled account's verified email digest.
+    UnmatchedAccount,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
@@ -451,6 +470,302 @@ impl LedgerWriter {
         Ok(())
     }
 
+    /// Persist a verified lowercase SHA-256 email digest for an account profile and purge any
+    /// contradictory `account_agy_cache` row belonging to a different email digest.
+    pub fn update_account_email_hash(
+        &mut self,
+        profile_id: &str,
+        email_hash: &str,
+    ) -> Result<(), StoreError> {
+        if email_hash.len() != 64
+            || !email_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(StoreError::Domain(
+                "verified email hash must be 64 lowercase hex characters".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE accounts SET verified_email_hash = ?1 WHERE profile_id = ?2",
+            params![email_hash, profile_id],
+        )?;
+        tx.execute(
+            "UPDATE account_agy_cache
+             SET is_active_cli_account = 0,
+                 observed_wall_s = 0,
+                 ok = 0,
+                 payload_json = '',
+                 verified_email_hash = NULL
+             WHERE profile_id = ?1
+               AND verified_email_hash IS NOT NULL
+               AND verified_email_hash <> ?2",
+            params![profile_id, email_hash],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Verify that a requested `SetActiveAgyAccount` target matches the live signed-in `agy`
+    /// CLI email digest (when account email digests are known). Returns `Ok(Err(reason))` on
+    /// a confirmed mismatch so callers can refuse cross-account contamination cleanly.
+    pub fn check_agy_account_match(
+        &self,
+        profile_id: &str,
+        observed_email_hash: &str,
+    ) -> Result<Result<(), String>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT profile_id, alias, short_code, enabled, verified_email_hash
+             FROM accounts
+             ORDER BY display_order ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut target: Option<(String, String, Option<String>)> = None;
+        let mut actual_owner: Option<(String, String, String)> = None;
+        for row in rows {
+            let (pid, alias, short_code, enabled, email_hash) = row?;
+            if pid == profile_id {
+                target = Some((alias.clone(), short_code.clone(), email_hash.clone()));
+            }
+            if enabled && email_hash.as_deref() == Some(observed_email_hash) {
+                actual_owner = Some((pid, alias, short_code));
+            }
+        }
+        let Some((target_alias, _target_short, target_hash)) = target else {
+            return Err(StoreError::Domain(format!(
+                "Unknown account profile: {profile_id}"
+            )));
+        };
+        if let Some((owner_pid, owner_alias, owner_short)) = actual_owner {
+            if owner_pid != profile_id {
+                return Ok(Err(format!(
+                    "agy CLI is currently signed into {owner_alias} ({owner_short}), not {target_alias}. Sign into {target_alias} with `agy logout && agy login` first."
+                )));
+            }
+            return Ok(Ok(()));
+        }
+        if let Some(expected) = target_hash
+            && expected != observed_email_hash
+        {
+            return Ok(Err(format!(
+                "agy CLI is signed into a different Google account than {target_alias}. Sign into {target_alias} with `agy logout && agy login` first."
+            )));
+        }
+        Ok(Ok(()))
+    }
+
+    /// Attribute and store a live `agy usage --json` reading using the verified `agy login --status`
+    /// email digest when available, preventing cross-account contamination while preserving authentic
+    /// cached inactive snapshots (Decision 3A).
+    pub fn upsert_agy_quota_with_identity(
+        &mut self,
+        observed_email_hash: Option<&str>,
+        observed_wall_s: i64,
+        ok: bool,
+        payload_json: &str,
+    ) -> Result<AgyAttributionOutcome, StoreError> {
+        if let Some(hash) = observed_email_hash
+            && (hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(StoreError::Domain(
+                "observed agy email hash must be 64 lowercase hex characters".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let enabled_accounts: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT profile_id, verified_email_hash
+                 FROM accounts
+                 WHERE enabled = 1
+                 ORDER BY display_order ASC, profile_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let prev_active: Option<String> = tx
+            .query_row(
+                "SELECT profile_id FROM account_agy_cache WHERE is_active_cli_account = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(hash) = observed_email_hash {
+            if let Some((target_pid, _)) = enabled_accounts
+                .iter()
+                .find(|(_, email_h)| email_h.as_deref() == Some(hash))
+            {
+                let auto_switched = prev_active.as_deref() != Some(target_pid.as_str());
+                tx.execute(
+                    "UPDATE account_agy_cache
+                     SET is_active_cli_account = 0
+                     WHERE is_active_cli_account = 1 AND profile_id <> ?1",
+                    params![target_pid],
+                )?;
+                // Clean out any contaminated/unverified row on other profiles that held this
+                // email's quota or lacked an identity digest, while preserving authentic cached
+                // snapshots belonging to each other account's own verified email digest.
+                tx.execute(
+                    "UPDATE account_agy_cache
+                     SET observed_wall_s = 0,
+                         ok = 0,
+                         payload_json = '',
+                         verified_email_hash = NULL
+                     WHERE profile_id <> ?1
+                       AND (verified_email_hash IS NULL OR verified_email_hash = ?2)",
+                    params![target_pid, hash],
+                )?;
+                tx.execute(
+                    "INSERT INTO account_agy_cache(
+                        profile_id, is_active_cli_account, observed_wall_s, ok, payload_json, verified_email_hash
+                     ) VALUES (?1, 1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(profile_id) DO UPDATE SET
+                        is_active_cli_account = 1,
+                        observed_wall_s = excluded.observed_wall_s,
+                        ok = excluded.ok,
+                        payload_json = excluded.payload_json,
+                        verified_email_hash = excluded.verified_email_hash",
+                    params![
+                        target_pid,
+                        observed_wall_s.max(0),
+                        i64::from(ok),
+                        payload_json,
+                        hash
+                    ],
+                )?;
+                if auto_switched {
+                    append_audit_event(
+                        &tx,
+                        observed_wall_s.max(0),
+                        "INFO",
+                        &format!(
+                            "Active agy CLI account auto-matched to {target_pid} via verified email digest"
+                        ),
+                    )?;
+                }
+                tx.commit()?;
+                return Ok(AgyAttributionOutcome::Matched {
+                    profile_id: target_pid.clone(),
+                    auto_switched,
+                });
+            }
+
+            // Fail closed: observed email does not match any currently verified account.
+            // Never attribute this quota to another account.
+            tx.execute(
+                "UPDATE account_agy_cache SET is_active_cli_account = 0 WHERE is_active_cli_account = 1",
+                [],
+            )?;
+            let awaiting = enabled_accounts
+                .iter()
+                .any(|(_, email_h)| email_h.is_none());
+            tx.commit()?;
+            return Ok(if awaiting {
+                AgyAttributionOutcome::AwaitingAccountIdentity
+            } else {
+                AgyAttributionOutcome::UnmatchedAccount
+            });
+        }
+
+        // No email digest available (e.g., offline tests, ADC, or agy without login status email).
+        let target_pid = if let Some(active) = prev_active {
+            active
+        } else if enabled_accounts.len() <= 1 {
+            enabled_accounts
+                .first()
+                .map(|(pid, _)| pid.clone())
+                .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string())
+        } else {
+            tx.commit()?;
+            return Ok(AgyAttributionOutcome::AwaitingAccountIdentity);
+        };
+        tx.execute(
+            "UPDATE account_agy_cache
+             SET is_active_cli_account = 0
+             WHERE is_active_cli_account = 1 AND profile_id <> ?1",
+            params![&target_pid],
+        )?;
+        tx.execute(
+            "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                 is_active_cli_account = 1,
+                 observed_wall_s = excluded.observed_wall_s,
+                 ok = excluded.ok,
+                 payload_json = excluded.payload_json",
+            params![&target_pid, observed_wall_s.max(0), i64::from(ok), payload_json],
+        )?;
+        tx.commit()?;
+        Ok(AgyAttributionOutcome::Matched {
+            profile_id: target_pid,
+            auto_switched: false,
+        })
+    }
+
+    /// Read the authoritative per-account `account_agy_cache` rows into memory.
+    pub fn read_account_agy_cache(
+        &self,
+    ) -> Result<(Option<String>, HashMap<String, AccountAgyStatusView>), StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT profile_id, is_active_cli_account, observed_wall_s, payload_json
+             FROM account_agy_cache",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut active_pid: Option<String> = None;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (pid, active, obs, payload) = row?;
+            if active {
+                active_pid = Some(pid.clone());
+            }
+            let parsed = if payload.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<AgyQuotaView>(&payload).ok()
+            };
+            let effective_obs = parsed
+                .as_ref()
+                .and_then(|q| q.observed_wall_s)
+                .or(if obs > 0 { Some(obs) } else { None });
+            map.insert(
+                pid,
+                AccountAgyStatusView {
+                    is_active_cli_account: active,
+                    observed_wall_s: effective_obs,
+                    quota: parsed,
+                },
+            );
+        }
+        Ok((active_pid, map))
+    }
+
     /// Update the active `agy` account's live quota cache row, leaving inactive cached snapshots untouched.
     pub fn upsert_active_agy_quota(
         &mut self,
@@ -470,9 +785,16 @@ impl LedgerWriter {
             .optional()?
             .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
         tx.execute(
+            "UPDATE account_agy_cache
+             SET is_active_cli_account = 0
+             WHERE is_active_cli_account = 1 AND profile_id <> ?1",
+            params![&active_id],
+        )?;
+        tx.execute(
             "INSERT INTO account_agy_cache(profile_id, is_active_cli_account, observed_wall_s, ok, payload_json)
              VALUES (?1, 1, ?2, ?3, ?4)
              ON CONFLICT(profile_id) DO UPDATE SET
+                 is_active_cli_account = 1,
                  observed_wall_s = excluded.observed_wall_s,
                  ok = excluded.ok,
                  payload_json = excluded.payload_json",
@@ -2041,7 +2363,7 @@ mod tests {
     #[test]
     fn ddl_core_invariants_and_no_delete_replace_guards() {
         let mut w = LedgerWriter::open_in_memory(1_796_000_000).unwrap();
-        assert_eq!(w.schema_version(), 6);
+        assert_eq!(w.schema_version(), crate::CURRENT_SCHEMA_VERSION);
         pass_all_12_gates(&mut w, 1_796_000_000);
 
         // 1. P0-1 exact SQLite ceiling CHECK rejects 19,323 for (12880, 1, 5400)
@@ -2526,5 +2848,131 @@ mod tests {
         .unwrap();
         assert_eq!(dup_snap.accounts[1].duplicate_of_profile_id.as_deref(), Some("per"));
         assert_eq!(dup_snap.allowances.colab_available_mcu, MilliCu(1_400_000));
+    }
+
+    #[test]
+    fn agy_quota_attribution_matches_verified_email_and_never_contaminates_personal() {
+        let t0 = 1_797_800_000i64;
+        let mut w = LedgerWriter::open_in_memory(t0).unwrap();
+        let per_email = "a".repeat(64);
+        let lsc_email = "b".repeat(64);
+        let other_email = "c".repeat(64);
+
+        let agy_lsc = ultra_contract::AgyQuotaView {
+            observed_wall_s: Some(t0 + 10),
+            cli_version: "1.6.1".into(),
+            ok: true,
+            summary_label: "Gemini 95% 5h · 74% 7d | 3P 100%".into(),
+            buckets: vec![],
+            error: None,
+        };
+        let agy_lsc_json = serde_json::to_string(&agy_lsc).unwrap();
+
+        // Before accounts report verified email hashes, fail closed (never blame `per`).
+        assert_eq!(
+            w.upsert_agy_quota_with_identity(Some(&lsc_email), t0 + 10, true, &agy_lsc_json)
+                .unwrap(),
+            AgyAttributionOutcome::AwaitingAccountIdentity
+        );
+        let (active0, map0) = w.read_account_agy_cache().unwrap();
+        assert_eq!(active0, None);
+        assert!(map0.get("per").and_then(|s| s.quota.as_ref()).is_none());
+
+        // Populate verified email hashes for Personal and LSC.
+        w.update_account_email_hash("per", &per_email).unwrap();
+        w.update_account_email_hash("lsc", &lsc_email).unwrap();
+
+        // LSC agy poll auto-matches LSC, leaving Personal clean!
+        assert_eq!(
+            w.upsert_agy_quota_with_identity(Some(&lsc_email), t0 + 20, true, &agy_lsc_json)
+                .unwrap(),
+            AgyAttributionOutcome::Matched {
+                profile_id: "lsc".into(),
+                auto_switched: true
+            }
+        );
+        let snap1 = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            t0 + 25,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: t0 + 25,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let per1 = snap1.accounts[0].agy.as_ref().unwrap();
+        let lsc1 = snap1.accounts[1].agy.as_ref().unwrap();
+        assert!(!per1.is_active_cli_account);
+        assert!(per1.quota.is_none());
+        assert!(lsc1.is_active_cli_account);
+        assert_eq!(
+            lsc1.quota.as_ref().unwrap().summary_label,
+            "Gemini 95% 5h · 74% 7d | 3P 100%"
+        );
+
+        // Guard refuses tagging Personal while agy CLI is signed into LSC.
+        let mismatch = w.check_agy_account_match("per", &lsc_email).unwrap();
+        assert!(mismatch.is_err());
+        assert!(mismatch.unwrap_err().contains("LSC"));
+        assert!(w.check_agy_account_match("lsc", &lsc_email).unwrap().is_ok());
+
+        // Switching agy CLI to Personal auto-matches Personal and preserves LSC's verified cache.
+        let agy_per = ultra_contract::AgyQuotaView {
+            observed_wall_s: Some(t0 + 30),
+            cli_version: "1.6.1".into(),
+            ok: true,
+            summary_label: "Gemini 100% 5h · 98% 7d | 3P 100%".into(),
+            buckets: vec![],
+            error: None,
+        };
+        assert_eq!(
+            w.upsert_agy_quota_with_identity(
+                Some(&per_email),
+                t0 + 30,
+                true,
+                &serde_json::to_string(&agy_per).unwrap()
+            )
+            .unwrap(),
+            AgyAttributionOutcome::Matched {
+                profile_id: "per".into(),
+                auto_switched: true
+            }
+        );
+        let (active2, map2) = w.read_account_agy_cache().unwrap();
+        assert_eq!(active2.as_deref(), Some("per"));
+        assert!(map2["per"].is_active_cli_account);
+        assert_eq!(
+            map2["per"].quota.as_ref().unwrap().summary_label,
+            "Gemini 100% 5h · 98% 7d | 3P 100%"
+        );
+        assert!(!map2["lsc"].is_active_cli_account);
+        assert_eq!(
+            map2["lsc"].quota.as_ref().unwrap().summary_label,
+            "Gemini 95% 5h · 74% 7d | 3P 100%"
+        );
+
+        // Unenrolled 3rd account fails closed without overwriting Personal or LSC cached quotas.
+        assert_eq!(
+            w.upsert_agy_quota_with_identity(Some(&other_email), t0 + 40, true, &agy_lsc_json)
+                .unwrap(),
+            AgyAttributionOutcome::UnmatchedAccount
+        );
+        let (active3, map3) = w.read_account_agy_cache().unwrap();
+        assert_eq!(active3, None);
+        assert!(!map3["per"].is_active_cli_account);
+        assert!(!map3["lsc"].is_active_cli_account);
+        assert_eq!(
+            map3["per"].quota.as_ref().unwrap().summary_label,
+            "Gemini 100% 5h · 98% 7d | 3P 100%"
+        );
+        assert_eq!(
+            map3["lsc"].quota.as_ref().unwrap().summary_label,
+            "Gemini 95% 5h · 74% 7d | 3P 100%"
+        );
     }
 }

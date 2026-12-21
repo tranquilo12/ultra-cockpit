@@ -526,6 +526,8 @@ final class CockpitStore {
             if let q = scopedAgyQuota, q.ok {
                 if let owner = liveOwner, enabledAccounts.count > 1 {
                     nextAgyTag = "Live · \(owner.profile.shortCode)"
+                } else if enabledAccounts.count > 1 {
+                    nextAgyTag = "Live · Unlinked"
                 } else {
                     nextAgyTag = "agy \(q.cliVersion)"
                 }

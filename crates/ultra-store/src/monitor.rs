@@ -332,7 +332,7 @@ mod tests {
         }
         {
             let mut writer = LedgerWriter::open_file(&path, OpenMode::ExistingOnly, 10).unwrap();
-            assert_eq!(writer.schema_version(), 6);
+            assert_eq!(writer.schema_version(), crate::CURRENT_SCHEMA_VERSION);
             let quarantined: (bool, bool) = writer
                 .raw_connection()
                 .query_row(

@@ -1885,6 +1885,8 @@ pub struct ObservedRuntime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileReconcile {
     pub verified_subject_id: String,
+    /// Lowercase SHA-256 hex digest of the verified OpenID email, when available.
+    pub verified_email_hash: Option<String>,
     /// The complete runtime specification list. `None` if the provider did not give it.
     pub specs: Option<Vec<(HardwareSpecKey, bool)>>,
     /// Runtime ID and hardware key of each listed runtime.
@@ -4386,6 +4388,25 @@ impl LedgerWriter {
         let mut reappeared = false;
         if let Some(read) = reconcile {
             require_hex64(&read.verified_subject_id, "verified subject")?;
+            if let Some(ref email_hash) = read.verified_email_hash {
+                require_hex64(email_hash, "verified email hash")?;
+                tx.execute(
+                    "UPDATE accounts SET verified_email_hash = ?1 WHERE profile_id = ?2",
+                    params![email_hash, profile_id],
+                )?;
+                tx.execute(
+                    "UPDATE account_agy_cache
+                     SET is_active_cli_account = 0,
+                         observed_wall_s = 0,
+                         ok = 0,
+                         payload_json = '',
+                         verified_email_hash = NULL
+                     WHERE profile_id = ?1
+                       AND verified_email_hash IS NOT NULL
+                       AND verified_email_hash <> ?2",
+                    params![profile_id, email_hash],
+                )?;
+            }
             if let Some(specs) = &read.specs {
                 upsert_account_eligibility_in(
                     &tx,

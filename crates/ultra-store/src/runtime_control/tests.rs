@@ -234,7 +234,10 @@ fn upgrade_v5_keeps_leases_and_effects_and_quarantines_open_leases() {
     v5_effect(&conn, "k", "open-tpu", "EMERGENCY_KILL", "PENDING", 150);
     v5_effect(&conn, "r", "open-gpu", "RECONCILE_RUNTIME", "FAILED", 160);
 
-    assert_eq!(verify_and_apply_migrations(&mut conn, 500).unwrap(), 6);
+    assert_eq!(
+        verify_and_apply_migrations(&mut conn, 500).unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
 
     let violations: i64 = scalar(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check");
     assert_eq!(violations, 0);
@@ -339,7 +342,10 @@ fn upgrade_v5_keeps_leases_and_effects_and_quarantines_open_leases() {
     );
 
     // A second run changes nothing.
-    assert_eq!(verify_and_apply_migrations(&mut conn, 600).unwrap(), 6);
+    assert_eq!(
+        verify_and_apply_migrations(&mut conn, 600).unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
 }
 
 #[test]
@@ -393,9 +399,10 @@ fn an_upgraded_ledger_over_the_global_cap_can_still_stop_but_not_grow() {
 fn a_newer_schema_is_refused_without_a_change() {
     let mut conn = v5_ledger();
     verify_and_apply_migrations(&mut conn, 500).unwrap();
+    let future = CURRENT_SCHEMA_VERSION + 1;
     conn.execute(
-        "INSERT INTO schema_migrations VALUES (7, '0007_future', 'unknown', 1)",
-        [],
+        "INSERT INTO schema_migrations VALUES (?1, 'future_schema', 'unknown', 1)",
+        [future],
     )
     .unwrap();
     let before: i64 = scalar(&conn, "PRAGMA schema_version");
@@ -403,9 +410,9 @@ fn a_newer_schema_is_refused_without_a_change() {
     assert!(matches!(
         error,
         StoreError::UnsupportedSchemaVersion {
-            found: 7,
-            max_supported: 6
-        }
+            found,
+            max_supported
+        } if found == future && max_supported == CURRENT_SCHEMA_VERSION
     ));
     assert_eq!(scalar::<i64>(&conn, "PRAGMA schema_version"), before);
 }
@@ -466,17 +473,18 @@ fn the_ledger_kind_is_permanent() {
     );
     let again = open("s.db", LedgerKind::Simulation).unwrap();
     assert_eq!(again.ledger_kind(), LedgerKind::Simulation);
+    let future = CURRENT_SCHEMA_VERSION + 1;
     again
         .raw_connection()
         .execute(
-            "INSERT INTO schema_migrations VALUES (7, '0007_future', 'unknown', 1)",
-            [],
+            "INSERT INTO schema_migrations VALUES (?1, 'future_schema', 'unknown', 1)",
+            [future],
         )
         .unwrap();
     drop(again);
     assert!(matches!(
         open("s.db", LedgerKind::Simulation),
-        Err(StoreError::UnsupportedSchemaVersion { found: 7, .. })
+        Err(StoreError::UnsupportedSchemaVersion { found, .. }) if found == future
     ));
     assert_eq!(simulation().ledger_kind(), LedgerKind::Simulation);
 
@@ -2414,6 +2422,7 @@ fn an_observation_that_cannot_reconcile_stores_no_balance() {
     let before = checks(&w);
     let read = ProfileReconcile {
         verified_subject_id: subject('a'),
+        verified_email_hash: None,
         specs: None,
         runtimes: vec![("rt-1".into(), L4.into())],
         read_removal_seq: w.current_removal_seq().unwrap(),

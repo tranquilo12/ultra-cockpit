@@ -104,6 +104,7 @@ pub enum Absence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountCheck {
     pub verified_subject_id: String,
+    pub verified_email_hash: Option<String>,
     pub usage: Result<UsageReading, ProviderError>,
     pub subscription: Result<Subscription, ProviderError>,
     pub runtime_specs: Result<Vec<RuntimeSpecOption>, ProviderError>,

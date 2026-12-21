@@ -104,6 +104,7 @@ pub struct ProfileAuth {
 pub struct VerifiedSession {
     profile_id: String,
     verified_subject_id: String,
+    verified_email_hash: Option<String>,
     access_token: SecretToken,
     expires_wall_s: i64,
     quota_project: Option<String>,
@@ -118,6 +119,11 @@ impl VerifiedSession {
     /// Lowercase hexadecimal SHA-256 of the OpenID `sub`.
     pub fn verified_subject_id(&self) -> &str {
         &self.verified_subject_id
+    }
+
+    /// Lowercase hexadecimal SHA-256 of the normalized verified OpenID `email`, if present.
+    pub fn verified_email_hash(&self) -> Option<&str> {
+        self.verified_email_hash.as_deref()
     }
 
     pub fn access_token(&self) -> &SecretToken {
@@ -196,15 +202,41 @@ pub(crate) fn now_wall_s() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// `GET /v1/userinfo` and return the SHA-256 of `sub`. No quota project goes to this surface.
-pub(crate) async fn fetch_subject_id(
+/// Verified OpenID identity digests (never raw PII).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedIdentity {
+    pub verified_subject_id: String,
+    pub verified_email_hash: Option<String>,
+}
+
+/// Normalize an email address and return its lowercase SHA-256 hex digest.
+pub(crate) fn normalize_email_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 320 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') || domain.contains('@') {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    Some(hex::encode(Sha256::digest(normalized.as_bytes())))
+}
+
+/// `GET /v1/userinfo` and return the SHA-256 digests of `sub` and verified `email`.
+/// No quota project goes to this surface.
+pub(crate) async fn fetch_identity(
     client: &Client,
     config: &EndpointConfig,
     token: &SecretToken,
-) -> Result<String, ProviderError> {
+) -> Result<VerifiedIdentity, ProviderError> {
     #[derive(Deserialize)]
     struct UserInfo {
         sub: String,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        email_verified: Option<bool>,
     }
 
     let request = client
@@ -216,7 +248,26 @@ pub(crate) async fn fetch_subject_id(
     if info.sub.is_empty() || info.sub.len() > 255 {
         return Err(ProviderError::Malformed("userinfo subject"));
     }
-    Ok(hex::encode(Sha256::digest(info.sub.as_bytes())))
+    let verified_email_hash = if info.email_verified == Some(false) {
+        None
+    } else {
+        info.email.as_deref().and_then(normalize_email_hash)
+    };
+    Ok(VerifiedIdentity {
+        verified_subject_id: hex::encode(Sha256::digest(info.sub.as_bytes())),
+        verified_email_hash,
+    })
+}
+
+/// `GET /v1/userinfo` and return the SHA-256 of `sub`. No quota project goes to this surface.
+pub(crate) async fn fetch_subject_id(
+    client: &Client,
+    config: &EndpointConfig,
+    token: &SecretToken,
+) -> Result<String, ProviderError> {
+    Ok(fetch_identity(client, config, token)
+        .await?
+        .verified_subject_id)
 }
 
 /// The parts of a stored `authorized_user` credential that the manager uses.
@@ -405,14 +456,19 @@ impl SessionManager {
             .quota_project
             .clone()
             .or_else(|| credential.quota_project.clone());
-        let verified = |subject: String, access_token: SecretToken, expires_wall_s: i64| {
-            let other = |known: &Option<String>| known.as_ref().is_some_and(|s| *s != subject);
+        let verified = |identity: VerifiedIdentity, access_token: SecretToken, expires_wall_s: i64| {
+            let other = |known: &Option<String>| {
+                known
+                    .as_ref()
+                    .is_some_and(|s| *s != identity.verified_subject_id)
+            };
             if other(&profile.expected_subject_id) || other(&slot.pinned_subject) {
                 return Err(AuthError::SubjectMismatch);
             }
             Ok(VerifiedSession {
                 profile_id: profile.profile_id.clone(),
-                verified_subject_id: subject,
+                verified_subject_id: identity.verified_subject_id,
+                verified_email_hash: identity.verified_email_hash,
                 access_token,
                 expires_wall_s,
                 quota_project: quota_project.clone(),
@@ -424,18 +480,18 @@ impl SessionManager {
             && let Some((token, expires)) = &credential.stored_access
             && expires - now_wall_s() > EARLY_REFRESH_S
         {
-            match fetch_subject_id(&self.http, &self.config, token).await {
-                Ok(subject) => return verified(subject, token.clone(), *expires),
+            match fetch_identity(&self.http, &self.config, token).await {
+                Ok(identity) => return verified(identity, token.clone(), *expires),
                 // The stored token is dead. Refresh it below.
                 Err(ProviderError::Unauthorized) => {}
                 Err(error) => return Err(AuthError::IdentityUnavailable(error)),
             }
         }
         let (token, expires) = self.refresh(&credential).await?;
-        let subject = fetch_subject_id(&self.http, &self.config, &token)
+        let identity = fetch_identity(&self.http, &self.config, &token)
             .await
             .map_err(AuthError::IdentityUnavailable)?;
-        verified(subject, token, expires)
+        verified(identity, token, expires)
     }
 
     async fn load(&self, source: &AuthSource) -> Result<(Credential, AuthKind), AuthError> {

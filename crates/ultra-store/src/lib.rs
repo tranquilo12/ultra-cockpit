@@ -30,7 +30,7 @@ pub use runtime_control::{
 pub use snapshot::{
     InMemoryTelemetry, LedgerReader, read_snapshot_with_in_memory_telemetry, search_rag_db,
 };
-pub use writer::{LedgerKind, LedgerWriter, OpenMode};
+pub use writer::{AgyAttributionOutcome, LedgerKind, LedgerWriter, OpenMode};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
