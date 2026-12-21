@@ -88,6 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.applyPinnedState(pinned)
         }
 
+        store.onHumanAuthFinished = { [weak self] in
+            self?.restoreControlCentreFocusIfOpen()
+        }
+
         store.start()
         if let button = item.button {
             statusBarRenderer.apply(store.currentMenuBar, to: button)
@@ -399,6 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         window.title = "Ultra Cockpit — Control Centre"
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         window.delegate = self
         // The hosting view owns the minimum size of its window: it replaces a limit that AppKit
         // code sets. So the content states the minimum, and it sets no other size.
@@ -428,6 +433,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         // AppKit can hide the new menu bar until an activation after the change of policy.
         DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    /// Restore Control Centre focus after a Touch ID / password (`LAContext`) dialog dismisses,
+    /// since macOS accessory apps can otherwise drop behind the previously active app.
+    private func restoreControlCentreFocusIfOpen() {
+        guard controlCentreIsShowing, let window = controlCentreWindow, !window.isMiniaturized else {
+            return
+        }
+        NSApp.setActivationPolicy(.regular)
+        NSApp.unhide(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.controlCentreIsShowing, let window = self.controlCentreWindow,
+                  !window.isMiniaturized else { return }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

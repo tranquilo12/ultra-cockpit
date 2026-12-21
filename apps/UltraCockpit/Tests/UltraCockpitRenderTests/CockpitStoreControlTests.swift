@@ -437,6 +437,47 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertNotNil(store.lastAdmission)
     }
 
+    func testHumanAuthFinishedCallbackFiresOnApprovalSuccessAndFailure() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+
+        let approval = fixtures.approval(
+            "appr-1", kind: .runtime, owner: "ultra-cockpit", ttl: 1_800, ceiling: 7_443)
+        let summary = String(decoding: try JSONEncoder().encode(approval), as: UTF8.self)
+        daemon.reply("ApproveRuntime", payload: "{\"ApprovalIssued\":\(summary)}")
+        daemon.reply(
+            "RequestRuntime",
+            payload: "{\"RuntimeRejected\":{\"decision\":{\"allowed\":false,\"effective_tail_s\":960,"
+                + "\"proposed_reserved_mcu\":7443,\"combined_rate_mcu_h\":5954,"
+                + "\"remaining_rate_capacity_mcu_h\":12046,\"overrun_exposure_mcu\":0,"
+                + "\"required_floor_mcu\":80000,\"projected_post_admission_mcu\":727614,"
+                + "\"projected_worst_case_after_overrun_mcu\":728507,\"reasons\":[]}}}")
+
+        var callbacks = 0
+        store.onHumanAuthFinished = { callbacks += 1 }
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+
+        let okResult = await store.approveRuntime(
+            runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 1_800))
+        XCTAssertTrue(okResult.ok)
+        XCTAssertEqual(callbacks, 1)
+
+        struct Cancelled: Error {}
+        store.authorizerForTesting = { _ in throw Cancelled() }
+        let failedResult = await store.approveRuntime(
+            runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 1_800))
+        XCTAssertFalse(failedResult.ok)
+        XCTAssertEqual(callbacks, 2)
+
+        await store.requestRuntime(launch(approvalId: "appr-1"))
+        XCTAssertEqual(callbacks, 2)
+    }
+
     private func wait(_ what: String, until condition: () -> Bool) async throws {
         for _ in 0..<500 {
             if condition() { return }

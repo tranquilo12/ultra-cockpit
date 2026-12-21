@@ -179,6 +179,7 @@ final class CockpitStore {
 
     @ObservationIgnored var onMenuBarChanged: ((MenuBarPresentation) -> Void)?
     @ObservationIgnored var onPinnedChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onHumanAuthFinished: (() -> Void)?
 
     @ObservationIgnored private let socketPath: String
     @ObservationIgnored private let shmClient: StatusShmClient
@@ -889,6 +890,7 @@ final class CockpitStore {
 
         var proof: HumanAuthProof?
         if needsApproval {
+            defer { onHumanAuthFinished?() }
             do {
                 proof = try await authorize(request)
             } catch {
