@@ -287,6 +287,42 @@ final class ControlPlaneTests: XCTestCase {
         XCTAssertNil(SafetyEngine.freezeStopAll(snapshot()))
     }
 
+    func testStopAllFreezesAndDetectsDriftAcrossColabAndGceLeases() throws {
+        func gce(_ id: String, state: GceLeaseState) -> GceLeaseView {
+            GceLeaseView(
+                lease_id: id, profile_id: "per", owner_id: "RedOrca", build_id: "b-\(id)",
+                instance_name: "inst-\(id)", project_id: "my-ai-searcher-1681174227601",
+                zone: "us-central1-a", machine_type: "e2-standard-8", disk_size_gb: 60,
+                state: state, sleep_policy: .stopOnSleep, hourly_rate_uusd: 315_000,
+                reserved_uusd: 341_250, ttl_s: 3_600, tail_s: 300, created_wall_s: now,
+                output_manifest_uri: "gs://my-bucket/redorca/builds/b-\(id)/manifest.json"
+            )
+        }
+        let snap = snapshot(leases: [lease("colab-a"), lease("colab-done", state: .released)])
+        let gceInitial = [
+            gce("gce-run", state: .running),
+            gce("gce-unk", state: .unknown),
+            gce("gce-settled", state: .settled),
+            gce("gce-void", state: .voided),
+        ]
+
+        XCTAssertEqual(
+            SafetyEngine.openLeaseIds(snap, gceLeases: gceInitial),
+            ["colab-a", "gce-run", "gce-unk"]
+        )
+        let frozen = try XCTUnwrap(
+            SafetyEngine.freezeStopAll(snap, gceLeases: gceInitial, id: "freeze-gce")
+        )
+        XCTAssertEqual(frozen.leaseIds, ["colab-a", "gce-run", "gce-unk"])
+        XCTAssertEqual(frozen.lines.count, 3)
+        XCTAssertTrue(SafetyEngine.stopAllDrift(frozen, snap, gceLeases: gceInitial).isEmpty)
+
+        let gceChanged = [gce("gce-run", state: .running), gce("gce-new", state: .reserved)]
+        let drift = SafetyEngine.stopAllDrift(frozen, snap, gceLeases: gceChanged)
+        XCTAssertEqual(drift.added, ["gce-new"])
+        XCTAssertEqual(drift.removed, ["gce-unk"])
+    }
+
     func testConnectionsEndWithTheirLease() {
         let view = RuntimeConnectionView(
             loopback_url: "http://127.0.0.1:1/s/sess-1", local_session_id: "sess-1")

@@ -1102,27 +1102,47 @@ public extension SafetyEngine {
         return items
     }
 
-    /// Each lease that is not terminal. `StopAllConfirmed` must name exactly this set, also the
-    /// leases that wait for a settlement.
-    static func openLeaseIds(_ snapshot: CockpitSnapshot) -> [String] {
-        snapshot.runtimeLeases.filter { !$0.state.isTerminal }.map(\.lease_id).sorted()
+    /// Each lease that is not terminal (Colab + GCE). `StopAllConfirmed` must name exactly this
+    /// set, including leases waiting for settlement.
+    static func openLeaseIds(
+        _ snapshot: CockpitSnapshot,
+        gceLeases: [GceLeaseView] = []
+    ) -> [String] {
+        let colab = snapshot.runtimeLeases.filter { !$0.state.isTerminal }.map(\.lease_id)
+        let gce = gceLeases.filter { !$0.state.isTerminal }.map(\.lease_id)
+        return (colab + gce).sorted()
     }
 
     static func freezeStopAll(
         _ snapshot: CockpitSnapshot,
+        gceLeases: [GceLeaseView] = [],
         id: String = UUID().uuidString.lowercased()
     ) -> FrozenStopAll? {
-        let open = snapshot.runtimeLeases
+        let openColab = snapshot.runtimeLeases
             .filter { !$0.state.isTerminal }
-            .sorted { $0.lease_id < $1.lease_id }
-        guard !open.isEmpty else { return nil }
+            .map { lease in
+                (
+                    id: lease.lease_id,
+                    line: "\(lease.lease_id) · \(lease.profile_id) · \(lease.owner_id) · "
+                        + "\(hardwareLabel(lease.hardware_key)) · \(lease.state.shortLabel)"
+                )
+            }
+        let openGce = gceLeases
+            .filter { !$0.state.isTerminal }
+            .map { lease in
+                (
+                    id: lease.lease_id,
+                    line: "\(lease.lease_id) · GCE · \(lease.owner_id) · "
+                        + "\(lease.machine_type) · \(lease.state.shortLabel)"
+                )
+            }
+        let combined = (openColab + openGce).sorted { $0.id < $1.id }
+        guard !combined.isEmpty else { return nil }
         return FrozenStopAll(
             id: id,
-            leaseIds: open.map(\.lease_id),
-            lines: open.map {
-                "\($0.lease_id) · \($0.profile_id) · \($0.owner_id) · "
-                    + "\(hardwareLabel($0.hardware_key)) · \($0.state.shortLabel)"
-            })
+            leaseIds: combined.map(\.id),
+            lines: combined.map(\.line)
+        )
     }
 
     /// True if a create of this lease can still be unclear, or if an upgraded quarantined lease is
@@ -1141,8 +1161,12 @@ public extension SafetyEngine {
         return UInt64(min(max(minutes.rounded(), 1), 1_440))
     }
 
-    static func stopAllDrift(_ frozen: FrozenStopAll, _ snapshot: CockpitSnapshot) -> LeaseSetDrift {
-        let open = Set(openLeaseIds(snapshot))
+    static func stopAllDrift(
+        _ frozen: FrozenStopAll,
+        _ snapshot: CockpitSnapshot,
+        gceLeases: [GceLeaseView] = []
+    ) -> LeaseSetDrift {
+        let open = Set(openLeaseIds(snapshot, gceLeases: gceLeases))
         let seen = Set(frozen.leaseIds)
         return LeaseSetDrift(added: open.subtracting(seen).sorted(), removed: seen.subtracting(open).sorted())
     }

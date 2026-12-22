@@ -310,6 +310,7 @@ pub struct DaemonHandle {
     daemon_instance_id: u64,
     stop_notify: Arc<Notify>,
     orchestrator_notify: Arc<Notify>,
+    gce_notify: Arc<Notify>,
     attach_proxies: AttachProxyRegistry,
     /// The same sessions, without keeping them alive. A proxy session holds this.
     proxy_revoker: WeakProxyRegistry,
@@ -397,7 +398,8 @@ fn open_work(writer: &LedgerWriter) -> Result<usize, StoreError> {
             .filter(|effect| effect.reappeared)
             .map(|effect| effect.lease_id),
     );
-    Ok(open.len())
+    let gce_open = writer.open_gce_work_count().unwrap_or(0);
+    Ok(open.len() + gce_open)
 }
 
 fn now_wall_s() -> i64 {
@@ -1009,6 +1011,7 @@ impl DaemonHandle {
             daemon_instance_id,
             stop_notify: Arc::new(Notify::new()),
             orchestrator_notify: Arc::new(Notify::new()),
+            gce_notify: Arc::new(Notify::new()),
             proxy_revoker: attach_proxies.downgrade(),
             attach_proxies,
             observation_locks: Arc::default(),
@@ -1042,6 +1045,10 @@ impl DaemonHandle {
 
     pub fn orchestrator_notifier(&self) -> Arc<Notify> {
         self.orchestrator_notify.clone()
+    }
+
+    pub fn gce_notifier(&self) -> Arc<Notify> {
+        self.gce_notify.clone()
     }
 
     pub fn wake_state(&self) -> WakeState {
@@ -1266,6 +1273,31 @@ impl DaemonHandle {
         .await
     }
 
+    /// Count non-terminal GCE leases plus pending/dispatched/failed GCE delete intents.
+    pub async fn open_gce_work_count(&self) -> Result<usize, StoreError> {
+        self.ledger_read(|w| w.open_gce_work_count()).await
+    }
+
+    /// Read all GCE builder leases from the ledger on the urgent lane.
+    pub async fn gce_leases(&self) -> Result<Vec<ultra_store::GceLeaseRecord>, StoreError> {
+        self.ledger_urgent_read(|w| w.gce_leases()).await
+    }
+
+    /// Trigger a policy stop on GCE builder leases on Mac system sleep (`STOP_ON_SLEEP`).
+    pub async fn request_gce_power_sleep_stop(
+        &self,
+        lease_ids: Vec<String>,
+    ) -> Result<(Vec<String>, Vec<i64>), StoreError> {
+        let now = self.now().wall_s;
+        let out = self
+            .ledger_urgent(move |w| {
+                w.record_gce_stop_targets(&lease_ids, "Mac system sleep policy", now)
+            })
+            .await?;
+        self.gce_notify.notify_one();
+        Ok(out)
+    }
+
     /// Record a stop of exactly these leases and wake the stop worker.
     pub(crate) async fn stop_leases(
         &self,
@@ -1289,6 +1321,7 @@ impl DaemonHandle {
             self.revoke_lease_proxies(lease_id);
         }
         self.note_new_stop(&record.affected);
+        self.gce_notify.notify_one();
         self.settlement_notify.notify_one();
     }
 
@@ -1663,6 +1696,111 @@ impl DaemonHandle {
             R::Search { query, limit } => {
                 self.forward_v3(key, caller, IpcRequest::Search { query, limit })
                     .await
+            }
+            R::ApproveGceBuild(wanted) => {
+                if self.admissions_closed() {
+                    return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
+                }
+                let proof = human_auth.ok_or_else(|| {
+                    V4Error::new("human_auth_required", "Touch ID or password approval is required.")
+                })?;
+                let profile_id = wanted.spec.profile_id.clone();
+                let verified_subject = self
+                    .ledger_read(move |w| {
+                        Ok(w.list_accounts()?
+                            .into_iter()
+                            .find(|a| a.profile_id == profile_id)
+                            .and_then(|a| a.verified_subject_id))
+                    })
+                    .await?
+                    .filter(|s| s.len() == 64)
+                    .ok_or_else(|| {
+                        V4Error::new("subject_unverified", "Verify the Google account before approving a GCE build.")
+                    })?;
+                let now = self.now().wall_s;
+                let approval_id = format!("gce-app-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                let summary = ultra_contract::GceApprovalSummaryView {
+                    approval_id: approval_id.clone(),
+                    profile_id: wanted.spec.profile_id.clone(),
+                    owner_id: wanted.spec.owner_id.clone(),
+                    project_id: wanted.spec.project_id.clone(),
+                    zone: wanted.spec.zone.clone(),
+                    machine_type: wanted.spec.machine_type.clone(),
+                    bundle_sha256: wanted.spec.bundle_sha256.clone(),
+                    bootstrap_sha256: wanted.spec.bootstrap_sha256.clone(),
+                    max_ttl_s: wanted.max_ttl_s,
+                    max_reservation_uusd: wanted.max_reservation_uusd,
+                    expires_wall_s: wanted.expires_wall_s,
+                    consumed_by_lease_id: None,
+                };
+                let new_approval = ultra_store::NewGceApproval {
+                    approval_id,
+                    profile_id: wanted.spec.profile_id.clone(),
+                    verified_subject_id: verified_subject,
+                    owner_id: wanted.spec.owner_id.clone(),
+                    spec: wanted.spec,
+                    max_ttl_s: wanted.max_ttl_s,
+                    max_reservation_uusd: wanted.max_reservation_uusd,
+                    created_wall_s: now,
+                    expires_wall_s: wanted.expires_wall_s,
+                    human_auth_nonce: proof.policy_nonce,
+                    canonical_request_sha256: proof.canonical_request_sha256,
+                };
+                self.ledger(move |w| w.issue_gce_approval(&new_approval))
+                    .await?;
+                Ok(PublicIpcPayload::GceApprovalIssued(summary))
+            }
+            R::RequestGceBuild(req) => {
+                if self.admissions_closed() {
+                    return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
+                }
+                let policy = self.policy;
+                let now = self.now();
+                let store_req = ultra_store::GceAdmissionRequest {
+                    idempotency_key: key,
+                    approval_id: req.approval_id,
+                    build_id: req.build_id,
+                    spec: req.spec,
+                    ttl_s: req.ttl_s,
+                    tail_s: req.tail_s,
+                    wall_s: now.wall_s,
+                    monotonic_ns: now.monotonic_ns,
+                };
+                let outcome = self
+                    .ledger(move |w| w.admit_gce_lease(&policy, &store_req))
+                    .await?;
+                Ok(match outcome.lease_id {
+                    Some(lease_id) => {
+                        self.gce_notify.notify_one();
+                        PublicIpcPayload::GceBuildAdmitted {
+                            lease_id,
+                            decision: outcome.decision,
+                        }
+                    }
+                    None => PublicIpcPayload::GceBuildRejected {
+                        decision: outcome.decision,
+                    },
+                })
+            }
+            R::StopGceBuilds { lease_ids, reason } => {
+                let now = self.now().wall_s;
+                let (affected, outbox_ids) = self
+                    .ledger_urgent(move |w| w.record_gce_stop_targets(&lease_ids, &reason, now))
+                    .await?;
+                self.gce_notify.notify_one();
+                Ok(PublicIpcPayload::StopAccepted {
+                    outcome: if !outbox_ids.is_empty() {
+                        KillOutcome::StopRequested
+                    } else {
+                        KillOutcome::Settled
+                    },
+                    affected_lease_ids: affected,
+                    outbox_ids,
+                })
+            }
+            R::GetGceStatus => {
+                let status = self.ledger_read(|w| w.gce_status_view()).await?;
+                Ok(PublicIpcPayload::GceStatus(status))
             }
         }
     }

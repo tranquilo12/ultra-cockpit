@@ -77,10 +77,17 @@ struct HumanAuthBridge: Sendable {
             return "save account \(wanted.profile_id) (\(wanted.alias)), "
                 + "\(wanted.enabled ? "enabled" : "disabled"), with Keychain item "
                 + "\(wanted.keychain_service)/\(wanted.keychain_account)"
+        case .approveGceBuild(let wanted):
+            return "approve one \(wanted.spec.machine_type) GCE build in \(wanted.spec.zone) "
+                + "for owner \(wanted.spec.owner_id): at most \(duration(wanted.max_ttl_s)) and "
+                + "\(CockpitFormatters.usd(wanted.max_reservation_uusd)), bootstrap "
+                + "\(wanted.spec.bootstrap_sha256.prefix(12)), bundle "
+                + "\(wanted.spec.bundle_sha256.prefix(12))"
         case .stopSelected, .stopAllConfirmed, .disconnect, .requestRuntime, .connectRuntime,
              .setActiveAgyAccount, .recordGcpSpend, .recordFlowUsage, .triggerReconcile,
              .syncTelemetry, .syncTelemetryWait, .refreshColab, .refreshColabAccount, .ping,
-             .getSnapshot, .subscribe, .runDoctor, .runLocalProbes, .runGateVerifiers, .search:
+             .getSnapshot, .subscribe, .runDoctor, .runLocalProbes, .runGateVerifiers, .search,
+             .requestGceBuild, .stopGceBuilds, .getGceStatus:
             // A stop must never wait for a prompt.
             throw HumanAuthError.notHumanGated
         }

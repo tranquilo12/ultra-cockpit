@@ -3,6 +3,7 @@
 //! No HTTP clients, no cloud credentials, and no `sqlite-vec` global extension loading live here.
 
 pub mod audit;
+pub mod gce;
 pub mod migrations;
 mod monitor;
 pub mod outbox;
@@ -13,6 +14,7 @@ pub mod writer;
 use thiserror::Error;
 
 pub use audit::append_audit_event;
+pub use gce::{GceAdmissionOutcome, GceAdmissionRequest, GceLeaseRecord, GceOutboxItem, NewGceApproval};
 pub use migrations::{CURRENT_SCHEMA_VERSION, MIGRATIONS, Migration, verify_and_apply_migrations};
 pub use outbox::{
     NewOutboxEffect, OutboxStatus, PendingOutboxItem, enqueue_effect, mark_effect_status,

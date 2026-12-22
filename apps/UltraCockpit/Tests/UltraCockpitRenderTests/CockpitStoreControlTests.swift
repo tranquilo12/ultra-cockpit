@@ -153,6 +153,10 @@ final class CockpitStoreControlTests: XCTestCase {
         case .runLocalProbes: "runLocalProbes"
         case .runGateVerifiers: "runGateVerifiers"
         case .search: "search"
+        case .approveGceBuild: "approveGceBuild"
+        case .requestGceBuild: "requestGceBuild"
+        case .stopGceBuilds: "stopGceBuilds"
+        case .getGceStatus: "getGceStatus"
         }
     }
 

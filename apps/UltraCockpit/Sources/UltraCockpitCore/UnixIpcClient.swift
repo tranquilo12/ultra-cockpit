@@ -123,6 +123,10 @@ public enum PublicIpcPayload: Decodable, Equatable, Sendable {
     case searchResults([SearchHitView])
     case ack(message: String)
     case error(code: String, message: String)
+    case gceApprovalIssued(GceApprovalSummaryView)
+    case gceBuildAdmitted(leaseId: String, decision: GceAdmissionDecision)
+    case gceBuildRejected(decision: GceAdmissionDecision)
+    case gceStatus(GceStatusView)
 
     private struct PongBody: Decodable {
         let daemon_pid: UInt32
@@ -153,6 +157,15 @@ public enum PublicIpcPayload: Decodable, Equatable, Sendable {
     private struct ErrorBody: Decodable {
         let code: String
         let message: String
+    }
+
+    private struct GceAdmittedBody: Decodable {
+        let lease_id: String
+        let decision: GceAdmissionDecision
+    }
+
+    private struct GceRejectedBody: Decodable {
+        let decision: GceAdmissionDecision
     }
 
     public init(from decoder: Decoder) throws {
@@ -196,6 +209,15 @@ public enum PublicIpcPayload: Decodable, Equatable, Sendable {
         case "Error":
             let error = try body(ErrorBody.self)
             self = .error(code: error.code, message: error.message)
+        case "GceApprovalIssued":
+            self = .gceApprovalIssued(try body(GceApprovalSummaryView.self))
+        case "GceBuildAdmitted":
+            let admitted = try body(GceAdmittedBody.self)
+            self = .gceBuildAdmitted(leaseId: admitted.lease_id, decision: admitted.decision)
+        case "GceBuildRejected":
+            self = .gceBuildRejected(decision: try body(GceRejectedBody.self).decision)
+        case "GceStatus":
+            self = .gceStatus(try body(GceStatusView.self))
         default: throw invalid("Unknown response payload \(key.stringValue)")
         }
     }

@@ -155,7 +155,7 @@ release_schema_version() {
     version="$(tr -d '[:space:]' <"$release/schema_version")"
   else
     version="$(LC_ALL=C grep -a -o -E \
-      '000[0-9]_(initial|live_telemetry|frontier_indexes|colab_monitor|multi_account|runtime_control|agy_account_identity)' \
+      '000[0-9]_(initial|live_telemetry|frontier_indexes|colab_monitor|multi_account|runtime_control|agy_account_identity|gce_compute)' \
       "$release/ultra-daemon" | cut -c1-4 | sort -u | tail -n 1 | sed 's/^0*//')" || version=""
   fi
   [[ "$version" =~ ^[0-9]+$ ]] || die "cannot tell the schema version of release: $release"
@@ -285,7 +285,7 @@ backup_ledger() {
 # A rollback would drop the work that the live ledger still holds: leases that are not released,
 # and since schema v6 also the deletes of runtimes that appeared again after their release.
 assert_no_open_leases() {
-  local v6_tables count query
+  local v6_tables gce_tables count query
   [[ -f "$DB_PATH" ]] || return 0
   query="SELECT (SELECT COUNT(*) FROM leases WHERE state NOT IN ('RELEASED','VOIDED'))"
   v6_tables="$(sql -cmd '.timeout 5000' "$DB_PATH" \
@@ -298,6 +298,15 @@ assert_no_open_leases() {
                 WHERE status IN ('PENDING','DISPATCHED','FAILED')
                   AND effect_kind IN ('STOP_RUNTIME','EMERGENCY_KILL','UNASSIGN_RUNTIME'))
              + (SELECT COUNT(*) FROM runtimes WHERE state = 'STOPPING')"
+  fi
+  gce_tables="$(sql -cmd '.timeout 5000' "$DB_PATH" \
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('gce_leases','gce_outbox');")" ||
+    die "cannot read the GCE schema; rollback refused"
+  if [[ "$gce_tables" == "2" ]]; then
+    query+=" + (SELECT COUNT(*) FROM gce_leases WHERE state NOT IN ('SETTLED','VOIDED'))
+             + (SELECT COUNT(*) FROM gce_outbox
+                WHERE status IN ('PENDING','DISPATCHED','FAILED')
+                  AND effect_kind = 'DELETE_INSTANCE')"
   fi
   count="$(sql -cmd '.timeout 5000' "$DB_PATH" "$query;")" ||
     die "cannot read the lease table; rollback refused"

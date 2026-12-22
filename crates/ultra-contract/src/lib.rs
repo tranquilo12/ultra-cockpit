@@ -13,7 +13,8 @@ pub use public_snapshot::{
 };
 pub use v4::{
     AccountUpsertRequest, ApprovalKind, ApprovalSummaryView, CalibrationApprovalRequest,
-    G3_IDLE_CUTOFF_JOB_LABEL, HardwareCatalogItemView, HumanAuthProof, InternalDaemonCommand,
+    G3_IDLE_CUTOFF_JOB_LABEL, GceApprovalRequest, GceApprovalSummaryView, GceLeaseRequest,
+    GceLeaseView, GceStatusView, HardwareCatalogItemView, HumanAuthProof, InternalDaemonCommand,
     IpcTier, OwnerMonthlyUsageView, PROTOCOL_VERSION_V4, ProviderOperationState, PublicIpcEnvelope,
     PublicIpcPayload, PublicIpcRequest, PublicIpcResponse, RuntimeApprovalRequest,
     RuntimeConnectionView, RuntimeLeaseRequest, RuntimeLeaseV4View, SettlementRecordView,

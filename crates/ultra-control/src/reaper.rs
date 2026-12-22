@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{info, warn};
-use ultra_domain::LeaseState;
+use ultra_domain::{GceLeaseState, LeaseState};
 use ultra_engine::{BlindVerdict, SleepDetection, blind_verdict};
 use ultra_store::{AuditSeverity, RuntimeLeaseRecord};
 
@@ -101,6 +101,47 @@ impl Reaper {
         }
         self.blind
             .retain(|id| leases.iter().any(|l| &l.lease_id == id));
+
+        // Check overdue or sleep-interrupted GCE builder leases on every tick.
+        if let Ok(gce_leases) = daemon.ledger_read(|writer| writer.gce_leases()).await {
+            let overdue_gce: Vec<String> = gce_leases
+                .into_iter()
+                .filter(|g| {
+                    g.stop_requested_wall_s.is_none()
+                        && matches!(
+                            g.state,
+                            GceLeaseState::Reserved
+                                | GceLeaseState::Starting
+                                | GceLeaseState::Running
+                                | GceLeaseState::Unknown
+                        )
+                        && (g.deadline_wall_s.is_some_and(|d| now.wall_s >= d)
+                            || g.deadline_monotonic_ns
+                                .is_some_and(|m| now.monotonic_ns >= m)
+                            || (interrupted
+                                && g.sleep_policy == ultra_domain::SleepPolicy::StopOnSleep))
+                })
+                .map(|g| g.lease_id)
+                .collect();
+            if !overdue_gce.is_empty() {
+                let stop_now = now.wall_s;
+                let reason = if interrupted {
+                    "GCE lease passed its deadline or Mac slept"
+                } else {
+                    "GCE lease passed its deadline"
+                };
+                if let Err(error) = daemon
+                    .ledger_urgent(move |w| {
+                        w.record_gce_stop_targets(&overdue_gce, reason, stop_now)
+                    })
+                    .await
+                {
+                    warn!(%error, "automatic GCE deadline stop failed");
+                } else {
+                    daemon.gce_notifier().notify_one();
+                }
+            }
+        }
         Ok(detection)
     }
 
@@ -181,7 +222,12 @@ pub async fn run_reaper_loop(daemon: DaemonHandle, mut shutdown: watch::Receiver
                     .latest_snapshot_arc()
                     .runtime_leases
                     .iter()
-                    .any(|lease| lease.deadline_wall_s.is_some());
+                    .any(|lease| lease.deadline_wall_s.is_some())
+                    || daemon
+                        .ledger_read(|w| w.open_gce_work_count())
+                        .await
+                        .unwrap_or(0)
+                        > 0;
                 if !watching && last_step.is_some_and(|at| at.elapsed() < IDLE_INTERVAL) {
                     continue;
                 }

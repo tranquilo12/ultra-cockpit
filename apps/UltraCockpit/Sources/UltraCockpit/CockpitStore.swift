@@ -95,6 +95,7 @@ final class CockpitStore {
     /// Approvals that this app issued, with the values that a launch must repeat.
     private(set) var issuedRuntimeApprovals: [String: RuntimeApprovalRequest] = [:]
     private(set) var issuedRuntimeJobLabels: [String: String] = [:]
+    private(set) var gceStatus: GceStatusView?
     /// Approvals and launches. Separate from `isBusyAction`, so a sync never blocks them.
     private(set) var isControlBusy: Bool = false
     private(set) var ledgerAgeKnown: Bool = false
@@ -151,6 +152,7 @@ final class CockpitStore {
             currentWallS = Int64(Date().timeIntervalSince1970)
             if isPopoverOpen {
                 syncHudPropertiesFromLatest()
+                Task { _ = await self.refreshGceStatus() }
             }
             updateTickTimer()
             emitMenuBarIfChanged()
@@ -160,7 +162,10 @@ final class CockpitStore {
     var isControlCentreOpen: Bool = false {
         didSet {
             currentWallS = Int64(Date().timeIntervalSince1970)
-            if isControlCentreOpen { syncHudPropertiesFromLatest() }
+            if isControlCentreOpen {
+                syncHudPropertiesFromLatest()
+                Task { _ = await self.refreshGceStatus() }
+            }
             updateTickTimer()
             emitMenuBarIfChanged()
         }
@@ -169,6 +174,7 @@ final class CockpitStore {
 
     // MARK: - Background Push State (Ignored by SwiftUI while HUD is closed)
 
+    @ObservationIgnored private var isRefreshingGceStatus: Bool = false
     @ObservationIgnored private var lastDaemonInstanceId: UInt64?
     @ObservationIgnored private var latestSnapshot: CockpitSnapshot?
     @ObservationIgnored private var latestShmFallback: ShmStatus?
@@ -304,6 +310,7 @@ final class CockpitStore {
 
         if hasVisibleSurface {
             syncHudPropertiesFromLatest()
+            Task { _ = await self.refreshGceStatus() }
         }
         updateTickTimer()
         emitMenuBarIfChanged()
@@ -328,6 +335,7 @@ final class CockpitStore {
 
         if hasVisibleSurface {
             syncHudPropertiesFromLatest()
+            Task { _ = await self.refreshGceStatus() }
         }
         updateTickTimer()
         emitMenuBarIfChanged()
@@ -828,6 +836,9 @@ final class CockpitStore {
                     stopAlerts.recordAccepted(leaseIds: leaseIds, stopsAll: stopsAll)
                     leaseIds.forEach { activeConnectionsByLeaseId[$0] = nil }
                     showBanner("\(outcome.label) · \(affected.count) lease(s)")
+                    if stopsAll {
+                        Task { _ = await self.refreshGceStatus() }
+                    }
                 case .error(let code, let message):
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
@@ -1055,6 +1066,81 @@ final class CockpitStore {
         await control(
             .clearUnresolvedHold(ClearUnresolvedHoldRequest(settlement_id: settlementId, note: note)),
             needsApproval: true, timeout: 10.0, read: acknowledged)
+    }
+
+    @discardableResult
+    func refreshGceStatus() async -> GceStatusView? {
+        guard !isRefreshingGceStatus else { return gceStatus }
+        isRefreshingGceStatus = true
+        defer { isRefreshingGceStatus = false }
+        let client = ipcClient
+        let key = "gce-status-\(UUID().uuidString.lowercased())"
+        guard let resp = try? await callDaemon({
+            try client.sendCommandV4(.getGceStatus, idempotencyKey: key, timeoutSec: 5.0)
+        }), resp.ok, case .gceStatus(let status) = resp.payload else { return nil }
+        gceStatus = status
+        return status
+    }
+
+    @discardableResult
+    func approveGceBuild(_ request: GceApprovalRequest) async -> ActionResult {
+        let res = await control(.approveGceBuild(request), needsApproval: true, timeout: 10.0) { payload in
+            guard case .gceApprovalIssued(let approval) = payload else { return nil }
+            return ActionResult(ok: true, message: "Approved GCE build \(approval.approval_id)")
+        }
+        _ = await refreshGceStatus()
+        return res
+    }
+
+    @discardableResult
+    func requestGceBuild(_ request: GceLeaseRequest) async -> ActionResult {
+        let res = await control(
+            .requestGceBuild(request), needsApproval: false, timeout: 30.0, keepKeyOnUnknownResult: true
+        ) { payload in
+            switch payload {
+            case .gceBuildAdmitted(let leaseId, _):
+                return ActionResult(ok: true, message: "Admitted GCE build \(leaseId)")
+            case .gceBuildRejected:
+                return ActionResult(ok: false, message: "GCE build rejected by policy")
+            default:
+                return nil
+            }
+        }
+        _ = await refreshGceStatus()
+        return res
+    }
+
+    @discardableResult
+    func stopGceBuilds(leaseIds: [String], reason: String) async -> ActionResult {
+        let ids = leaseIds.sorted()
+        guard !ids.isEmpty else {
+            return ActionResult(ok: false, message: "No GCE lease selected.")
+        }
+        let client = ipcClient
+        let req = PublicIpcRequest.stopGceBuilds(StopGceBuildsRequest(lease_ids: ids, reason: reason))
+        let key = retryKeys.key(for: req)
+        do {
+            let resp = try await callDaemon {
+                try client.sendCommandV4(req, idempotencyKey: key, timeoutSec: 10.0)
+            }
+            retryKeys.settle(req)
+            let result: ActionResult
+            switch resp.payload {
+            case .stopAccepted(let outcome, let affected, _) where resp.ok:
+                result = ActionResult(ok: true, message: "\(outcome.label): \(affected.count) GCE lease(s)")
+            case .error(let code, let message):
+                result = ActionResult(ok: false, message: Self.describe(code: code, message: message))
+            default:
+                result = ActionResult(ok: false, message: "The daemon sent an unexpected reply.")
+            }
+            _ = await refreshGceStatus()
+            return finish(result)
+        } catch {
+            return finish(ActionResult(
+                ok: false,
+                message: "GCE stop result unknown: \(error.localizedDescription). Check GCE status before retrying."
+            ))
+        }
     }
 
     func startDaemon() {

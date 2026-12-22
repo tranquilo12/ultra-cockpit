@@ -521,4 +521,69 @@ final class ContractDecodingTests: XCTestCase {
         XCTAssertEqual(SafetyEngine.primaryAgyFiveHourPct(snapshot: snapshotWithLabel("100% 5h")), 100)
         XCTAssertNil(SafetyEngine.primaryAgyFiveHourPct(snapshot: snapshotWithLabel("unavailable")))
     }
+
+    func testApproveGceBuildCanonicalHashMatchesRust() throws {
+        let spec = GceBuildSpec(
+            profile_id: "per",
+            owner_id: "RedOrca",
+            project_id: "my-ai-searcher-1681174227601",
+            zone: "us-central1-a",
+            machine_type: "e2-standard-8",
+            provisioning_model: .standard,
+            disk_size_gb: 60,
+            vm_image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+            service_account: "redorca-iso-builder@my-ai-searcher-1681174227601.iam.gserviceaccount.com",
+            network: "global/networks/default",
+            bootstrap_sha256: String(repeating: "a", count: 64),
+            bundle_gcs_uri: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/bundles/b1.tar.gz",
+            bundle_generation: "1700000000001",
+            bundle_sha256: String(repeating: "b", count: 64),
+            output_gcs_prefix: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds",
+            sleep_policy: .stopOnSleep
+        )
+        let req = PublicIpcRequest.approveGceBuild(
+            GceApprovalRequest(
+                spec: spec,
+                max_ttl_s: 3_600,
+                max_reservation_uusd: 341_250,
+                expires_wall_s: 1_797_000_900
+            )
+        )
+        XCTAssertEqual(
+            try req.canonicalRequestHash(),
+            "a68020025fbd9b1883d1978d069c20ad1b88e4e2238c27e74f33830e581751f6"
+        )
+
+        let status = GceStatusView(
+            gce_leases: [
+                GceLeaseView(
+                    lease_id: "gce-1", profile_id: "per", owner_id: "RedOrca", build_id: "b1",
+                    instance_name: "redorca-iso-b1", numeric_instance_id: "777",
+                    project_id: "my-ai-searcher-1681174227601", zone: "us-central1-a",
+                    machine_type: "e2-standard-8", disk_size_gb: 60, state: .running,
+                    sleep_policy: .stopOnSleep, hourly_rate_uusd: 315_000,
+                    reserved_uusd: 341_250, settled_uusd: nil, ttl_s: 3_600, tail_s: 300,
+                    created_wall_s: 1_797_000_000, deadline_wall_s: 1_797_003_600,
+                    stop_requested_wall_s: nil, release_confirmed_wall_s: nil,
+                    output_manifest_uri: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds/b1/manifest.json",
+                    last_error: nil
+                )
+            ],
+            pending_gce_approvals: [
+                GceApprovalSummaryView(
+                    approval_id: "gce-app-1", profile_id: "per", owner_id: "RedOrca",
+                    project_id: "my-ai-searcher-1681174227601", zone: "us-central1-a",
+                    machine_type: "e2-standard-8",
+                    bundle_sha256: String(repeating: "b", count: 64),
+                    bootstrap_sha256: String(repeating: "a", count: 64),
+                    max_ttl_s: 3_600, max_reservation_uusd: 341_250,
+                    expires_wall_s: 1_797_000_900, consumed_by_lease_id: nil
+                )
+            ],
+            open_count: 1
+        )
+        let encoded = try JSONEncoder().encode(status)
+        let decoded = try JSONDecoder().decode(GceStatusView.self, from: encoded)
+        XCTAssertEqual(decoded, status)
+    }
 }

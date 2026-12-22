@@ -958,7 +958,7 @@ fn three_settlement_branches_book_a_pooled_owner_budget() {
     );
     assert_eq!(limit, 460_000);
     let owners: i64 = scalar(conn, "SELECT COUNT(*) FROM owner_budgets");
-    assert_eq!(owners, 13);
+    assert_eq!(owners, 14);
     for id in ["a1", "a2", "a3", "a4"] {
         Row::new(id, Accelerator::L4Ada, "RELEASED")
             .insert(conn)

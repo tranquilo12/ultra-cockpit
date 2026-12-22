@@ -152,8 +152,8 @@ pub fn verified_rev21_plan() -> UltraPlanSpec {
             row("abliteration-studio", 320, 0, 0, 0),
             row("MoneyMatters", 0, 0, 0, 0),
             row("clean-system", 0, 0, 0, 0),
-            row("mag-collector", 0, 750, 500, 22_000),
-            row("interior-architect", 90, 650, 7_500, 3_000),
+            row("mag-collector", 0, 600, 500, 22_000),
+            row("interior-architect", 90, 500, 7_500, 3_000),
             row("t3code-voice", 40, 550, 1_000, 3_000),
             row("KeepApplying", 0, 500, 0, 0),
             row("ProgramReAcredication", 0, 400, 0, 0),
@@ -161,6 +161,7 @@ pub fn verified_rev21_plan() -> UltraPlanSpec {
             row("google-drive-reorganization", 0, 130, 0, 0),
             row("Parational/litellm-platform", 0, 120, 0, 0),
             row("ultra-cockpit", 50, 150, 0, 0),
+            row("RedOrca", 0, 300, 0, 0),
         ],
     }
 }
@@ -172,7 +173,14 @@ mod tests {
     #[test]
     fn rev21_budget_conserves_exactly() {
         let plan = verified_rev21_plan();
-        assert_eq!(plan.owners.len(), 13);
+        assert_eq!(plan.owners.len(), 14);
+        let red_orca = plan
+            .owners
+            .iter()
+            .find(|o| o.owner_id == "RedOrca")
+            .expect("RedOrca owner present");
+        assert_eq!(red_orca.gcp_uusd, MicroUsd(3_000_000));
+        assert_eq!(red_orca.colab_mcu, MilliCu::ZERO);
         assert_eq!(plan.verify_conservation(), Ok(()));
     }
 }

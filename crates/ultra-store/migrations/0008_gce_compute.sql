@@ -1,0 +1,175 @@
+-- Migration 0008: Phase 1 Standard GCE builder VMs + RedOrca ($3.00/mo) budget transfer
+--   - Populated-DB budget transfer: mag-collector -$1.50, interior-architect -$1.50, RedOrca +$3.00
+--   - Single-transition guard on gcp_spend_ledger (prevents double-count / post-settlement edits)
+--   - Separate STRICT tables: gce_approvals, gce_leases, gce_outbox
+
+-- Populated-DB transfer (no-op on empty fresh DBs, where migrations.rs seeds all 14 owners).
+UPDATE owner_budgets
+   SET gcp_limit_uusd = gcp_limit_uusd - 1500000
+ WHERE owner_id IN ('mag-collector', 'interior-architect')
+   AND EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'mag-collector')
+   AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca')
+   AND gcp_limit_uusd >= 1500000;
+
+INSERT INTO owner_budgets (
+    owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd,
+    flow_video_limit, flow_video_used, flow_music_limit, flow_music_used
+)
+SELECT 'RedOrca', 0, 0, 3000000, 0, 0, 0, 0, 0
+ WHERE EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'mag-collector')
+   AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca');
+
+-- Single-transition guard on gcp_spend_ledger: RESERVED -> SETTLED | CANCELLED exactly once.
+CREATE TRIGGER gcp_spend_ledger_update_guard
+BEFORE UPDATE ON gcp_spend_ledger
+BEGIN
+    SELECT CASE
+        WHEN NEW.entry_id IS NOT OLD.entry_id
+          OR NEW.idempotency_key IS NOT OLD.idempotency_key
+          OR NEW.owner_id IS NOT OLD.owner_id
+          OR NEW.project_id IS NOT OLD.project_id
+          OR NEW.route IS NOT OLD.route
+          OR NEW.reserved_uusd IS NOT OLD.reserved_uusd
+          OR NEW.created_wall_s IS NOT OLD.created_wall_s
+          OR NEW.profile_id IS NOT OLD.profile_id
+            THEN RAISE(ABORT, 'gcp_spend_ledger immutable columns cannot change')
+        WHEN OLD.state <> 'RESERVED'
+            THEN RAISE(ABORT, 'gcp_spend_ledger row is already terminal')
+        WHEN NEW.state NOT IN ('SETTLED', 'CANCELLED')
+            THEN RAISE(ABORT, 'gcp_spend_ledger invalid transition from RESERVED')
+        WHEN NEW.state = 'SETTLED' AND (NEW.settled_uusd IS NULL OR NEW.settled_uusd < 0 OR NEW.settled_wall_s IS NULL)
+            THEN RAISE(ABORT, 'gcp_spend_ledger SETTLED requires settled_uusd and settled_wall_s')
+        WHEN NEW.state = 'CANCELLED' AND NEW.settled_wall_s IS NULL
+            THEN RAISE(ABORT, 'gcp_spend_ledger CANCELLED requires settled_wall_s')
+    END;
+END;
+
+CREATE TABLE gce_approvals (
+    approval_id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES accounts(profile_id),
+    verified_subject_id TEXT NOT NULL CHECK(length(verified_subject_id) = 64),
+    owner_id TEXT NOT NULL REFERENCES owner_budgets(owner_id),
+    spec_json TEXT NOT NULL,
+    max_ttl_s INTEGER NOT NULL CHECK(max_ttl_s > 0 AND max_ttl_s <= 3600),
+    max_reservation_uusd INTEGER NOT NULL CHECK(max_reservation_uusd > 0),
+    created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
+    expires_wall_s INTEGER NOT NULL CHECK(expires_wall_s >= 0),
+    consumed_by_lease_id TEXT,
+    consumed_wall_s INTEGER,
+    revoked_wall_s INTEGER,
+    human_auth_nonce TEXT NOT NULL UNIQUE,
+    canonical_request_sha256 TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER gce_approvals_no_delete
+BEFORE DELETE ON gce_approvals
+BEGIN
+    SELECT RAISE(ABORT, 'DELETE forbidden on gce_approvals');
+END;
+
+CREATE TRIGGER gce_approvals_immutable
+BEFORE UPDATE ON gce_approvals
+BEGIN
+    SELECT CASE
+        WHEN NEW.approval_id IS NOT OLD.approval_id
+          OR NEW.profile_id IS NOT OLD.profile_id
+          OR NEW.verified_subject_id IS NOT OLD.verified_subject_id
+          OR NEW.owner_id IS NOT OLD.owner_id
+          OR NEW.spec_json IS NOT OLD.spec_json
+          OR NEW.max_ttl_s IS NOT OLD.max_ttl_s
+          OR NEW.max_reservation_uusd IS NOT OLD.max_reservation_uusd
+          OR NEW.created_wall_s IS NOT OLD.created_wall_s
+          OR NEW.expires_wall_s IS NOT OLD.expires_wall_s
+          OR NEW.human_auth_nonce IS NOT OLD.human_auth_nonce
+          OR NEW.canonical_request_sha256 IS NOT OLD.canonical_request_sha256
+            THEN RAISE(ABORT, 'gce approval bindings are immutable')
+        WHEN OLD.consumed_by_lease_id IS NOT NULL OR OLD.revoked_wall_s IS NOT NULL
+            THEN RAISE(ABORT, 'gce approval already consumed or revoked')
+    END;
+END;
+
+CREATE TABLE gce_leases (
+    lease_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    profile_id TEXT NOT NULL REFERENCES accounts(profile_id),
+    verified_subject_id TEXT NOT NULL CHECK(length(verified_subject_id) = 64),
+    owner_id TEXT NOT NULL REFERENCES owner_budgets(owner_id),
+    approval_id TEXT NOT NULL REFERENCES gce_approvals(approval_id),
+    spend_entry_id INTEGER NOT NULL REFERENCES gcp_spend_ledger(entry_id),
+    build_id TEXT NOT NULL,
+    request_uuid TEXT NOT NULL UNIQUE,
+    instance_name TEXT NOT NULL UNIQUE,
+    numeric_instance_id TEXT,
+    project_id TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    machine_type TEXT NOT NULL,
+    disk_size_gb INTEGER NOT NULL CHECK(disk_size_gb >= 20 AND disk_size_gb <= 100),
+    provisioning_model TEXT NOT NULL CHECK(provisioning_model = 'STANDARD'),
+    spec_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN (
+        'RESERVED',
+        'STARTING',
+        'RUNNING',
+        'UNKNOWN',
+        'STOP_REQUESTED',
+        'RELEASE_CONFIRMED',
+        'SETTLED',
+        'VOIDED'
+    )),
+    sleep_policy TEXT NOT NULL DEFAULT 'STOP_ON_SLEEP'
+        CHECK(sleep_policy IN ('STOP_ON_SLEEP', 'KEEP_RUNNING')),
+    hourly_rate_uusd INTEGER NOT NULL CHECK(hourly_rate_uusd > 0),
+    reserved_uusd INTEGER NOT NULL CHECK(reserved_uusd > 0),
+    settled_uusd INTEGER CHECK(settled_uusd IS NULL OR settled_uusd >= 0),
+    ttl_s INTEGER NOT NULL CHECK(ttl_s > 0 AND ttl_s <= 3600),
+    tail_s INTEGER NOT NULL CHECK(tail_s >= 0),
+    created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
+    started_wall_s INTEGER,
+    deadline_wall_s INTEGER,
+    deadline_monotonic_ns INTEGER CHECK(deadline_monotonic_ns IS NULL OR deadline_monotonic_ns >= 0),
+    stop_requested_wall_s INTEGER,
+    release_confirmed_wall_s INTEGER,
+    settled_wall_s INTEGER,
+    create_operation_name TEXT,
+    create_sent INTEGER NOT NULL DEFAULT 0 CHECK(create_sent IN (0, 1)),
+    create_refused INTEGER NOT NULL DEFAULT 0 CHECK(create_refused IN (0, 1)),
+    output_manifest_uri TEXT NOT NULL,
+    last_error TEXT
+) STRICT;
+
+CREATE TRIGGER gce_leases_no_delete
+BEFORE DELETE ON gce_leases
+BEGIN
+    SELECT RAISE(ABORT, 'DELETE forbidden on gce_leases');
+END;
+
+CREATE TRIGGER gce_leases_guard
+BEFORE UPDATE ON gce_leases
+BEGIN
+    SELECT CASE
+        WHEN OLD.state IN ('SETTLED', 'VOIDED')
+            THEN RAISE(ABORT, 'gce lease is terminal')
+        WHEN OLD.stop_requested_wall_s IS NOT NULL AND NEW.stop_requested_wall_s IS NULL
+            THEN RAISE(ABORT, 'gce stop latch is permanent')
+        WHEN OLD.stop_requested_wall_s IS NOT NULL AND NEW.state IN ('STARTING', 'RUNNING')
+            THEN RAISE(ABORT, 'stopped gce lease cannot restart')
+        WHEN NEW.state = 'VOIDED' AND OLD.create_sent = 1 AND NEW.create_refused = 0
+            THEN RAISE(ABORT, 'sent gce create cannot be voided without proven refusal')
+    END;
+END;
+
+CREATE TABLE gce_outbox (
+    outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    lease_id TEXT NOT NULL REFERENCES gce_leases(lease_id),
+    effect_kind TEXT NOT NULL CHECK(effect_kind IN ('CREATE_INSTANCE', 'DELETE_INSTANCE')),
+    request_uuid TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'DISPATCHED', 'ACKED', 'FAILED')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    last_error TEXT,
+    created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
+    updated_wall_s INTEGER NOT NULL CHECK(updated_wall_s >= 0)
+) STRICT;
+
+CREATE INDEX idx_gce_leases_state ON gce_leases(state, created_wall_s DESC);
+CREATE INDEX idx_gce_outbox_pending ON gce_outbox(effect_kind, status, outbox_id ASC);

@@ -16,6 +16,7 @@ pub mod calibration;
 pub mod config;
 pub mod error;
 pub mod gate_probes;
+pub mod gce;
 mod http;
 pub mod jupyter;
 #[cfg(target_os = "macos")]
@@ -45,6 +46,11 @@ pub use calibration::{
 };
 pub use config::EndpointConfig;
 pub use error::ProviderError;
+pub use gce::{
+    GceDeleteOutcome, GceEndpointConfig, GceInsertOutcome, GceInsertRequest, GceInstanceInfo,
+    GceObserver, GceOperationState, GceProvisioner, GceTerminator, HttpGceClient,
+    MAX_STARTUP_SCRIPT_BYTES, build_insert_payload,
+};
 pub use jupyter::{ExecutionOutput, JupyterClient, ProxyHttpReply, ProxyWebSocket, ProxyWsMessage};
 pub use observer::{ColabObserver, Observer};
 pub use provisioner::{ColabProvisioner, DEFAULT_PINNED_RUNTIME_VERSION, Provisioner};

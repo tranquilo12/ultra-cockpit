@@ -186,7 +186,59 @@ fn every_request() -> Vec<(PublicIpcRequest, IpcTier)> {
             },
             ReadOnly,
         ),
+        (
+            R::ApproveGceBuild(sample_gce_approval()),
+            HumanGated,
+        ),
+        (
+            R::RequestGceBuild(GceLeaseRequest {
+                spec: sample_gce_spec(),
+                ttl_s: Seconds(3_600),
+                tail_s: None,
+                approval_id: s("gce-app-1"),
+                build_id: s("build-1"),
+            }),
+            SignedClient,
+        ),
+        (
+            R::StopGceBuilds {
+                lease_ids: vec![s("gce-1")],
+                reason: s("stop"),
+            },
+            EmergencyStop,
+        ),
+        (R::GetGceStatus, ReadOnly),
     ]
+}
+
+fn sample_gce_spec() -> GceBuildSpec {
+    GceBuildSpec {
+        profile_id: s("per"),
+        owner_id: s("RedOrca"),
+        project_id: s("my-ai-searcher-1681174227601"),
+        zone: s("us-central1-a"),
+        machine_type: s("e2-standard-8"),
+        provisioning_model: ultra_domain::GceProvisioningModel::Standard,
+        disk_size_gb: 60,
+        vm_image: s("projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"),
+        service_account: s("redorca-iso-builder@my-ai-searcher-1681174227601.iam.gserviceaccount.com"),
+        network: s("global/networks/default"),
+        bootstrap_sha256: s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        bundle_gcs_uri: s("gs://my-ai-searcher-1681174227601-batch-processing/redorca/bundles/b1.tar.gz"),
+        bundle_generation: s("1700000000001"),
+        bundle_sha256: s("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        output_gcs_prefix: s("gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds"),
+        sleep_policy: SleepPolicy::StopOnSleep,
+    }
+}
+
+fn sample_gce_approval() -> GceApprovalRequest {
+    GceApprovalRequest {
+        spec: sample_gce_spec(),
+        max_ttl_s: Seconds(3_600),
+        max_reservation_uusd: MicroUsd(341_250),
+        expires_wall_s: 1_797_000_900,
+    }
 }
 
 fn variant_name(request: &PublicIpcRequest) -> String {
@@ -219,7 +271,7 @@ fn every_public_request_has_its_tier_and_the_table_covers_all_variants() {
     }
     let covered: BTreeSet<String> = table.iter().map(|(r, _)| variant_name(r)).collect();
     assert_eq!(covered, names_that_serde_accepts());
-    assert_eq!(covered.len(), 27);
+    assert_eq!(covered.len(), 31);
 }
 
 #[test]
@@ -344,6 +396,72 @@ fn every_response_payload_survives_json_and_postcard() {
             code: s("c"),
             message: s("m"),
         },
+        PublicIpcPayload::GceApprovalIssued(GceApprovalSummaryView {
+            approval_id: s("gce-app-1"),
+            profile_id: s("per"),
+            owner_id: s("RedOrca"),
+            project_id: s("my-ai-searcher-1681174227601"),
+            zone: s("us-central1-a"),
+            machine_type: s("e2-standard-8"),
+            bundle_sha256: s("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            bootstrap_sha256: s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            max_ttl_s: Seconds(3_600),
+            max_reservation_uusd: MicroUsd(341_250),
+            expires_wall_s: 1_797_000_900,
+            consumed_by_lease_id: None,
+        }),
+        PublicIpcPayload::GceBuildAdmitted {
+            lease_id: s("gce-1"),
+            decision: ultra_domain::GceAdmissionDecision {
+                allowed: true,
+                hourly_rate_uusd: MicroUsd(315_000),
+                reserved_uusd: MicroUsd(341_250),
+                projected_monthly_uusd: MicroUsd(2_472_952),
+                projected_hourly_uusd: MicroUsd(315_000),
+                reasons: vec![],
+            },
+        },
+        PublicIpcPayload::GceBuildRejected {
+            decision: ultra_domain::GceAdmissionDecision {
+                allowed: false,
+                hourly_rate_uusd: MicroUsd(315_000),
+                reserved_uusd: MicroUsd(341_250),
+                projected_monthly_uusd: MicroUsd(3_500_000),
+                projected_hourly_uusd: MicroUsd(600_000),
+                reasons: vec![ultra_domain::GceAdmissionBlockReason::ApprovalMissing],
+            },
+        },
+        PublicIpcPayload::GceStatus(GceStatusView {
+            gce_leases: vec![GceLeaseView {
+                lease_id: s("gce-1"),
+                profile_id: s("per"),
+                owner_id: s("RedOrca"),
+                build_id: s("b1"),
+                instance_name: s("redorca-iso-b1"),
+                numeric_instance_id: Some(s("777")),
+                project_id: s("my-ai-searcher-1681174227601"),
+                zone: s("us-central1-a"),
+                machine_type: s("e2-standard-8"),
+                disk_size_gb: 60,
+                state: ultra_domain::GceLeaseState::Running,
+                sleep_policy: SleepPolicy::StopOnSleep,
+                hourly_rate_uusd: MicroUsd(315_000),
+                reserved_uusd: MicroUsd(341_250),
+                settled_uusd: None,
+                ttl_s: Seconds(3_600),
+                tail_s: Seconds(300),
+                created_wall_s: 1_797_000_000,
+                deadline_wall_s: Some(1_797_003_600),
+                stop_requested_wall_s: None,
+                release_confirmed_wall_s: None,
+                output_manifest_uri: s(
+                    "gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds/b1/manifest.json",
+                ),
+                last_error: None,
+            }],
+            pending_gce_approvals: vec![],
+            open_count: 1,
+        }),
     ];
     for payload in payloads {
         round_trip(&PublicIpcResponse {
@@ -584,4 +702,35 @@ fn remaining_release_2_views_round_trip() {
         colab_remaining_mcu: MilliCu(4),
     });
     round_trip(&IpcTier::ReadOnly);
+}
+
+#[test]
+fn approve_gce_build_canonical_hash_matches_swift() {
+    let request = PublicIpcRequest::ApproveGceBuild(sample_gce_approval());
+    let canonical = String::from_utf8(request.canonical_json().unwrap()).unwrap();
+    assert_eq!(
+        canonical,
+        concat!(
+            r#"{"ApproveGceBuild":{"expires_wall_s":1797000900,"#,
+            r#""max_reservation_uusd":341250,"max_ttl_s":3600,"#,
+            r#""spec":{"bootstrap_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
+            r#""bundle_gcs_uri":"gs://my-ai-searcher-1681174227601-batch-processing/redorca/bundles/b1.tar.gz","#,
+            r#""bundle_generation":"1700000000001","#,
+            r#""bundle_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
+            r#""disk_size_gb":60,"machine_type":"e2-standard-8","#,
+            r#""network":"global/networks/default","#,
+            r#""output_gcs_prefix":"gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds","#,
+            r#""owner_id":"RedOrca","profile_id":"per","#,
+            r#""project_id":"my-ai-searcher-1681174227601","#,
+            r#""provisioning_model":"Standard","#,
+            r#""service_account":"redorca-iso-builder@my-ai-searcher-1681174227601.iam.gserviceaccount.com","#,
+            r#""sleep_policy":"StopOnSleep","#,
+            r#""vm_image":"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64","#,
+            r#""zone":"us-central1-a"}}}"#
+        )
+    );
+    assert_eq!(
+        request.canonical_request_hash().unwrap(),
+        "a68020025fbd9b1883d1978d069c20ad1b88e4e2238c27e74f33830e581751f6"
+    );
 }

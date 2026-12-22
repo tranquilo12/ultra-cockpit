@@ -1,0 +1,1189 @@
+//! SQLite persistence for Phase 1 Standard GCE builder VM leases.
+//!
+//! All admission checks, approval consumption, single-row `gcp_spend_ledger` reservations,
+//! lease transitions, and outbox intents run atomically inside `BEGIN IMMEDIATE` transactions.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use ultra_contract::{GceApprovalSummaryView, GceLeaseView, GceStatusView};
+use ultra_domain::{
+    AdmissionPolicy, GceAdmissionDecision, GceAdmissionInput, GceApprovalBinding, GceBuildSpec,
+    GceLeaseState, GceProvisioningModel, MicroUsd, PHASE1_GCE_DEFAULT_TAIL_S, Seconds,
+    SleepPolicy, evaluate_gce_admission,
+};
+use uuid::Uuid;
+
+use crate::{StoreError, append_audit_event, writer::LedgerWriter};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGceApproval {
+    pub approval_id: String,
+    pub profile_id: String,
+    pub verified_subject_id: String,
+    pub owner_id: String,
+    pub spec: GceBuildSpec,
+    pub max_ttl_s: Seconds,
+    pub max_reservation_uusd: MicroUsd,
+    pub created_wall_s: i64,
+    pub expires_wall_s: i64,
+    pub human_auth_nonce: String,
+    pub canonical_request_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GceAdmissionRequest {
+    pub idempotency_key: String,
+    pub approval_id: String,
+    pub build_id: String,
+    pub spec: GceBuildSpec,
+    pub ttl_s: Seconds,
+    pub tail_s: Option<Seconds>,
+    pub wall_s: i64,
+    pub monotonic_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceAdmissionOutcome {
+    pub lease_id: Option<String>,
+    pub decision: GceAdmissionDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GceLeaseRecord {
+    pub lease_id: String,
+    pub profile_id: String,
+    pub verified_subject_id: String,
+    pub owner_id: String,
+    pub approval_id: String,
+    pub spend_entry_id: i64,
+    pub build_id: String,
+    pub request_uuid: String,
+    pub instance_name: String,
+    pub numeric_instance_id: Option<String>,
+    pub project_id: String,
+    pub zone: String,
+    pub machine_type: String,
+    pub disk_size_gb: u32,
+    pub provisioning_model: GceProvisioningModel,
+    pub spec: GceBuildSpec,
+    pub state: GceLeaseState,
+    pub sleep_policy: SleepPolicy,
+    pub hourly_rate_uusd: MicroUsd,
+    pub reserved_uusd: MicroUsd,
+    pub settled_uusd: Option<MicroUsd>,
+    pub ttl_s: Seconds,
+    pub tail_s: Seconds,
+    pub created_wall_s: i64,
+    pub started_wall_s: Option<i64>,
+    pub deadline_wall_s: Option<i64>,
+    pub deadline_monotonic_ns: Option<u64>,
+    pub stop_requested_wall_s: Option<i64>,
+    pub release_confirmed_wall_s: Option<i64>,
+    pub settled_wall_s: Option<i64>,
+    pub create_operation_name: Option<String>,
+    pub create_sent: bool,
+    pub create_refused: bool,
+    pub output_manifest_uri: String,
+    pub last_error: Option<String>,
+}
+
+impl GceLeaseRecord {
+    pub fn to_view(&self) -> GceLeaseView {
+        GceLeaseView {
+            lease_id: self.lease_id.clone(),
+            profile_id: self.profile_id.clone(),
+            owner_id: self.owner_id.clone(),
+            build_id: self.build_id.clone(),
+            instance_name: self.instance_name.clone(),
+            numeric_instance_id: self.numeric_instance_id.clone(),
+            project_id: self.project_id.clone(),
+            zone: self.zone.clone(),
+            machine_type: self.machine_type.clone(),
+            disk_size_gb: self.disk_size_gb,
+            state: self.state,
+            sleep_policy: self.sleep_policy,
+            hourly_rate_uusd: self.hourly_rate_uusd,
+            reserved_uusd: self.reserved_uusd,
+            settled_uusd: self.settled_uusd,
+            ttl_s: self.ttl_s,
+            tail_s: self.tail_s,
+            created_wall_s: self.created_wall_s,
+            deadline_wall_s: self.deadline_wall_s,
+            stop_requested_wall_s: self.stop_requested_wall_s,
+            release_confirmed_wall_s: self.release_confirmed_wall_s,
+            output_manifest_uri: self.output_manifest_uri.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GceOutboxItem {
+    pub outbox_id: i64,
+    pub lease_id: String,
+    pub effect_kind: String,
+    pub request_uuid: String,
+    pub status: String,
+    pub attempts: i64,
+}
+
+fn parse_sleep_policy(s: &str) -> SleepPolicy {
+    if s == "KEEP_RUNNING" {
+        SleepPolicy::KeepRunning
+    } else {
+        SleepPolicy::StopOnSleep
+    }
+}
+
+fn sleep_policy_str(p: SleepPolicy) -> &'static str {
+    match p {
+        SleepPolicy::StopOnSleep => "STOP_ON_SLEEP",
+        SleepPolicy::KeepRunning => "KEEP_RUNNING",
+    }
+}
+
+fn read_gce_lease_row(r: &rusqlite::Row<'_>) -> Result<GceLeaseRecord, rusqlite::Error> {
+    let spec_json: String = r.get(15)?;
+    let spec: GceBuildSpec = serde_json::from_str(&spec_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let prov_s: String = r.get(14)?;
+    let state_s: String = r.get(16)?;
+    let sleep_s: String = r.get(17)?;
+    Ok(GceLeaseRecord {
+        lease_id: r.get(0)?,
+        profile_id: r.get(1)?,
+        verified_subject_id: r.get(2)?,
+        owner_id: r.get(3)?,
+        approval_id: r.get(4)?,
+        spend_entry_id: r.get(5)?,
+        build_id: r.get(6)?,
+        request_uuid: r.get(7)?,
+        instance_name: r.get(8)?,
+        numeric_instance_id: r.get(9)?,
+        project_id: r.get(10)?,
+        zone: r.get(11)?,
+        machine_type: r.get(12)?,
+        disk_size_gb: u32::try_from(r.get::<_, i64>(13)?).unwrap_or(0),
+        provisioning_model: GceProvisioningModel::parse(&prov_s)
+            .unwrap_or(GceProvisioningModel::Standard),
+        spec,
+        state: GceLeaseState::parse(&state_s).unwrap_or(GceLeaseState::Unknown),
+        sleep_policy: parse_sleep_policy(&sleep_s),
+        hourly_rate_uusd: MicroUsd(r.get(18)?),
+        reserved_uusd: MicroUsd(r.get(19)?),
+        settled_uusd: r.get::<_, Option<i64>>(20)?.map(MicroUsd),
+        ttl_s: Seconds(u64::try_from(r.get::<_, i64>(21)?).unwrap_or(0)),
+        tail_s: Seconds(u64::try_from(r.get::<_, i64>(22)?).unwrap_or(0)),
+        created_wall_s: r.get(23)?,
+        started_wall_s: r.get(24)?,
+        deadline_wall_s: r.get(25)?,
+        deadline_monotonic_ns: r
+            .get::<_, Option<i64>>(26)?
+            .and_then(|v| u64::try_from(v).ok()),
+        stop_requested_wall_s: r.get(27)?,
+        release_confirmed_wall_s: r.get(28)?,
+        settled_wall_s: r.get(29)?,
+        create_operation_name: r.get(30)?,
+        create_sent: r.get::<_, i64>(31)? != 0,
+        create_refused: r.get::<_, i64>(32)? != 0,
+        output_manifest_uri: r.get(33)?,
+        last_error: r.get(34)?,
+    })
+}
+
+const GCE_LEASE_SELECT: &str = "
+    SELECT lease_id, profile_id, verified_subject_id, owner_id, approval_id, spend_entry_id,
+           build_id, request_uuid, instance_name, numeric_instance_id, project_id, zone,
+           machine_type, disk_size_gb, provisioning_model, spec_json, state, sleep_policy,
+           hourly_rate_uusd, reserved_uusd, settled_uusd, ttl_s, tail_s, created_wall_s,
+           started_wall_s, deadline_wall_s, deadline_monotonic_ns, stop_requested_wall_s,
+           release_confirmed_wall_s, settled_wall_s, create_operation_name, create_sent,
+           create_refused, output_manifest_uri, last_error
+      FROM gce_leases";
+
+pub(crate) fn read_open_gce_lease_ids(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='gce_leases')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT lease_id FROM gce_leases WHERE state NOT IN ('SETTLED', 'VOIDED') ORDER BY lease_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+}
+
+pub(crate) fn stop_gce_leases_in_tx(
+    tx: &Transaction<'_>,
+    ids: &[String],
+    reason: &str,
+    wall_s: i64,
+) -> Result<(Vec<String>, Vec<i64>), StoreError> {
+    let mut affected = Vec::new();
+    let mut outbox_ids = Vec::new();
+    for id in ids {
+        let row: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT state, create_sent, spend_entry_id FROM gce_leases WHERE lease_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((state_s, create_sent, spend_entry_id)) = row else {
+            continue;
+        };
+        let state = GceLeaseState::parse(&state_s).unwrap_or(GceLeaseState::Unknown);
+        if state.is_terminal() || state == GceLeaseState::ReleaseConfirmed {
+            continue;
+        }
+        affected.push(id.clone());
+        tx.execute(
+            "UPDATE gce_leases SET stop_requested_wall_s = COALESCE(stop_requested_wall_s, ?2) WHERE lease_id = ?1",
+            params![id, wall_s],
+        )?;
+        if create_sent == 0 && matches!(state, GceLeaseState::Reserved | GceLeaseState::Starting) {
+            // Unsent create: void lease and cancel the single gcp_spend_ledger reservation row.
+            tx.execute(
+                "UPDATE gce_leases SET state = 'VOIDED', last_error = ?2 WHERE lease_id = ?1",
+                params![id, reason],
+            )?;
+            tx.execute(
+                "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
+                  WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE' AND status = 'PENDING'",
+                params![id, wall_s],
+            )?;
+            tx.execute(
+                "UPDATE gcp_spend_ledger SET state = 'CANCELLED', settled_uusd = 0, settled_wall_s = ?2
+                  WHERE entry_id = ?1 AND state = 'RESERVED'",
+                params![spend_entry_id, wall_s],
+            )?;
+            append_audit_event(
+                tx,
+                wall_s,
+                "INFO",
+                &format!("GCE lease {id} voided before dispatch ({reason}); reservation cancelled"),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE gce_leases SET state = 'STOP_REQUESTED', last_error = ?2 WHERE lease_id = ?1",
+                params![id, reason],
+            )?;
+            let del_key = format!("gce-del:{id}");
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT outbox_id FROM gce_outbox WHERE idempotency_key = ?1",
+                    params![del_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let oid = if let Some(eid) = existing {
+                eid
+            } else {
+                let req_uuid = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO gce_outbox(idempotency_key, lease_id, effect_kind, request_uuid, status, attempts, created_wall_s, updated_wall_s)
+                     VALUES (?1, ?2, 'DELETE_INSTANCE', ?3, 'PENDING', 0, ?4, ?4)",
+                    params![del_key, id, req_uuid, wall_s],
+                )?;
+                tx.last_insert_rowid()
+            };
+            outbox_ids.push(oid);
+            append_audit_event(
+                tx,
+                wall_s,
+                "WARN",
+                &format!("GCE lease {id} stop latched ({reason})"),
+            )?;
+        }
+    }
+    Ok((affected, outbox_ids))
+}
+
+impl LedgerWriter {
+    pub fn issue_gce_approval(&mut self, approval: &NewGceApproval) -> Result<(), StoreError> {
+        let spec_json = serde_json::to_string(&approval.spec)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO gce_approvals(
+                approval_id, profile_id, verified_subject_id, owner_id, spec_json,
+                max_ttl_s, max_reservation_uusd, created_wall_s, expires_wall_s,
+                human_auth_nonce, canonical_request_sha256
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                approval.approval_id,
+                approval.profile_id,
+                approval.verified_subject_id,
+                approval.owner_id,
+                spec_json,
+                i64::try_from(approval.max_ttl_s.0).unwrap_or(i64::MAX),
+                approval.max_reservation_uusd.0,
+                approval.created_wall_s,
+                approval.expires_wall_s,
+                approval.human_auth_nonce,
+                approval.canonical_request_sha256,
+            ],
+        )?;
+        append_audit_event(
+            &tx,
+            approval.created_wall_s,
+            "INFO",
+            &format!(
+                "GCE approval issued: {} ({} · {} · {} · max {})",
+                approval.approval_id,
+                approval.owner_id,
+                approval.spec.machine_type,
+                approval.spec.zone,
+                approval.max_reservation_uusd.format_usd()
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn admit_gce_lease(
+        &mut self,
+        policy: &AdmissionPolicy,
+        req: &GceAdmissionRequest,
+    ) -> Result<GceAdmissionOutcome, StoreError> {
+        let idem_key = format!("gce-admit:{}", req.idempotency_key);
+        let cmd_sha = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &req.approval_id,
+            &req.build_id,
+            &req.spec,
+            req.ttl_s,
+            req.tail_s,
+        ))?));
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((saved_sha, saved_resp)) = tx
+            .query_row(
+                "SELECT command_sha256, response_json FROM idempotency_keys WHERE idempotency_key = ?1",
+                params![idem_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if saved_sha != cmd_sha {
+                return Err(StoreError::IdempotencyConflict(idem_key));
+            }
+            return Ok(serde_json::from_str(&saved_resp)?);
+        }
+
+        let recon_pending: bool = tx.query_row(
+            "SELECT reconciliation_pending <> 0 FROM ledger_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let verified_subject: Option<String> = tx
+            .query_row(
+                "SELECT verified_subject_id FROM accounts WHERE profile_id = ?1",
+                params![req.spec.profile_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let owner_budget: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT gcp_limit_uusd, gcp_used_uusd FROM owner_budgets WHERE owner_id = ?1",
+                params![req.spec.owner_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((gcp_limit, gcp_used)) = owner_budget else {
+            return Err(StoreError::OwnerNotFound(req.spec.owner_id.clone()));
+        };
+        let open_reserved_for_owner: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(reserved_uusd), 0) FROM gcp_spend_ledger
+              WHERE owner_id = ?1 AND state = 'RESERVED'",
+            params![req.spec.owner_id],
+            |r| r.get(0),
+        )?;
+        let owner_remaining = MicroUsd(gcp_limit.saturating_sub(gcp_used).saturating_sub(open_reserved_for_owner));
+
+        let monthly_settled: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(settled_uusd), 0) FROM gcp_spend_ledger
+              WHERE profile_id = ?1 AND state = 'SETTLED'",
+            params![req.spec.profile_id],
+            |r| r.get(0),
+        )?;
+        let monthly_reserved: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(reserved_uusd), 0) FROM gcp_spend_ledger
+              WHERE profile_id = ?1 AND state = 'RESERVED'",
+            params![req.spec.profile_id],
+            |r| r.get(0),
+        )?;
+        let trailing_hour: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN state = 'SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0)
+               FROM gcp_spend_ledger
+              WHERE profile_id = ?1 AND state <> 'CANCELLED' AND created_wall_s >= ?2",
+            params![req.spec.profile_id, req.wall_s.saturating_sub(3_600)],
+            |r| r.get(0),
+        )?;
+        let open_gce_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM gce_leases WHERE state NOT IN ('SETTLED', 'VOIDED')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let approval_binding: Option<GceApprovalBinding> = tx
+            .query_row(
+                "SELECT spec_json, verified_subject_id, max_ttl_s, max_reservation_uusd,
+                        expires_wall_s, consumed_by_lease_id IS NOT NULL, revoked_wall_s IS NOT NULL
+                   FROM gce_approvals WHERE approval_id = ?1",
+                params![req.approval_id],
+                |r| {
+                    let spec_s: String = r.get(0)?;
+                    let spec: GceBuildSpec = serde_json::from_str(&spec_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(GceApprovalBinding {
+                        spec,
+                        verified_subject_id: r.get(1)?,
+                        max_ttl_s: Seconds(u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0)),
+                        max_reservation_uusd: MicroUsd(r.get(3)?),
+                        expires_wall_s: r.get(4)?,
+                        consumed: r.get::<_, i64>(5)? != 0,
+                        revoked: r.get::<_, i64>(6)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+
+        let tail_s = req.tail_s.unwrap_or(Seconds(PHASE1_GCE_DEFAULT_TAIL_S));
+        let decision = evaluate_gce_admission(
+            policy,
+            &GceAdmissionInput {
+                now_wall_s: req.wall_s,
+                spec: req.spec.clone(),
+                verified_subject_id: verified_subject.clone(),
+                ttl_s: req.ttl_s,
+                tail_s,
+                reconciliation_pending: recon_pending,
+                open_gce_lease_count: usize::try_from(open_gce_count.max(0)).unwrap_or(usize::MAX),
+                monthly_settled_uusd: MicroUsd(monthly_settled),
+                monthly_reserved_in_flight_uusd: MicroUsd(monthly_reserved),
+                trailing_hour_spend_uusd: MicroUsd(trailing_hour),
+                owner_remaining_uusd: owner_remaining,
+                approval: approval_binding,
+            },
+        );
+
+        if !decision.allowed {
+            let outcome = GceAdmissionOutcome {
+                lease_id: None,
+                decision,
+            };
+            let resp_json = serde_json::to_string(&outcome)?;
+            tx.execute(
+                "INSERT INTO idempotency_keys(idempotency_key, command_sha256, response_json, created_wall_s)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![idem_key, cmd_sha, resp_json, req.wall_s],
+            )?;
+            tx.commit()?;
+            return Ok(outcome);
+        }
+
+        let lease_id = format!("gce-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let request_uuid = Uuid::new_v4().to_string();
+        let instance_name = format!(
+            "uc-iso-{}",
+            &Uuid::new_v4().simple().to_string()[..16]
+        );
+        let output_manifest_uri = format!(
+            "{}/{}/manifest.json",
+            req.spec.output_gcs_prefix.trim_end_matches('/'),
+            req.build_id
+        );
+        let spec_json = serde_json::to_string(&req.spec)?;
+        let verified_subject = verified_subject.ok_or_else(|| {
+            StoreError::Domain("verified subject disappeared during admission".into())
+        })?;
+
+        // 1. Single reservation row in gcp_spend_ledger.
+        let spend_key = format!("gce-spend:{lease_id}");
+        tx.execute(
+            "INSERT INTO gcp_spend_ledger(
+                idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s, profile_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'RESERVED', ?6, ?7)",
+            params![
+                spend_key,
+                req.spec.owner_id,
+                req.spec.project_id,
+                format!("gce:{}:{}", req.spec.machine_type, req.spec.zone),
+                decision.reserved_uusd.0,
+                req.wall_s,
+                req.spec.profile_id,
+            ],
+        )?;
+        let spend_entry_id = tx.last_insert_rowid();
+
+        // 2. Consume approval atomically.
+        tx.execute(
+            "UPDATE gce_approvals SET consumed_by_lease_id = ?2, consumed_wall_s = ?3
+              WHERE approval_id = ?1 AND consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL",
+            params![req.approval_id, lease_id, req.wall_s],
+        )?;
+
+        // 3. Insert lease & CREATE_INSTANCE outbox intent.
+        let deadline_wall_s = req.wall_s.saturating_add(i64::try_from(req.ttl_s.0).unwrap_or(3_600));
+        let deadline_mono = i64::try_from(
+            req.monotonic_ns
+                .saturating_add(req.ttl_s.0.saturating_mul(1_000_000_000)),
+        )
+        .ok();
+        tx.execute(
+            "INSERT INTO gce_leases(
+                lease_id, idempotency_key, profile_id, verified_subject_id, owner_id,
+                approval_id, spend_entry_id, build_id, request_uuid, instance_name,
+                project_id, zone, machine_type, disk_size_gb, provisioning_model,
+                spec_json, state, sleep_policy, hourly_rate_uusd, reserved_uusd,
+                ttl_s, tail_s, created_wall_s, deadline_wall_s, deadline_monotonic_ns,
+                output_manifest_uri
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, 'RESERVED', ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24,
+                ?25
+             )",
+            params![
+                lease_id,
+                idem_key,
+                req.spec.profile_id,
+                verified_subject,
+                req.spec.owner_id,
+                req.approval_id,
+                spend_entry_id,
+                req.build_id,
+                request_uuid,
+                instance_name,
+                req.spec.project_id,
+                req.spec.zone,
+                req.spec.machine_type,
+                i64::from(req.spec.disk_size_gb),
+                req.spec.provisioning_model.as_str(),
+                spec_json,
+                sleep_policy_str(req.spec.sleep_policy),
+                decision.hourly_rate_uusd.0,
+                decision.reserved_uusd.0,
+                i64::try_from(req.ttl_s.0).unwrap_or(3_600),
+                i64::try_from(tail_s.0).unwrap_or(300),
+                req.wall_s,
+                deadline_wall_s,
+                deadline_mono,
+                output_manifest_uri,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO gce_outbox(idempotency_key, lease_id, effect_kind, request_uuid, status, attempts, created_wall_s, updated_wall_s)
+             VALUES (?1, ?2, 'CREATE_INSTANCE', ?3, 'PENDING', 0, ?4, ?4)",
+            params![format!("gce-create:{lease_id}"), lease_id, request_uuid, req.wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            req.wall_s,
+            "INFO",
+            &format!(
+                "GCE lease admitted: {lease_id} ({instance_name}, {}, reserved {})",
+                req.spec.machine_type,
+                decision.reserved_uusd.format_usd()
+            ),
+        )?;
+
+        let outcome = GceAdmissionOutcome {
+            lease_id: Some(lease_id),
+            decision,
+        };
+        let resp_json = serde_json::to_string(&outcome)?;
+        tx.execute(
+            "INSERT INTO idempotency_keys(idempotency_key, command_sha256, response_json, created_wall_s)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![idem_key, cmd_sha, resp_json, req.wall_s],
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn begin_gce_create_send(&mut self, lease_id: &str, wall_s: i64) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT state, stop_requested_wall_s FROM gce_leases WHERE lease_id = ?1",
+                params![lease_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((state_s, stop_at)) = row else {
+            return Ok(false);
+        };
+        if state_s != "RESERVED" || stop_at.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE gce_leases SET state = 'STARTING', create_sent = 1, started_wall_s = ?2 WHERE lease_id = ?1",
+            params![lease_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE gce_outbox SET status = 'DISPATCHED', attempts = attempts + 1, updated_wall_s = ?2
+              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
+            params![lease_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn record_gce_create_accepted(
+        &mut self,
+        lease_id: &str,
+        operation_name: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE gce_leases SET create_operation_name = ?2 WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
+            params![lease_id, operation_name],
+        )?;
+        tx.execute(
+            "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
+              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
+            params![lease_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_gce_create_refusal(
+        &mut self,
+        lease_id: &str,
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let spend_entry_id: Option<i64> = tx
+            .query_row(
+                "SELECT spend_entry_id FROM gce_leases WHERE lease_id = ?1 AND state IN ('RESERVED', 'STARTING')",
+                params![lease_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(spend_id) = spend_entry_id else {
+            return Ok(());
+        };
+        tx.execute(
+            "UPDATE gce_leases SET create_refused = 1, state = 'VOIDED', last_error = ?2 WHERE lease_id = ?1",
+            params![lease_id, reason],
+        )?;
+        tx.execute(
+            "UPDATE gcp_spend_ledger SET state = 'CANCELLED', settled_uusd = 0, settled_wall_s = ?2
+              WHERE entry_id = ?1 AND state = 'RESERVED'",
+            params![spend_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE gce_outbox SET status = 'ACKED', last_error = ?2, updated_wall_s = ?3
+              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
+            params![lease_id, reason, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "WARN",
+            &format!("GCE create refused for {lease_id}: {reason}; lease voided and reservation cancelled"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_gce_create_ambiguous(
+        &mut self,
+        lease_id: &str,
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE gce_leases
+                SET state = CASE WHEN state = 'STOP_REQUESTED' THEN 'STOP_REQUESTED' ELSE 'UNKNOWN' END,
+                    last_error = ?2
+              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')",
+            params![lease_id, reason],
+        )?;
+        tx.execute(
+            "UPDATE gce_outbox SET status = 'FAILED', last_error = ?2, updated_wall_s = ?3
+              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
+            params![lease_id, reason, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "WARN",
+            &format!("GCE create outcome ambiguous for {lease_id}: {reason}; holding reservation"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_gce_running(
+        &mut self,
+        lease_id: &str,
+        numeric_instance_id: Option<&str>,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stop_at: Option<i64> = tx
+            .query_row(
+                "SELECT stop_requested_wall_s FROM gce_leases WHERE lease_id = ?1",
+                params![lease_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if stop_at.is_some() {
+            // Respect permanent stop latch: only record numeric instance ID for verified delete.
+            if let Some(nid) = numeric_instance_id {
+                tx.execute(
+                    "UPDATE gce_leases SET numeric_instance_id = COALESCE(numeric_instance_id, ?2) WHERE lease_id = ?1",
+                    params![lease_id, nid],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE gce_leases
+                SET state = 'RUNNING',
+                    numeric_instance_id = COALESCE(?2, numeric_instance_id),
+                    started_wall_s = COALESCE(started_wall_s, ?3),
+                    last_error = NULL
+              WHERE lease_id = ?1 AND state IN ('STARTING', 'UNKNOWN')",
+            params![lease_id, numeric_instance_id, wall_s],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_gce_stop_targets(
+        &mut self,
+        lease_ids: &[String],
+        reason: &str,
+        wall_s: i64,
+    ) -> Result<(Vec<String>, Vec<i64>), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = stop_gce_leases_in_tx(&tx, lease_ids, reason, wall_s)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn record_gce_delete_attempt(
+        &mut self,
+        outbox_id: i64,
+        status: &str,
+        err: Option<&str>,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE gce_outbox SET status = ?2, attempts = attempts + 1, last_error = ?3, updated_wall_s = ?4
+              WHERE outbox_id = ?1",
+            params![outbox_id, status, err, wall_s],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_gce_release_confirmed(
+        &mut self,
+        lease_id: &str,
+        wall_s: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE gce_leases
+                SET state = 'RELEASE_CONFIRMED',
+                    release_confirmed_wall_s = COALESCE(release_confirmed_wall_s, ?2),
+                    last_error = NULL
+              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
+            params![lease_id, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
+              WHERE lease_id = ?1 AND effect_kind = 'DELETE_INSTANCE'",
+            params![lease_id, wall_s],
+        )?;
+        append_audit_event(
+            &tx,
+            wall_s,
+            "INFO",
+            &format!("GCE instance absence confirmed for {lease_id}"),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Settle a `RELEASE_CONFIRMED` GCE lease in one transaction:
+    /// updates the SAME `gcp_spend_ledger` row (`RESERVED -> SETTLED`) and increments
+    /// `owner_budgets.gcp_used_uusd` once. Overruns above reservation or ceiling still
+    /// record honestly and trigger `reconciliation_pending = 1`.
+    pub fn settle_gce_lease(
+        &mut self,
+        lease_id: &str,
+        actual_cost_uusd: MicroUsd,
+        wall_s: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT state, owner_id, profile_id, spend_entry_id, reserved_uusd
+                   FROM gce_leases WHERE lease_id = ?1",
+                params![lease_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((state_s, owner_id, profile_id, spend_id, reserved_uusd)) = row else {
+            return Err(StoreError::LeaseNotFound(lease_id.into()));
+        };
+        if state_s != "RELEASE_CONFIRMED" {
+            return Ok(false);
+        }
+        let cost = actual_cost_uusd.0.max(0);
+        tx.execute(
+            "UPDATE gcp_spend_ledger
+                SET state = 'SETTLED', settled_uusd = ?2, settled_wall_s = ?3
+              WHERE entry_id = ?1 AND state = 'RESERVED'",
+            params![spend_id, cost, wall_s],
+        )?;
+        tx.execute(
+            "UPDATE owner_budgets SET gcp_used_uusd = gcp_used_uusd + ?1 WHERE owner_id = ?2",
+            params![cost, owner_id],
+        )?;
+        tx.execute(
+            "UPDATE gce_leases
+                SET state = 'SETTLED', settled_uusd = ?2, settled_wall_s = ?3
+              WHERE lease_id = ?1",
+            params![lease_id, cost, wall_s],
+        )?;
+
+        let profile_total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN state = 'SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0)
+               FROM gcp_spend_ledger WHERE profile_id = ?1 AND state <> 'CANCELLED'",
+            params![profile_id],
+            |r| r.get(0),
+        )?;
+        let overrun = cost > reserved_uusd || profile_total > 36_000_000;
+        if overrun {
+            tx.execute("UPDATE ledger_state SET reconciliation_pending = 1 WHERE id = 1", [])?;
+            append_audit_event(
+                &tx,
+                wall_s,
+                "CRITICAL",
+                &format!(
+                    "GCE settlement overrun on {lease_id}: actual={} reserved={} profile_total={}; reconciliation required",
+                    MicroUsd(cost).format_usd(),
+                    MicroUsd(reserved_uusd).format_usd(),
+                    MicroUsd(profile_total).format_usd()
+                ),
+            )?;
+        } else {
+            append_audit_event(
+                &tx,
+                wall_s,
+                "INFO",
+                &format!(
+                    "GCE lease {lease_id} settled at {} (reserved {})",
+                    MicroUsd(cost).format_usd(),
+                    MicroUsd(reserved_uusd).format_usd()
+                ),
+            )?;
+        }
+        tx.commit()?;
+        Ok(overrun)
+    }
+
+    pub fn gce_leases(&self) -> Result<Vec<GceLeaseRecord>, StoreError> {
+        let mut stmt = self
+            .raw_connection()
+            .prepare(&format!("{GCE_LEASE_SELECT} ORDER BY created_wall_s DESC"))?;
+        let rows = stmt.query_map([], read_gce_lease_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    pub fn gce_lease(&self, lease_id: &str) -> Result<Option<GceLeaseRecord>, StoreError> {
+        self.raw_connection()
+            .query_row(
+                &format!("{GCE_LEASE_SELECT} WHERE lease_id = ?1"),
+                params![lease_id],
+                read_gce_lease_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn pending_gce_outbox(&self, effect_kind: &str) -> Result<Vec<GceOutboxItem>, StoreError> {
+        let mut stmt = self.raw_connection().prepare(
+            "SELECT outbox_id, lease_id, effect_kind, request_uuid, status, attempts
+               FROM gce_outbox
+              WHERE effect_kind = ?1 AND status IN ('PENDING', 'FAILED')
+              ORDER BY outbox_id ASC",
+        )?;
+        let rows = stmt.query_map(params![effect_kind], |r| {
+            Ok(GceOutboxItem {
+                outbox_id: r.get(0)?,
+                lease_id: r.get(1)?,
+                effect_kind: r.get(2)?,
+                request_uuid: r.get(3)?,
+                status: r.get(4)?,
+                attempts: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    pub fn open_gce_work_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.raw_connection().query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM gce_leases WHERE state NOT IN ('SETTLED', 'VOIDED')) +
+                (SELECT COUNT(*) FROM gce_outbox WHERE effect_kind = 'DELETE_INSTANCE' AND status IN ('PENDING', 'DISPATCHED', 'FAILED'))",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+    }
+
+    pub fn gce_status_view(&self) -> Result<GceStatusView, StoreError> {
+        let leases = self.gce_leases()?;
+        let open_count = leases.iter().filter(|l| !l.state.is_terminal()).count();
+        let mut stmt = self.raw_connection().prepare(
+            "SELECT approval_id, profile_id, owner_id, spec_json, max_ttl_s, max_reservation_uusd,
+                    expires_wall_s, consumed_by_lease_id
+               FROM gce_approvals
+              WHERE consumed_by_lease_id IS NULL AND revoked_wall_s IS NULL
+              ORDER BY created_wall_s DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let spec_s: String = r.get(3)?;
+            let spec: GceBuildSpec = serde_json::from_str(&spec_s).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(GceApprovalSummaryView {
+                approval_id: r.get(0)?,
+                profile_id: r.get(1)?,
+                owner_id: r.get(2)?,
+                project_id: spec.project_id,
+                zone: spec.zone,
+                machine_type: spec.machine_type,
+                bundle_sha256: spec.bundle_sha256,
+                bootstrap_sha256: spec.bootstrap_sha256,
+                max_ttl_s: Seconds(u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0)),
+                max_reservation_uusd: MicroUsd(r.get(5)?),
+                expires_wall_s: r.get(6)?,
+                consumed_by_lease_id: r.get(7)?,
+            })
+        })?;
+        let pending_gce_approvals = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(GceStatusView {
+            gce_leases: leases.into_iter().map(|l| l.to_view()).collect(),
+            pending_gce_approvals,
+            open_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MIGRATIONS, verify_and_apply_migrations};
+    use rusqlite::Connection;
+    use ultra_domain::{PHASE1_GCE_MACHINE_TYPE, verified_rev21_plan};
+
+    const SUBJ: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn sample_spec() -> GceBuildSpec {
+        GceBuildSpec {
+            profile_id: "per".into(),
+            owner_id: "RedOrca".into(),
+            project_id: "my-ai-searcher-1681174227601".into(),
+            zone: "us-central1-a".into(),
+            machine_type: PHASE1_GCE_MACHINE_TYPE.into(),
+            provisioning_model: GceProvisioningModel::Standard,
+            disk_size_gb: 60,
+            vm_image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64".into(),
+            service_account: "redorca-iso-builder@my-ai-searcher-1681174227601.iam.gserviceaccount.com".into(),
+            network: "global/networks/default".into(),
+            bootstrap_sha256: SHA_A.into(),
+            bundle_gcs_uri: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/bundles/b1.tar.gz".into(),
+            bundle_generation: "1700000000001".into(),
+            bundle_sha256: SHA_B.into(),
+            output_gcs_prefix: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds".into(),
+            sleep_policy: SleepPolicy::StopOnSleep,
+        }
+    }
+
+    fn seed_verified_per(w: &mut LedgerWriter) {
+        w.conn
+            .execute(
+                "UPDATE accounts SET verified_subject_id = ?1 WHERE profile_id = 'per'",
+                params![SUBJ],
+            )
+            .unwrap();
+    }
+
+    fn admit_one(w: &mut LedgerWriter, now: i64, suffix: &str) -> String {
+        let spec = sample_spec();
+        let app_id = format!("gce-app-{suffix}");
+        w.issue_gce_approval(&NewGceApproval {
+            approval_id: app_id.clone(),
+            profile_id: "per".into(),
+            verified_subject_id: SUBJ.into(),
+            owner_id: "RedOrca".into(),
+            spec: spec.clone(),
+            max_ttl_s: Seconds(3_600),
+            max_reservation_uusd: MicroUsd(350_000),
+            created_wall_s: now,
+            expires_wall_s: now + 900,
+            human_auth_nonce: format!("nonce-{suffix}"),
+            canonical_request_sha256: SHA_A.into(),
+        })
+        .unwrap();
+        let out = w
+            .admit_gce_lease(
+                &AdmissionPolicy::default(),
+                &GceAdmissionRequest {
+                    idempotency_key: format!("idem-{suffix}"),
+                    approval_id: app_id,
+                    build_id: format!("build-{suffix}"),
+                    spec,
+                    ttl_s: Seconds(3_600),
+                    tail_s: None,
+                    wall_s: now,
+                    monotonic_ns: 0,
+                },
+            )
+            .unwrap();
+        assert!(out.decision.allowed, "{:?}", out.decision.reasons);
+        out.lease_id.unwrap()
+    }
+
+    #[test]
+    fn migration_0008_transfers_redorca_budget_on_populated_v7_db() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for mig in &MIGRATIONS[..7] {
+            conn.execute_batch(mig.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, sha256, applied_wall_s) VALUES (?1, ?2, ?3, 1)",
+                params![mig.version, mig.name, crate::migrations::sha256_hex(mig.sql)],
+            )
+            .unwrap();
+        }
+        // Seed pre-0008 13-owner budgets ($7.50 mag-collector, $6.50 interior-architect, total $36.00).
+        let old_plan = verified_rev21_plan();
+        for o in old_plan.owners.iter().filter(|o| o.owner_id != "RedOrca") {
+            let gcp = match o.owner_id.as_str() {
+                "mag-collector" => 7_500_000,
+                "interior-architect" => 6_500_000,
+                _ => o.gcp_uusd.0,
+            };
+            conn.execute(
+                "INSERT INTO owner_budgets(owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd, flow_video_limit, flow_video_used, flow_music_limit, flow_music_used)
+                 VALUES (?1, ?2, 0, ?3, 0, ?4, 0, ?5, 0)",
+                params![o.owner_id, o.colab_mcu.0, gcp, o.flow_video.0, o.flow_music.0],
+            )
+            .unwrap();
+        }
+        verify_and_apply_migrations(&mut conn, 100).unwrap();
+
+        let total: i64 = conn
+            .query_row("SELECT SUM(gcp_limit_uusd) FROM owner_budgets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 36_000_000);
+        let red: i64 = conn
+            .query_row("SELECT gcp_limit_uusd FROM owner_budgets WHERE owner_id='RedOrca'", [], |r| r.get(0))
+            .unwrap();
+        let mag: i64 = conn
+            .query_row("SELECT gcp_limit_uusd FROM owner_budgets WHERE owner_id='mag-collector'", [], |r| r.get(0))
+            .unwrap();
+        let ia: i64 = conn
+            .query_row("SELECT gcp_limit_uusd FROM owner_budgets WHERE owner_id='interior-architect'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((red, mag, ia), (3_000_000, 6_000_000, 5_000_000));
+    }
+
+    #[test]
+    fn single_row_settlement_avoids_double_count_and_overrun_triggers_reconciliation() {
+        let mut w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        seed_verified_per(&mut w);
+        let lid = admit_one(&mut w, 1_797_000_000, "1");
+        assert!(w.begin_gce_create_send(&lid, 1_797_000_005).unwrap());
+        w.record_gce_running(&lid, Some("123456"), 1_797_000_010).unwrap();
+        w.record_gce_stop_targets(&[lid.clone()], "done", 1_797_000_100).unwrap();
+        w.record_gce_release_confirmed(&lid, 1_797_000_120).unwrap();
+        let overrun = w.settle_gce_lease(&lid, MicroUsd(250_000), 1_797_000_130).unwrap();
+        assert!(!overrun);
+
+        let ledger_rows: i64 = w.raw_connection().query_row("SELECT COUNT(*) FROM gcp_spend_ledger", [], |r| r.get(0)).unwrap();
+        let settled_sum: i64 = w.raw_connection().query_row("SELECT SUM(settled_uusd) FROM gcp_spend_ledger WHERE state='SETTLED'", [], |r| r.get(0)).unwrap();
+        let owner_used: i64 = w.raw_connection().query_row("SELECT gcp_used_uusd FROM owner_budgets WHERE owner_id='RedOrca'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ledger_rows, 1);
+        assert_eq!(settled_sum, 250_000);
+        assert_eq!(owner_used, 250_000);
+
+        // Overrun on second build (4h later so trailing-hour clears) sets reconciliation_pending=1.
+        let lid2 = admit_one(&mut w, 1_797_014_400, "2");
+        assert!(w.begin_gce_create_send(&lid2, 1_797_014_405).unwrap());
+        w.record_gce_stop_targets(&[lid2.clone()], "over", 1_797_014_410).unwrap();
+        w.record_gce_release_confirmed(&lid2, 1_797_014_420).unwrap();
+        assert!(w.settle_gce_lease(&lid2, MicroUsd(400_000), 1_797_014_430).unwrap());
+        let recon: i64 = w.raw_connection().query_row("SELECT reconciliation_pending FROM ledger_state WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(recon, 1);
+    }
+
+    #[test]
+    fn unsent_stop_and_definite_refusal_void_and_cancel_reservation() {
+        let mut w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        seed_verified_per(&mut w);
+        let lid = admit_one(&mut w, 1_797_000_000, "unsent");
+        let (affected, _) = w.record_gce_stop_targets(&[lid.clone()], "cancel", 1_797_000_001).unwrap();
+        assert_eq!(affected, vec![lid.clone()]);
+        assert_eq!(w.gce_lease(&lid).unwrap().unwrap().state, GceLeaseState::Voided);
+        let state: String = w.raw_connection().query_row("SELECT state FROM gcp_spend_ledger", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "CANCELLED");
+
+        let lid2 = admit_one(&mut w, 1_797_000_010, "refused");
+        assert!(w.begin_gce_create_send(&lid2, 1_797_000_011).unwrap());
+        w.record_gce_create_refusal(&lid2, "QUOTA_EXCEEDED", 1_797_000_012).unwrap();
+        assert_eq!(w.gce_lease(&lid2).unwrap().unwrap().state, GceLeaseState::Voided);
+    }
+}

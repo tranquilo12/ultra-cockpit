@@ -961,6 +961,10 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
     case runLocalProbes
     case runGateVerifiers(RunGateVerifiersRequest)
     case search(SearchRequest)
+    case approveGceBuild(GceApprovalRequest)
+    case requestGceBuild(GceLeaseRequest)
+    case stopGceBuilds(StopGceBuildsRequest)
+    case getGceStatus
 
     public init(from decoder: Decoder) throws {
         if let value = try? decoder.singleValueContainer().decode(String.self) {
@@ -973,6 +977,7 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
             case "GetSnapshot": self = .getSnapshot
             case "RunDoctor": self = .runDoctor
             case "RunLocalProbes": self = .runLocalProbes
+            case "GetGceStatus": self = .getGceStatus
             default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown request"))
             }
             return
@@ -1001,6 +1006,9 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
         case "Subscribe": self = .subscribe(try container.decode(SubscribeRequest.self, forKey: key))
         case "RunGateVerifiers": self = .runGateVerifiers(try container.decode(RunGateVerifiersRequest.self, forKey: key))
         case "Search": self = .search(try container.decode(SearchRequest.self, forKey: key))
+        case "ApproveGceBuild": self = .approveGceBuild(try container.decode(GceApprovalRequest.self, forKey: key))
+        case "RequestGceBuild": self = .requestGceBuild(try container.decode(GceLeaseRequest.self, forKey: key))
+        case "StopGceBuilds": self = .stopGceBuilds(try container.decode(StopGceBuildsRequest.self, forKey: key))
         default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown request"))
         }
     }
@@ -1088,6 +1096,18 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
         case .search(let payload):
             var container = encoder.container(keyedBy: V4Key.self)
             try container.encode(payload, forKey: V4Key(stringValue: "Search")!)
+        case .approveGceBuild(let payload):
+            var container = encoder.container(keyedBy: V4Key.self)
+            try container.encode(payload, forKey: V4Key(stringValue: "ApproveGceBuild")!)
+        case .requestGceBuild(let payload):
+            var container = encoder.container(keyedBy: V4Key.self)
+            try container.encode(payload, forKey: V4Key(stringValue: "RequestGceBuild")!)
+        case .stopGceBuilds(let payload):
+            var container = encoder.container(keyedBy: V4Key.self)
+            try container.encode(payload, forKey: V4Key(stringValue: "StopGceBuilds")!)
+        case .getGceStatus:
+            var container = encoder.singleValueContainer()
+            try container.encode("GetGceStatus")
         }
     }
 
@@ -1096,4 +1116,242 @@ public enum PublicIpcRequest: Codable, Equatable, Sendable {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return SHA256.hash(data: try encoder.encode(self)).map { String(format: "%02x", $0) }.joined()
     }
+}
+
+// MARK: - GCE Phase 1 IPC v4 Models
+
+public enum GceProvisioningModel: String, Codable, Equatable, Sendable {
+    case standard = "Standard"
+    case spot = "Spot"
+}
+
+public enum GceLeaseState: String, Codable, Equatable, Sendable {
+    case reserved = "Reserved"
+    case starting = "Starting"
+    case running = "Running"
+    case unknown = "Unknown"
+    case stopRequested = "StopRequested"
+    case releaseConfirmed = "ReleaseConfirmed"
+    case settled = "Settled"
+    case voided = "Voided"
+
+    public var isTerminal: Bool { self == .settled || self == .voided }
+
+    public var shortLabel: String {
+        switch self {
+        case .reserved: return "RESERVED"
+        case .starting: return "STARTING"
+        case .running: return "RUNNING"
+        case .unknown: return "UNKNOWN"
+        case .stopRequested: return "STOPPING"
+        case .releaseConfirmed: return "REL_CONF"
+        case .settled: return "SETTLED"
+        case .voided: return "VOIDED"
+        }
+    }
+}
+
+public struct GceBuildSpec: Codable, Equatable, Sendable {
+    public let profile_id: String
+    public let owner_id: String
+    public let project_id: String
+    public let zone: String
+    public let machine_type: String
+    public let provisioning_model: GceProvisioningModel
+    public let disk_size_gb: UInt32
+    public let vm_image: String
+    public let service_account: String
+    public let network: String
+    public let bootstrap_sha256: String
+    public let bundle_gcs_uri: String
+    public let bundle_generation: String
+    public let bundle_sha256: String
+    public let output_gcs_prefix: String
+    public let sleep_policy: SleepPolicy
+
+    public init(
+        profile_id: String, owner_id: String, project_id: String, zone: String,
+        machine_type: String, provisioning_model: GceProvisioningModel, disk_size_gb: UInt32,
+        vm_image: String, service_account: String, network: String, bootstrap_sha256: String,
+        bundle_gcs_uri: String, bundle_generation: String, bundle_sha256: String,
+        output_gcs_prefix: String, sleep_policy: SleepPolicy
+    ) {
+        self.profile_id = profile_id
+        self.owner_id = owner_id
+        self.project_id = project_id
+        self.zone = zone
+        self.machine_type = machine_type
+        self.provisioning_model = provisioning_model
+        self.disk_size_gb = disk_size_gb
+        self.vm_image = vm_image
+        self.service_account = service_account
+        self.network = network
+        self.bootstrap_sha256 = bootstrap_sha256
+        self.bundle_gcs_uri = bundle_gcs_uri
+        self.bundle_generation = bundle_generation
+        self.bundle_sha256 = bundle_sha256
+        self.output_gcs_prefix = output_gcs_prefix
+        self.sleep_policy = sleep_policy
+    }
+}
+
+public struct GceApprovalRequest: Codable, Equatable, Sendable {
+    public let spec: GceBuildSpec
+    public let max_ttl_s: UInt64
+    public let max_reservation_uusd: Int64
+    public let expires_wall_s: Int64
+
+    public init(spec: GceBuildSpec, max_ttl_s: UInt64, max_reservation_uusd: Int64, expires_wall_s: Int64) {
+        self.spec = spec
+        self.max_ttl_s = max_ttl_s
+        self.max_reservation_uusd = max_reservation_uusd
+        self.expires_wall_s = expires_wall_s
+    }
+}
+
+public struct GceLeaseRequest: Codable, Equatable, Sendable {
+    public let spec: GceBuildSpec
+    public let ttl_s: UInt64
+    public let tail_s: UInt64?
+    public let approval_id: String
+    public let build_id: String
+
+    public init(spec: GceBuildSpec, ttl_s: UInt64, tail_s: UInt64?, approval_id: String, build_id: String) {
+        self.spec = spec
+        self.ttl_s = ttl_s
+        self.tail_s = tail_s
+        self.approval_id = approval_id
+        self.build_id = build_id
+    }
+}
+
+public struct StopGceBuildsRequest: Codable, Equatable, Sendable {
+    public let lease_ids: [String]
+    public let reason: String
+
+    public init(lease_ids: [String], reason: String) {
+        self.lease_ids = lease_ids
+        self.reason = reason
+    }
+}
+
+public struct GceApprovalSummaryView: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { approval_id }
+    public let approval_id: String
+    public let profile_id: String
+    public let owner_id: String
+    public let project_id: String
+    public let zone: String
+    public let machine_type: String
+    public let bundle_sha256: String
+    public let bootstrap_sha256: String
+    public let max_ttl_s: UInt64
+    public let max_reservation_uusd: Int64
+    public let expires_wall_s: Int64
+    public let consumed_by_lease_id: String?
+
+    public init(
+        approval_id: String, profile_id: String, owner_id: String, project_id: String,
+        zone: String, machine_type: String, bundle_sha256: String, bootstrap_sha256: String,
+        max_ttl_s: UInt64, max_reservation_uusd: Int64, expires_wall_s: Int64,
+        consumed_by_lease_id: String? = nil
+    ) {
+        self.approval_id = approval_id
+        self.profile_id = profile_id
+        self.owner_id = owner_id
+        self.project_id = project_id
+        self.zone = zone
+        self.machine_type = machine_type
+        self.bundle_sha256 = bundle_sha256
+        self.bootstrap_sha256 = bootstrap_sha256
+        self.max_ttl_s = max_ttl_s
+        self.max_reservation_uusd = max_reservation_uusd
+        self.expires_wall_s = expires_wall_s
+        self.consumed_by_lease_id = consumed_by_lease_id
+    }
+}
+
+public struct GceLeaseView: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { lease_id }
+    public let lease_id: String
+    public let profile_id: String
+    public let owner_id: String
+    public let build_id: String
+    public let instance_name: String
+    public let numeric_instance_id: String?
+    public let project_id: String
+    public let zone: String
+    public let machine_type: String
+    public let disk_size_gb: UInt32
+    public let state: GceLeaseState
+    public let sleep_policy: SleepPolicy
+    public let hourly_rate_uusd: Int64
+    public let reserved_uusd: Int64
+    public let settled_uusd: Int64?
+    public let ttl_s: UInt64
+    public let tail_s: UInt64
+    public let created_wall_s: Int64
+    public let deadline_wall_s: Int64?
+    public let stop_requested_wall_s: Int64?
+    public let release_confirmed_wall_s: Int64?
+    public let output_manifest_uri: String
+    public let last_error: String?
+
+    public init(
+        lease_id: String, profile_id: String, owner_id: String, build_id: String,
+        instance_name: String, numeric_instance_id: String? = nil, project_id: String,
+        zone: String, machine_type: String, disk_size_gb: UInt32, state: GceLeaseState,
+        sleep_policy: SleepPolicy, hourly_rate_uusd: Int64, reserved_uusd: Int64,
+        settled_uusd: Int64? = nil, ttl_s: UInt64, tail_s: UInt64, created_wall_s: Int64,
+        deadline_wall_s: Int64? = nil, stop_requested_wall_s: Int64? = nil,
+        release_confirmed_wall_s: Int64? = nil, output_manifest_uri: String,
+        last_error: String? = nil
+    ) {
+        self.lease_id = lease_id
+        self.profile_id = profile_id
+        self.owner_id = owner_id
+        self.build_id = build_id
+        self.instance_name = instance_name
+        self.numeric_instance_id = numeric_instance_id
+        self.project_id = project_id
+        self.zone = zone
+        self.machine_type = machine_type
+        self.disk_size_gb = disk_size_gb
+        self.state = state
+        self.sleep_policy = sleep_policy
+        self.hourly_rate_uusd = hourly_rate_uusd
+        self.reserved_uusd = reserved_uusd
+        self.settled_uusd = settled_uusd
+        self.ttl_s = ttl_s
+        self.tail_s = tail_s
+        self.created_wall_s = created_wall_s
+        self.deadline_wall_s = deadline_wall_s
+        self.stop_requested_wall_s = stop_requested_wall_s
+        self.release_confirmed_wall_s = release_confirmed_wall_s
+        self.output_manifest_uri = output_manifest_uri
+        self.last_error = last_error
+    }
+}
+
+public struct GceStatusView: Codable, Equatable, Sendable {
+    public let gce_leases: [GceLeaseView]
+    public let pending_gce_approvals: [GceApprovalSummaryView]
+    public let open_count: Int
+
+    public init(
+        gce_leases: [GceLeaseView], pending_gce_approvals: [GceApprovalSummaryView],
+        open_count: Int
+    ) {
+        self.gce_leases = gce_leases
+        self.pending_gce_approvals = pending_gce_approvals
+        self.open_count = open_count
+    }
+}
+
+public struct GceAdmissionDecision: Decodable, Equatable, Sendable {
+    public let allowed: Bool
+    public let hourly_rate_uusd: Int64
+    public let reserved_uusd: Int64
+    public let projected_monthly_uusd: Int64
+    public let projected_hourly_uusd: Int64
 }

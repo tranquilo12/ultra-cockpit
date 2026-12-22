@@ -95,26 +95,59 @@ struct DaemonPowerHandler {
 }
 
 #[cfg(target_os = "macos")]
+fn is_gce_power_active_state(state: ultra_domain::GceLeaseState) -> bool {
+    matches!(
+        state,
+        ultra_domain::GceLeaseState::Reserved
+            | ultra_domain::GceLeaseState::Starting
+            | ultra_domain::GceLeaseState::Running
+            | ultra_domain::GceLeaseState::Unknown
+            | ultra_domain::GceLeaseState::StopRequested
+    )
+}
+
+#[cfg(target_os = "macos")]
 impl PowerActionHandler for DaemonPowerHandler {
     fn active_leases(&self) -> Vec<(String, SleepPolicy)> {
-        self.daemon
+        let mut out: Vec<(String, SleepPolicy)> = self
+            .daemon
             .latest_snapshot_arc()
             .runtime_leases
             .iter()
             .filter(|lease| is_power_active_state(lease.state))
             .map(|lease| (lease.lease_id.clone(), lease.sleep_policy))
-            .collect()
+            .collect();
+        if let Ok(gce) = self.rt.block_on(self.daemon.gce_leases()) {
+            for g in gce {
+                if is_gce_power_active_state(g.state) {
+                    out.push((g.lease_id, g.sleep_policy));
+                }
+            }
+        }
+        out
     }
 
     fn stop_leases(&self, lease_ids: &[String]) {
         if lease_ids.is_empty() {
             return;
         }
-        if let Err(error) = self
-            .rt
-            .block_on(self.daemon.request_power_sleep_stop(lease_ids.to_vec()))
+        let (gce_ids, colab_ids): (Vec<String>, Vec<String>) = lease_ids
+            .iter()
+            .cloned()
+            .partition(|id| id.starts_with("gce-"));
+        if !colab_ids.is_empty()
+            && let Err(error) = self
+                .rt
+                .block_on(self.daemon.request_power_sleep_stop(colab_ids))
         {
             warn!(%error, "power sleep policy stop request failed");
+        }
+        if !gce_ids.is_empty()
+            && let Err(error) = self
+                .rt
+                .block_on(self.daemon.request_gce_power_sleep_stop(gce_ids))
+        {
+            warn!(%error, "GCE power sleep policy stop request failed");
         }
     }
 
@@ -123,6 +156,7 @@ impl PowerActionHandler for DaemonPowerHandler {
         self.rt.spawn(async move {
             let _ = daemon.trigger_clock_tick().await;
             daemon.orchestrator_notifier().notify_one();
+            daemon.gce_notifier().notify_one();
             daemon.trigger_sync();
         });
     }
@@ -221,6 +255,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shutdown_rx.clone(),
         )));
     }
+    if !collector_cfg.disabled {
+        match (
+            ultra_provider::HttpGceClient::production(),
+            ultra_provider::HttpGceClient::production(),
+        ) {
+            (Ok(orch_client), Ok(stop_client)) => {
+                let auth = Arc::new(ultra_control::gce_worker::ProductionGceAuth);
+                runtime_handles.push(tokio::spawn(
+                    ultra_control::gce_worker::run_gce_orchestrator(
+                        daemon.clone(),
+                        ultra_control::gce_worker::GceOrchestrator::new(orch_client, auth.clone()),
+                        shutdown_rx.clone(),
+                    ),
+                ));
+                runtime_handles.push(tokio::spawn(
+                    ultra_control::gce_worker::run_gce_stop_worker(
+                        daemon.clone(),
+                        ultra_control::gce_worker::GceStopWorker::new(stop_client, auth),
+                        shutdown_rx.clone(),
+                    ),
+                ));
+            }
+            _ => warn!("GCE worker HTTP clients failed to initialize"),
+        }
+    }
     #[cfg(target_os = "macos")]
     if !collector_cfg.disabled {
         match MacOsPowerBackend::new() {
@@ -238,7 +297,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .runtime_leases
                     .iter()
                     .filter(|l| is_power_active_state(l.state))
-                    .count();
+                    .count()
+                    + power_daemon.open_gce_work_count().await.unwrap_or(0);
                 if let Err(code) = monitor.sync_active_leases(initial_count) {
                     warn!(code, "initial macOS power assertion sync failed");
                 }
@@ -259,7 +319,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .runtime_leases
                                     .iter()
                                     .filter(|l| is_power_active_state(l.state))
-                                    .count();
+                                    .count()
+                                    + power_daemon.open_gce_work_count().await.unwrap_or(0);
                                 if let Err(code) = monitor.sync_active_leases(count) {
                                     warn!(code, "macOS power assertion sync failed");
                                 }

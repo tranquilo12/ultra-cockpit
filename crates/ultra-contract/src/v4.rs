@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ultra_domain::{
-    HardwareCatalogEntry, LaneKind, LeaseState, MicroUsd, MilliCu, RuntimeAdmissionDecision,
-    Seconds, SleepPolicy, WorkloadProfile,
+    GceAdmissionDecision, GceBuildSpec, GceLeaseState, HardwareCatalogEntry, LaneKind, LeaseState,
+    MicroUsd, MilliCu, RuntimeAdmissionDecision, Seconds, SleepPolicy, WorkloadProfile,
 };
 
 use crate::{
@@ -151,22 +151,33 @@ pub enum PublicIpcRequest {
         query: String,
         limit: usize,
     },
+
+    // Release 2.1 (GCE Phase 1): append-only variants (postcard is positional!).
+    ApproveGceBuild(GceApprovalRequest),
+    RequestGceBuild(GceLeaseRequest),
+    StopGceBuilds {
+        lease_ids: Vec<String>,
+        reason: String,
+    },
+    GetGceStatus,
 }
 
 impl PublicIpcRequest {
     /// The match has no wildcard: a new request does not compile without a tier.
     pub const fn tier(&self) -> IpcTier {
         match self {
-            Self::StopSelected { .. } | Self::StopAllConfirmed { .. } | Self::Disconnect { .. } => {
-                IpcTier::EmergencyStop
-            }
+            Self::StopSelected { .. }
+            | Self::StopAllConfirmed { .. }
+            | Self::Disconnect { .. }
+            | Self::StopGceBuilds { .. } => IpcTier::EmergencyStop,
             Self::ApproveRuntime(_)
             | Self::ApproveCalibration(_)
             | Self::StartCalibration { .. }
             | Self::ClearReconciliation { .. }
             | Self::ConfirmAmbiguousAbsent { .. }
             | Self::ClearUnresolvedHold { .. }
-            | Self::UpsertAccount(_) => IpcTier::HumanGated,
+            | Self::UpsertAccount(_)
+            | Self::ApproveGceBuild(_) => IpcTier::HumanGated,
             Self::RequestRuntime(_)
             | Self::ConnectRuntime { .. }
             | Self::SetActiveAgyAccount { .. }
@@ -179,12 +190,14 @@ impl PublicIpcRequest {
             | Self::RefreshColabAccount { .. }
             // The probes start programs and record gate results.
             | Self::RunLocalProbes
-            | Self::RunGateVerifiers { .. } => IpcTier::SignedClient,
+            | Self::RunGateVerifiers { .. }
+            | Self::RequestGceBuild(_) => IpcTier::SignedClient,
             Self::Ping
             | Self::GetSnapshot
             | Self::Subscribe { .. }
             | Self::RunDoctor
-            | Self::Search { .. } => IpcTier::ReadOnly,
+            | Self::Search { .. }
+            | Self::GetGceStatus => IpcTier::ReadOnly,
         }
     }
 
@@ -500,6 +513,88 @@ pub enum PublicIpcPayload {
         code: String,
         message: String,
     },
+
+    // Release 2.1 (GCE Phase 1): append-only payloads (postcard is positional!).
+    GceApprovalIssued(GceApprovalSummaryView),
+    GceBuildAdmitted {
+        lease_id: String,
+        decision: GceAdmissionDecision,
+    },
+    GceBuildRejected {
+        decision: GceAdmissionDecision,
+    },
+    GceStatus(GceStatusView),
+}
+
+// ---------------------------------------------------------------------------
+// GCE Phase 1 IPC v4 payloads (dedicated GetGceStatus avoids CockpitSnapshot drift)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceApprovalRequest {
+    pub spec: GceBuildSpec,
+    pub max_ttl_s: Seconds,
+    pub max_reservation_uusd: MicroUsd,
+    pub expires_wall_s: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceLeaseRequest {
+    pub spec: GceBuildSpec,
+    pub ttl_s: Seconds,
+    pub tail_s: Option<Seconds>,
+    pub approval_id: String,
+    pub build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceApprovalSummaryView {
+    pub approval_id: String,
+    pub profile_id: String,
+    pub owner_id: String,
+    pub project_id: String,
+    pub zone: String,
+    pub machine_type: String,
+    pub bundle_sha256: String,
+    pub bootstrap_sha256: String,
+    pub max_ttl_s: Seconds,
+    pub max_reservation_uusd: MicroUsd,
+    pub expires_wall_s: i64,
+    pub consumed_by_lease_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceLeaseView {
+    pub lease_id: String,
+    pub profile_id: String,
+    pub owner_id: String,
+    pub build_id: String,
+    pub instance_name: String,
+    pub numeric_instance_id: Option<String>,
+    pub project_id: String,
+    pub zone: String,
+    pub machine_type: String,
+    pub disk_size_gb: u32,
+    pub state: GceLeaseState,
+    pub sleep_policy: SleepPolicy,
+    pub hourly_rate_uusd: MicroUsd,
+    pub reserved_uusd: MicroUsd,
+    pub settled_uusd: Option<MicroUsd>,
+    pub ttl_s: Seconds,
+    pub tail_s: Seconds,
+    pub created_wall_s: i64,
+    pub deadline_wall_s: Option<i64>,
+    pub stop_requested_wall_s: Option<i64>,
+    pub release_confirmed_wall_s: Option<i64>,
+    pub output_manifest_uri: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GceStatusView {
+    pub gce_leases: Vec<GceLeaseView>,
+    pub pending_gce_approvals: Vec<GceApprovalSummaryView>,
+    pub open_count: usize,
 }
 
 /// State of one provider create or delete request.

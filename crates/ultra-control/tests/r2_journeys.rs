@@ -736,7 +736,7 @@ async fn journey_a_calibrate_launch_connect_stop_and_settle() {
     assert_eq!(settlement.settled_mcu, MilliCu(300));
     assert_eq!(settlement.unresolved_mcu, MilliCu::ZERO);
     let usage = harness.snapshot().owner_monthly_usage;
-    assert_eq!(usage.len(), 13);
+    assert_eq!(usage.len(), 14);
     for owner in &usage {
         assert_eq!(owner.month, "2026-12", "the UTC month of the release");
         let settled = if owner.owner_id == OWNER { 1_300 } else { 0 };

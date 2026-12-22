@@ -200,8 +200,44 @@ enum Commands {
         #[command(subcommand)]
         action: AccountAction,
     },
+    /// Manage Phase 1 Standard GCE builder VMs via `ultra-daemon`.
+    Gce {
+        #[command(subcommand)]
+        action: GceAction,
+    },
     /// Run the offline acceptance proof: rejected unsafe leases + interrupted shutdown recovery.
     Demo,
+}
+
+#[derive(Subcommand)]
+enum GceAction {
+    /// Show GCE builder VM leases and pending approvals from `ultra-daemon`.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Needs the menu bar app and Touch ID.
+    Approve(Ignored),
+    /// Submit an approved GCE build spec JSON file (requires an approval ID from the menu bar app).
+    Request {
+        #[arg(long)]
+        spec_json: PathBuf,
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        build_id: String,
+        #[arg(long, default_value_t = 3_600)]
+        ttl: u64,
+        #[arg(long)]
+        tail: Option<u64>,
+    },
+    /// Emergency-stop one or more GCE builder VMs (no Touch ID needed).
+    Stop {
+        #[arg(long = "lease-id", required = true)]
+        lease_ids: Vec<String>,
+        #[arg(long, default_value = "CLI GCE stop")]
+        reason: String,
+    },
 }
 
 /// Arguments of a command that the CLI cannot run. They are accepted, so that the person gets
@@ -883,6 +919,117 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Demo => {
             run_acceptance_demo()?;
         }
+        Commands::Gce { action } => match action {
+            GceAction::Approve(_) => {
+                eprintln!("{APPROVAL_IN_APP}");
+                std::process::exit(1);
+            }
+            GceAction::Status { json } => {
+                let resp = send_v4(&sock, PublicIpcRequest::GetGceStatus, SHORT)?;
+                match resp {
+                    PublicIpcResponse {
+                        ok: true,
+                        payload: PublicIpcPayload::GceStatus(status),
+                        ..
+                    } => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&status)?);
+                        } else {
+                            println!(
+                                "GCE builds: {} open, {} total, {} pending approval(s)",
+                                status.open_count,
+                                status.gce_leases.len(),
+                                status.pending_gce_approvals.len()
+                            );
+                            for l in &status.gce_leases {
+                                println!(
+                                    "  {}  {:<17}  {}  {}  {}  res={}  settled={}",
+                                    l.lease_id,
+                                    l.state.short_label(),
+                                    l.owner_id,
+                                    l.machine_type,
+                                    l.instance_name,
+                                    l.reserved_uusd.format_usd(),
+                                    l.settled_uusd
+                                        .map(|u| u.format_usd())
+                                        .unwrap_or_else(|| "-".into())
+                                );
+                            }
+                        }
+                    }
+                    other => exit_refused(&other),
+                }
+            }
+            GceAction::Request {
+                spec_json,
+                approval_id,
+                build_id,
+                ttl,
+                tail,
+            } => {
+                let raw = std::fs::read_to_string(&spec_json)?;
+                let spec: ultra_domain::GceBuildSpec = serde_json::from_str(&raw)?;
+                let resp = send_v4(
+                    &sock,
+                    PublicIpcRequest::RequestGceBuild(ultra_contract::GceLeaseRequest {
+                        spec,
+                        ttl_s: Seconds(ttl),
+                        tail_s: tail.map(Seconds),
+                        approval_id,
+                        build_id,
+                    }),
+                    Duration::from_secs(30),
+                )?;
+                match resp {
+                    PublicIpcResponse {
+                        ok: true,
+                        payload: PublicIpcPayload::GceBuildAdmitted { lease_id, decision },
+                        ..
+                    } => {
+                        println!(
+                            "Admitted GCE build {lease_id} (reserved {})",
+                            decision.reserved_uusd.format_usd()
+                        );
+                    }
+                    PublicIpcResponse {
+                        ok: true,
+                        payload: PublicIpcPayload::GceBuildRejected { decision },
+                        ..
+                    } => {
+                        eprintln!("GCE build rejected: {:?}", decision.reasons);
+                        std::process::exit(1);
+                    }
+                    other => exit_refused(&other),
+                }
+            }
+            GceAction::Stop { lease_ids, reason } => {
+                let resp = send_v4(
+                    &sock,
+                    PublicIpcRequest::StopGceBuilds { lease_ids, reason },
+                    SHORT,
+                )?;
+                match resp {
+                    PublicIpcResponse {
+                        ok: true,
+                        payload:
+                            PublicIpcPayload::StopAccepted {
+                                outcome,
+                                affected_lease_ids,
+                                ..
+                            },
+                        ..
+                    } => {
+                        println!(
+                            "{}: {} GCE lease(s) ({})",
+                            outcome.label(),
+                            affected_lease_ids.len(),
+                            affected_lease_ids.join(", ")
+                        );
+                    }
+                    other => exit_refused(&other),
+                }
+            }
+        },
     }
     Ok(())
 }

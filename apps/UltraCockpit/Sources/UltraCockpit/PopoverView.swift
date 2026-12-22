@@ -233,8 +233,9 @@ struct PopoverView: View {
 
     @ViewBuilder
     private func stopAllBlock(_ snap: CockpitSnapshot) -> some View {
+        let gceLeases = store.gceStatus?.gce_leases ?? []
         if let frozen = frozenStopAll {
-            let drift = SafetyEngine.stopAllDrift(frozen, snap)
+            let drift = SafetyEngine.stopAllDrift(frozen, snap, gceLeases: gceLeases)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Stop these \(frozen.leaseIds.count) runtime(s) in all accounts?")
                     .font(.system(size: 12, weight: .semibold))
@@ -269,7 +270,7 @@ struct PopoverView: View {
                         }
                     } else {
                         HairlineButton(title: "Review again", help: "Freeze the current list") {
-                            frozenStopAll = SafetyEngine.freezeStopAll(snap)
+                            frozenStopAll = SafetyEngine.freezeStopAll(snap, gceLeases: gceLeases)
                         }
                     }
                 }
@@ -282,7 +283,7 @@ struct PopoverView: View {
                     tint: HudInk.critical(colorScheme),
                     help: "Show each open runtime, then stop them"
                 ) {
-                    frozenStopAll = SafetyEngine.freezeStopAll(snap)
+                    frozenStopAll = SafetyEngine.freezeStopAll(snap, gceLeases: gceLeases)
                 }
                 Spacer()
                 controlCentreButton
@@ -328,7 +329,9 @@ struct PopoverView: View {
         case .neutral, .muted, .active:
             sublineColor = HudInk.secondary(colorScheme)
         }
-        let hasOpenRuntimes = snap.map { !SafetyEngine.openLeaseIds($0).isEmpty } ?? false
+        let hasOpenRuntimes = snap.map {
+            !SafetyEngine.openLeaseIds($0, gceLeases: store.gceStatus?.gce_leases ?? []).isEmpty
+        } ?? false
         // With no Stop All row, the Control Centre button shares the status subline.
         let buttonOnSubline = !hasOpenRuntimes || frozenStopAll != nil
 
@@ -473,6 +476,15 @@ struct PopoverView: View {
                     Text("\(runtimes.count - scoped.count) more in other accounts")
                         .font(.system(size: 11))
                         .foregroundStyle(HudInk.muted(colorScheme))
+                }
+                let openGce = (store.gceStatus?.gce_leases ?? []).filter { !$0.state.isTerminal }
+                if !openGce.isEmpty {
+                    HairlineDivider()
+                    Text(openGce.count == 1
+                        ? "1 open GCE build: \(openGce[0].instance_name) (\(openGce[0].state.shortLabel))"
+                        : "\(openGce.count) open GCE builds")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(HudInk.secondary(colorScheme))
                 }
                 stopAllBlock(snap)
             } else if snap != nil, connected, !scopedLeases.isEmpty {

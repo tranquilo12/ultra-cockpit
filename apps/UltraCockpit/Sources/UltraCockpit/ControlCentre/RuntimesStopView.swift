@@ -12,12 +12,15 @@ struct RuntimesStopView: View {
     @Environment(\.colorScheme) private var scheme
 
     private var open: [RuntimeLeaseV4View] { snapshot.runtimeLeases.filter { !$0.state.isTerminal } }
+    private var openGce: [GceLeaseView] { (store.gceStatus?.gce_leases ?? []).filter { !$0.state.isTerminal } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             leases
+            gceLeasesSection
             timelines
         }
+        .onAppear { Task { await store.refreshGceStatus() } }
         .sheet(
             isPresented: Binding(get: { frozen != nil }, set: { if !$0 { frozen = nil } })
         ) {
@@ -31,10 +34,10 @@ struct RuntimesStopView: View {
     private var leases: some View {
         CCSection(title: "Open runtimes", note: "A stop needs no Touch ID.") {
             Button("Stop All…") {
-                frozen = SafetyEngine.freezeStopAll(snapshot)
+                frozen = SafetyEngine.freezeStopAll(snapshot, gceLeases: store.gceStatus?.gce_leases ?? [])
             }
             .buttonStyle(CCButtonStyle(role: .destructive))
-            .disabled(open.isEmpty)
+            .disabled(open.isEmpty && openGce.isEmpty)
             .accessibilityHint("Shows the exact runtimes before the stop is sent.")
         } content: {
             if open.isEmpty {
@@ -160,6 +163,42 @@ struct RuntimesStopView: View {
         }
     }
 
+    private var gceLeasesSection: some View {
+        CCSection(title: "GCE ISO Builds", note: "Standard provisioning only; covered by Stop All.") {
+            Button("Refresh") { Task { await store.refreshGceStatus() } }
+                .buttonStyle(CCButtonStyle())
+        } content: {
+            if openGce.isEmpty {
+                CCNote("No open GCE build VM.")
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        CCHead(text: "Build")
+                        CCHead(text: "Machine")
+                        CCHead(text: "State")
+                        CCHead(text: "Reserved", numeric: true)
+                        CCHead(text: "")
+                    }
+                    ForEach(openGce, id: \.lease_id) { lease in
+                        CCRule().gridCellUnsizedAxes(.horizontal)
+                        GridRow(alignment: .center) {
+                            CCPair(top: "\(lease.owner_id) · \(lease.build_id)", bottom: lease.instance_name)
+                                .ccFill()
+                            CCPair(top: lease.machine_type, bottom: lease.zone)
+                            CCPair(top: lease.state.shortLabel, bottom: CC.sleep(lease.sleep_policy))
+                            CCNumber(column: "Reserved USD", value: String(format: "$%.2f", Double(lease.reserved_uusd) / 1_000_000.0))
+                            Button("Stop") {
+                                Task { await store.stopGceBuilds(leaseIds: [lease.lease_id], reason: "Control Centre GCE stop") }
+                            }
+                            .buttonStyle(CCButtonStyle(role: .destructive))
+                            .disabled(lease.release_confirmed_wall_s != nil)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Stop All
 
     @ViewBuilder
@@ -167,7 +206,8 @@ struct RuntimesStopView: View {
         if let frozen {
             // Read the live snapshot here: a sheet can keep the values that it opened with.
             let live = store.snapshot ?? snapshot
-            let drift = SafetyEngine.stopAllDrift(frozen, live)
+            let liveGce = store.gceStatus?.gce_leases ?? []
+            let drift = SafetyEngine.stopAllDrift(frozen, live, gceLeases: liveGce)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Stop \(frozen.leaseIds.count) runtime(s)")
                     .font(CC.heading)
@@ -203,7 +243,9 @@ struct RuntimesStopView: View {
                         .buttonStyle(CCButtonStyle())
                         .keyboardShortcut(.cancelAction)
                     if !drift.isEmpty {
-                        Button("Review again") { self.frozen = SafetyEngine.freezeStopAll(live) }
+                        Button("Review again") {
+                            self.frozen = SafetyEngine.freezeStopAll(live, gceLeases: liveGce)
+                        }
                             .buttonStyle(CCButtonStyle(role: .focal))
                     }
                     Button("Stop \(frozen.leaseIds.count) runtime(s)") {

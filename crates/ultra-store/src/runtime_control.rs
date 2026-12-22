@@ -3928,7 +3928,9 @@ impl LedgerWriter {
         }
 
         let open = read_runtime_leases(&tx, None)?;
+        let open_gce_ids = crate::gce::read_open_gce_lease_ids(&tx)?;
         let mut open_ids: Vec<&str> = open.iter().map(|l| l.lease_id.as_str()).collect();
+        open_ids.extend(open_gce_ids.iter().map(String::as_str));
         open_ids.sort_unstable();
         let matches = if all {
             open_ids == targets.iter().map(String::as_str).collect::<Vec<_>>()
@@ -3942,6 +3944,17 @@ impl LedgerWriter {
         }
 
         let mut record = StopRecord::default();
+        let gce_targets: Vec<String> = targets
+            .iter()
+            .filter(|id| open_gce_ids.contains(id))
+            .cloned()
+            .collect();
+        if !gce_targets.is_empty() {
+            let (gce_aff, gce_out) =
+                crate::gce::stop_gce_leases_in_tx(&tx, &gce_targets, reason, wall_s)?;
+            record.affected.extend(gce_aff);
+            record.outbox_ids.extend(gce_out);
+        }
         for lease in open.iter().filter(|l| targets.contains(&l.lease_id)) {
             // The provider already confirmed the release of these.
             if matches!(

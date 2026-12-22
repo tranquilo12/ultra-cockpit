@@ -1881,11 +1881,13 @@ dependencies = [
  "arc-swap",
  "axum",
  "bytes",
+ "hex",
  "libc",
  "postcard",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "thiserror",
  "tokio",
@@ -1964,6 +1966,7 @@ dependencies = [
  "thiserror",
  "ultra-contract",
  "ultra-domain",
+ "uuid",
 ]
 
 [[package]]

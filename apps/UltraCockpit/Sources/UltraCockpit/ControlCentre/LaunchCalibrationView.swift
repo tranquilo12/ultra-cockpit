@@ -23,6 +23,11 @@ struct LaunchCalibrationView: View {
     @State private var jobLabel = "interactive"
     @State private var calibrationAccountId = ""
     @State private var calibrationOwnerId = "ultra-cockpit"
+    @State private var gceBundleUri = "gs://my-ai-searcher-1681174227601-batch-processing/redorca/bundles/"
+    @State private var gceBundleGen = ""
+    @State private var gceBundleSha = ""
+    @State private var gceBootstrapSha = ""
+    @State private var gceMessage: String?
     @State private var message: String?
     @Environment(\.colorScheme) private var scheme
 
@@ -66,10 +71,14 @@ struct LaunchCalibrationView: View {
         VStack(alignment: .leading, spacing: 24) {
             composer
             pendingRuntimeApprovals
+            gceBuildCard
             calibration
             safetyDrills
         }
-        .onAppear(perform: chooseDefaults)
+        .onAppear {
+            chooseDefaults()
+            Task { await store.refreshGceStatus() }
+        }
     }
 
     private func chooseDefaults() {
@@ -582,6 +591,67 @@ struct LaunchCalibrationView: View {
                         .accessibilityLabel("Start G3 idle cutoff soak with approval \(approval.approval_id)")
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - GCE ISO Build (Phase 1 Standard)
+
+    private var gceBuildCard: some View {
+        let verified = account(accountId)?.profile.verifiedSubjectId.map { !$0.isEmpty } == true
+        let ready = verified
+            && gceBundleUri.hasPrefix("gs://")
+            && !gceBundleGen.isEmpty
+            && gceBundleSha.count == 64
+            && gceBootstrapSha.count == 64
+        return CCSection(
+            title: "GCE ISO Build (Standard · e2-standard-8)",
+            note: "Max 60 min · 60 GB disk · $0.341250 reservation (< $0.50 breaker)."
+        ) {
+            Button("Approve GCE Build") {
+                guard let acct = account(accountId) else { return }
+                let spec = GceBuildSpec(
+                    profile_id: acct.profile.profileId,
+                    owner_id: "RedOrca",
+                    project_id: "my-ai-searcher-1681174227601",
+                    zone: "us-central1-a",
+                    machine_type: "e2-standard-8",
+                    provisioning_model: .standard,
+                    disk_size_gb: 60,
+                    vm_image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+                    service_account: "redorca-iso-builder@my-ai-searcher-1681174227601.iam.gserviceaccount.com",
+                    network: "global/networks/default",
+                    bootstrap_sha256: gceBootstrapSha,
+                    bundle_gcs_uri: gceBundleUri,
+                    bundle_generation: gceBundleGen,
+                    bundle_sha256: gceBundleSha,
+                    output_gcs_prefix: "gs://my-ai-searcher-1681174227601-batch-processing/redorca/builds",
+                    sleep_policy: .stopOnSleep
+                )
+                let req = GceApprovalRequest(
+                    spec: spec,
+                    max_ttl_s: 3_600,
+                    max_reservation_uusd: 350_000,
+                    expires_wall_s: Int64(Date().timeIntervalSince1970) + approvalLifetimeS
+                )
+                Task {
+                    let res = await store.approveGceBuild(req)
+                    gceMessage = res.message
+                }
+            }
+            .buttonStyle(CCButtonStyle(role: .focal))
+            .disabled(!ready || store.isControlBusy)
+        } content: {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Bundle GCS URI (gs://...)", text: $gceBundleUri)
+                    .textFieldStyle(.roundedBorder).font(CC.code)
+                TextField("Bundle GCS generation (digits)", text: $gceBundleGen)
+                    .textFieldStyle(.roundedBorder).font(CC.code)
+                TextField("Bundle SHA-256 (64 hex)", text: $gceBundleSha)
+                    .textFieldStyle(.roundedBorder).font(CC.code)
+                TextField("Bootstrap script SHA-256 (64 hex)", text: $gceBootstrapSha)
+                    .textFieldStyle(.roundedBorder).font(CC.code)
+                if let gceMessage { CCNote(gceMessage) }
             }
         }
     }
