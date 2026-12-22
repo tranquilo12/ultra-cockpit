@@ -18,8 +18,8 @@ use ultra_provider::{GceEndpointConfig, HttpGceClient, SecretToken};
 use ultra_store::{GceAdmissionRequest, LedgerWriter, NewGceApproval};
 
 use crate::gce_worker::{
-    GceAuthTarget, GceOrchestrator, GceRuntimeAuth, GceStopWorker, SharedGceState,
-    estimate_gce_cost_uusd,
+    GceAuthTarget, GceOrchestrator, GceRuntimeAuth, GceStopWorker, GceWorkerExitGuard,
+    SharedGceState, estimate_gce_cost_uusd, run_gce_orchestrator,
 };
 use crate::reaper::Reaper;
 use crate::runtime::{DaemonHandle, RuntimeServices};
@@ -97,6 +97,7 @@ struct MockGcp {
     insert_release: Option<Arc<tokio::sync::Notify>>,
     list_page2_name: Option<String>,
     list_always_contains: Option<String>,
+    omit_instance_id: bool,
     manifest_json: Option<Value>,
     deletes: usize,
     inserts: usize,
@@ -185,10 +186,12 @@ async fn start_mock_gcp(st: Arc<Mutex<MockGcp>>) -> String {
                  Path((_, _, name)): Path<(String, String, String)>| async move {
                     let s = st.lock().unwrap();
                     if s.instance_present && s.instance_name == name {
-                        (
-                            StatusCode::OK,
-                            Json(json!({"name":name,"id":"777","status":"RUNNING","labels":s.instance_labels})),
-                        )
+                        let body = if s.omit_instance_id {
+                            json!({"name":name,"status":"RUNNING","labels":s.instance_labels})
+                        } else {
+                            json!({"name":name,"id":"777","status":"RUNNING","labels":s.instance_labels})
+                        };
+                        (StatusCode::OK, Json(body))
                     } else {
                         (StatusCode::NOT_FOUND, Json(json!({})))
                     }
@@ -981,5 +984,254 @@ async fn selects_only_matching_client_operation_id_and_rejects_bad_manifests() {
         .unwrap();
     assert_eq!(done.state, GceLeaseState::Settled);
     assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_crash_recovery_preserves_operation_pending_on_late_empty_lookup() {
+    let st = Arc::new(Mutex::new(MockGcp::default()));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(0));
+    let mut stopper = GceStopWorker::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "conc").await;
+    let lease = daemon
+        .ledger({
+            let lid = lid.clone();
+            move |w| {
+                let _ = w.begin_gce_create_send(&lid, 1_797_000_001, 1_000_000_000)?;
+                w.record_gce_stop_targets(&[lid.clone()], "stop", 1_797_000_002)?;
+                w.gce_lease(&lid)
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    // First recovery lookup (stop worker) sees matching Pending operation; record OPERATION_PENDING.
+    let target = format!(".../instances/{}", lease.instance_name);
+    {
+        let mut s = st.lock().unwrap();
+        s.op_pending = true;
+        s.custom_ops = Some(json!({
+            "items": [{
+                "name": "op-survive",
+                "clientOperationId": lease.request_uuid,
+                "status": "RUNNING",
+                "targetLink": target
+            }]
+        }));
+    }
+    stopper.step(&daemon).await;
+    // Now a concurrent lookup saw stale empty op list from an earlier DISPATCHED read; store MUST keep OPERATION_PENDING.
+    {
+        let id = lid.clone();
+        daemon
+            .ledger(move |w| w.record_gce_create_ambiguous(&id, "late empty list", 1_797_000_010))
+            .await
+            .unwrap();
+    }
+    let mid = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid.create_outcome, GceCreateOutcome::OperationPending);
+    assert_eq!(mid.create_operation_name.as_deref(), Some("op-survive"));
+
+    // While op-survive is pending, stop worker refuses to release even after 60s.
+    clock.advance(90);
+    stopper.step(&daemon).await;
+    let still = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.state, GceLeaseState::StopRequested);
+    assert_eq!(still.create_outcome, GceCreateOutcome::OperationPending);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn intervening_list_presence_resets_consecutive_absence_count_in_reconcile_unknown() {
+    let st = Arc::new(Mutex::new(MockGcp {
+        insert_status: 500,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(60));
+    let orch = GceOrchestrator::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "consec").await;
+    orch.step(&daemon).await; // 500 -> UNKNOWN / AMBIGUOUS
+    let name = st.lock().unwrap().instance_name.clone();
+
+    // Check #1: GET=404 and list=[] -> absence_checks == 1.
+    orch.step(&daemon).await;
+    assert_eq!(
+        daemon
+            .ledger_read({
+                let lid = lid.clone();
+                move |w| w.gce_lease(&lid)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .absence_checks,
+        1
+    );
+
+    // Intervening observation: GET=404 but list still shows instance -> MUST reset to 0!
+    st.lock().unwrap().list_always_contains = Some(name);
+    clock.advance(70);
+    orch.step(&daemon).await;
+    assert_eq!(
+        daemon
+            .ledger_read({
+                let lid = lid.clone();
+                move |w| w.gce_lease(&lid)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .absence_checks,
+        0
+    );
+
+    // Next absence check records 1 (NOT 2), so MUST NOT confirm release yet.
+    st.lock().unwrap().list_always_contains = None;
+    orch.step(&daemon).await;
+    let after1 = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after1.state, GceLeaseState::Unknown);
+    assert_eq!(after1.absence_checks, 1);
+
+    // Second consecutive absent check confirms release; next step settles with 0 open work.
+    clock.advance(5);
+    orch.step(&daemon).await;
+    orch.step(&daemon).await;
+    let done = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn adoption_without_valid_numeric_id_sets_hold_instead_of_running() {
+    let st = Arc::new(Mutex::new(MockGcp {
+        omit_instance_id: true,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let orch = GceOrchestrator::new(HttpGceClient::new(cfg).unwrap(), auth);
+    let (daemon, _clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "noid").await;
+    orch.step(&daemon).await; // op-1 accepted
+    orch.step(&daemon).await; // op-1 DONE, GET instance has no id -> hold!
+    let l = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(l.state, GceLeaseState::Starting);
+    assert!(daemon.latest_snapshot().reconciliation_pending);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_exit_and_panic_clear_readiness_and_refuse_admission() {
+    let st = Arc::new(Mutex::new(MockGcp::default()));
+    let base = start_mock_gcp(st).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let (daemon, _clock) = spawn_daemon(1_797_000_000);
+    assert!(daemon.gce_workers_ready());
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let orch = GceOrchestrator::new(HttpGceClient::new(cfg).unwrap(), auth);
+    let h = tokio::spawn(run_gce_orchestrator(daemon.clone(), orch, rx));
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    assert!(!daemon.gce_workers_ready());
+
+    let build_env = PublicIpcEnvelope {
+        protocol_version: PROTOCOL_VERSION_V4,
+        idempotency_key: "after-exit".into(),
+        caller: "local.ultra-cockpit.menubar".into(),
+        human_auth: None,
+        request: PublicIpcRequest::RequestGceBuild(ultra_contract::GceLeaseRequest {
+            spec: sample_spec(),
+            ttl_s: Seconds(3_600),
+            tail_s: None,
+            approval_id: "app-none".into(),
+            build_id: "b-after-exit".into(),
+        }),
+    };
+    assert!(!daemon.dispatch_v4(build_env.clone()).await.ok);
+
+    daemon.mark_gce_workers_ready();
+    assert!(daemon.gce_workers_ready());
+    let d_panic = daemon.clone();
+    let panic_handle = tokio::spawn(async move {
+        let _guard = GceWorkerExitGuard::new(d_panic);
+        panic!("simulated worker panic");
+    });
+    assert!(panic_handle.await.is_err());
+    assert!(!daemon.gce_workers_ready());
+    assert!(!daemon.dispatch_v4(build_env).await.ok);
     daemon.shutdown().await;
 }

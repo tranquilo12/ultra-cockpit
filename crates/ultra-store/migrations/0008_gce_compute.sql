@@ -3,17 +3,23 @@
 --   - Single-transition guard on gcp_spend_ledger (prevents double-count / post-settlement edits)
 --   - Separate STRICT tables: gce_approvals, gce_leases, gce_outbox
 
--- Populated-DB transfer: abort migration cleanly if owner_budgets is populated and RedOrca
--- is absent, yet either donor is missing, either donor lacks $1.50 uncommitted balance
--- (limit - used - open reserved), or total gcp_limit_uusd would change.
+-- Populated-DB transfer & conservation guard:
+--   - has_gcp_budgets = 1 whenever any owner carries a positive GCP allocation.
+--   - needs_transfer = 1 when has_gcp_budgets = 1 and RedOrca is absent.
+--   - Positive-budget ledgers MUST total $36.00 before AND after migration even if RedOrca exists.
 CREATE TEMP TABLE _mig0008_pre (
-    populated INTEGER NOT NULL,
+    has_gcp_budgets INTEGER NOT NULL,
+    needs_transfer INTEGER NOT NULL,
     total_before INTEGER NOT NULL,
     donors_ok INTEGER NOT NULL
 );
 
-INSERT INTO _mig0008_pre (populated, total_before, donors_ok)
+INSERT INTO _mig0008_pre (has_gcp_budgets, needs_transfer, total_before, donors_ok)
 SELECT
+    CASE
+        WHEN EXISTS (SELECT 1 FROM owner_budgets WHERE gcp_limit_uusd > 0)
+        THEN 1 ELSE 0
+    END,
     CASE
         WHEN EXISTS (SELECT 1 FROM owner_budgets WHERE gcp_limit_uusd > 0)
          AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca')
@@ -43,25 +49,25 @@ CREATE TEMP TABLE _mig0008_guard (
 
 INSERT INTO _mig0008_guard (ok)
 SELECT CASE
-    WHEN populated = 0 OR (donors_ok = 1 AND total_before = 36000000)
+    WHEN has_gcp_budgets = 0 OR (total_before = 36000000 AND (needs_transfer = 0 OR donors_ok = 1))
     THEN 1 ELSE 0
 END FROM _mig0008_pre;
 
 UPDATE owner_budgets
    SET gcp_limit_uusd = gcp_limit_uusd - 1500000
  WHERE owner_id IN ('mag-collector', 'interior-architect')
-   AND (SELECT populated FROM _mig0008_pre) = 1;
+   AND (SELECT needs_transfer FROM _mig0008_pre) = 1;
 
 INSERT INTO owner_budgets (
     owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd,
     flow_video_limit, flow_video_used, flow_music_limit, flow_music_used
 )
 SELECT 'RedOrca', 0, 0, 3000000, 0, 0, 0, 0, 0
- WHERE (SELECT populated FROM _mig0008_pre) = 1;
+ WHERE (SELECT needs_transfer FROM _mig0008_pre) = 1;
 
 INSERT INTO _mig0008_guard (ok)
 SELECT CASE
-    WHEN populated = 0 OR COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0) = 36000000
+    WHEN has_gcp_budgets = 0 OR COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0) = 36000000
     THEN 1 ELSE 0
 END FROM _mig0008_pre;
 
@@ -217,7 +223,9 @@ CREATE TABLE gce_leases (
     first_absence_wall_s INTEGER,
     output_manifest_uri TEXT NOT NULL UNIQUE,
     last_error TEXT,
-    CHECK(NOT (state = 'RESERVED' AND create_sent = 1))
+    CHECK(NOT (state = 'RESERVED' AND create_sent = 1)),
+    CHECK(numeric_instance_id IS NULL OR (length(numeric_instance_id) > 0 AND numeric_instance_id NOT GLOB '*[^0-9]*')),
+    CHECK(create_outcome <> 'OPERATION_PENDING' OR (create_operation_name IS NOT NULL AND length(create_operation_name) > 0))
 ) STRICT;
 
 CREATE TRIGGER gce_leases_no_delete
@@ -242,6 +250,10 @@ BEGIN
             THEN RAISE(ABORT, 'cannot confirm GCE release while create is dispatched or pending')
         WHEN NEW.state = 'RELEASE_CONFIRMED' AND NEW.create_outcome = 'AMBIGUOUS' AND NEW.absence_checks < 2
             THEN RAISE(ABORT, 'cannot confirm GCE release for ambiguous create before 2 absence checks')
+        WHEN OLD.create_outcome = 'OPERATION_PENDING' AND NEW.create_outcome IN ('UNSENT', 'DISPATCHED', 'AMBIGUOUS')
+            THEN RAISE(ABORT, 'gce create_outcome cannot regress from OPERATION_PENDING')
+        WHEN OLD.create_outcome = 'DISPATCHED' AND NEW.create_outcome = 'UNSENT'
+            THEN RAISE(ABORT, 'gce create_outcome cannot regress from DISPATCHED')
         WHEN OLD.create_outcome = 'SUCCEEDED' AND NEW.create_outcome IN ('DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS', 'REFUSED')
             THEN RAISE(ABORT, 'gce create_outcome cannot regress from SUCCEEDED')
         WHEN OLD.create_outcome = 'REFUSED' AND NEW.create_outcome <> 'REFUSED'

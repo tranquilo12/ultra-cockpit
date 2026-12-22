@@ -229,6 +229,25 @@ enum ManifestVerdict {
     Invalid(String),
 }
 
+/// Clears `gce_workers_ready` on drop so any worker exit or panic disables admission.
+pub struct GceWorkerExitGuard(DaemonHandle);
+
+impl GceWorkerExitGuard {
+    pub fn new(daemon: DaemonHandle) -> Self {
+        Self(daemon)
+    }
+}
+
+impl Drop for GceWorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.clear_gce_workers_ready();
+    }
+}
+
+fn valid_numeric_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn select_matching_insert_op(
     ops: Vec<GceInsertOpInfo>,
     request_uuid: &str,
@@ -546,14 +565,32 @@ impl GceOrchestrator {
             .get_instance(&bearer, &lease.project_id, &lease.zone, &lease.instance_name)
             .await
         {
-            if !inst.is_owned_by(&lease.lease_id, &lease.build_id) {
+            let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
                 let id = lease.lease_id.clone();
                 let now = daemon.now().wall_s;
                 let _ = daemon
                     .ledger(move |w| {
                         w.record_gce_reconciliation_hold(
                             &id,
-                            "instance name collision: ownership labels do not match lease",
+                            "instance missing valid numeric ID during adoption",
+                            now,
+                        )
+                    })
+                    .await;
+                return;
+            };
+            let id_ok = lease
+                .numeric_instance_id
+                .as_deref()
+                .is_none_or(|expected| observed_nid == expected);
+            if !inst.is_owned_by(&lease.lease_id, &lease.build_id) || !id_ok {
+                let id = lease.lease_id.clone();
+                let now = daemon.now().wall_s;
+                let _ = daemon
+                    .ledger(move |w| {
+                        w.record_gce_reconciliation_hold(
+                            &id,
+                            "instance name collision: ownership labels or ID do not match lease",
                             now,
                         )
                     })
@@ -561,10 +598,10 @@ impl GceOrchestrator {
                 return;
             }
             let id = lease.lease_id.clone();
-            let nid = inst.numeric_id;
+            let nid = observed_nid.to_string();
             let now = daemon.now().wall_s;
             let _ = daemon
-                .ledger(move |w| w.record_gce_running(&id, nid.as_deref(), now))
+                .ledger(move |w| w.record_gce_running(&id, Some(&nid), now))
                 .await;
         }
     }
@@ -666,7 +703,25 @@ impl GceOrchestrator {
             .await
         {
             Ok(Some(inst)) => {
-                if !inst.is_owned_by(&lease.lease_id, &lease.build_id) {
+                let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
+                    let id = lease.lease_id.clone();
+                    let now = daemon.now().wall_s;
+                    let _ = daemon
+                        .ledger(move |w| {
+                            w.record_gce_reconciliation_hold(
+                                &id,
+                                "409/unknown instance missing valid numeric ID; refusing adoption",
+                                now,
+                            )
+                        })
+                        .await;
+                    return;
+                };
+                let id_ok = lease
+                    .numeric_instance_id
+                    .as_deref()
+                    .is_none_or(|expected| observed_nid == expected);
+                if !inst.is_owned_by(&lease.lease_id, &lease.build_id) || !id_ok {
                     let id = lease.lease_id.clone();
                     let now = daemon.now().wall_s;
                     let _ = daemon
@@ -681,35 +736,46 @@ impl GceOrchestrator {
                     return;
                 }
                 let id = lease.lease_id.clone();
-                let nid = inst.numeric_id;
+                let nid = observed_nid.to_string();
                 let now = daemon.now().wall_s;
                 let _ = daemon
                     .ledger(move |w| w.reset_gce_absence_observations(&id))
                     .await;
                 let id = lease.lease_id.clone();
                 let _ = daemon
-                    .ledger(move |w| w.record_gce_running(&id, nid.as_deref(), now))
+                    .ledger(move |w| w.record_gce_running(&id, Some(&nid), now))
                     .await;
             }
             Ok(None) => {
-                if let Ok(true) = confirm_complete_absence(&self.client, &bearer, lease).await {
-                    let now = daemon.now().wall_s;
-                    let id = lease.lease_id.clone();
-                    if let Ok((checks, _first)) = daemon
-                        .ledger(move |w| w.record_gce_absence_observation(&id, now))
-                        .await
-                    {
-                        let last_attempt = lease
-                            .last_create_attempt_wall_s
-                            .unwrap_or(lease.created_wall_s);
-                        let min_quiet = self.shared.ambiguous_quiet_s;
-                        if checks >= 2 && now.saturating_sub(last_attempt) >= min_quiet {
-                            let id = lease.lease_id.clone();
-                            let _ = daemon
-                                .ledger(move |w| w.record_gce_release_confirmed(&id, now, min_quiet))
-                                .await;
+                match confirm_complete_absence(&self.client, &bearer, lease).await {
+                    Ok(true) => {
+                        let now = daemon.now().wall_s;
+                        let id = lease.lease_id.clone();
+                        if let Ok((checks, _first)) = daemon
+                            .ledger(move |w| w.record_gce_absence_observation(&id, now))
+                            .await
+                        {
+                            let last_attempt = lease
+                                .last_create_attempt_wall_s
+                                .unwrap_or(lease.created_wall_s);
+                            let min_quiet = self.shared.ambiguous_quiet_s;
+                            if checks >= 2 && now.saturating_sub(last_attempt) >= min_quiet {
+                                let id = lease.lease_id.clone();
+                                let _ = daemon
+                                    .ledger(move |w| {
+                                        w.record_gce_release_confirmed(&id, now, min_quiet)
+                                    })
+                                    .await;
+                            }
                         }
                     }
+                    Ok(false) => {
+                        let id = lease.lease_id.clone();
+                        let _ = daemon
+                            .ledger(move |w| w.reset_gce_absence_observations(&id))
+                            .await;
+                    }
+                    Err(_) => {}
                 }
             }
             Err(_) => {}
@@ -890,7 +956,11 @@ impl GceStopWorker {
                     let now = daemon.now().wall_s;
                     let _ = daemon
                         .ledger(move |w| {
-                            w.record_gce_create_ambiguous(&id, "missing operation name", now)
+                            w.record_gce_reconciliation_hold(
+                                &id,
+                                "OPERATION_PENDING lease missing create_operation_name",
+                                now,
+                            )
                         })
                         .await;
                     return StopOutcome::RetryLater;
@@ -976,11 +1046,7 @@ impl GceStopWorker {
             .await;
         match before {
             Ok(Some(inst)) => {
-                let Some(observed_nid) = inst
-                    .numeric_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                else {
+                let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
                     warn!(lease_id = %lease.lease_id, "GCE instance missing valid numeric ID; refusing blind delete");
                     let id = lease.lease_id.clone();
                     let now = daemon.now().wall_s;
@@ -1097,6 +1163,7 @@ pub async fn run_gce_orchestrator(
     orchestrator: GceOrchestrator,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let _exit_guard = GceWorkerExitGuard::new(daemon.clone());
     let notify = daemon.gce_notifier();
     let mut tick = tokio::time::interval(ORCH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1119,6 +1186,7 @@ pub async fn run_gce_stop_worker(
     mut worker: GceStopWorker,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let _exit_guard = GceWorkerExitGuard::new(daemon.clone());
     let notify = daemon.gce_stop_notifier();
     let mut next_wait = STOP_IDLE_INTERVAL;
     loop {

@@ -21,6 +21,8 @@ final class StandInDaemon: @unchecked Sendable {
     private var subscribers: Set<Int32> = []
     /// Request name to the gate that keeps its reply back.
     private var gates: [String: DispatchSemaphore] = [:]
+    /// Per-request FIFO held replies (used when two requests of the same name must be released independently).
+    private var queuedReplies: [String: [(payload: String, gate: DispatchSemaphore)]] = [:]
     /// Each request line that arrived, in order.
     private var log: [(name: String, line: Data)] = []
 
@@ -62,6 +64,15 @@ final class StandInDaemon: @unchecked Sendable {
 
     func release(_ request: String) {
         lock.withLock { gates.removeValue(forKey: request) }?.signal()
+    }
+
+    /// Queue one reply held behind its own semaphore, dequeued FIFO before `replies`/`gates`.
+    func enqueueHeldReply(_ request: String, payload: String) -> DispatchSemaphore {
+        let gate = DispatchSemaphore(value: 0)
+        lock.withLock {
+            queuedReplies[request, default: []].append((payload, gate))
+        }
+        return gate
     }
 
     /// The bodies of the requests with this name that arrived.
@@ -130,11 +141,13 @@ final class StandInDaemon: @unchecked Sendable {
     /// Close the socket, as a daemon that ends does.
     func stop() {
         let (fd, open, waiting) = lock.withLock { () -> (Int32, Set<Int32>, [DispatchSemaphore]) in
-            let value = (listener, clients, Array(gates.values))
+            let queued = queuedReplies.values.flatMap { $0.map(\.gate) }
+            let value = (listener, clients, Array(gates.values) + queued)
             listener = -1
             clients = []
             subscribers = []
             gates = [:]
+            queuedReplies = [:]
             return value
         }
         waiting.forEach { $0.signal() }
@@ -192,6 +205,11 @@ final class StandInDaemon: @unchecked Sendable {
             line.removeAll()
             let (payload, gate) = lock.withLock { () -> (String, DispatchSemaphore?) in
                 log.append((name, received))
+                if var q = queuedReplies[name], !q.isEmpty {
+                    let next = q.removeFirst()
+                    queuedReplies[name] = q.isEmpty ? nil : q
+                    return (next.payload, next.gate)
+                }
                 return (replies[name] ?? "{\"Ack\":{\"message\":\"ok\"}}", gates[name])
             }
             gate?.wait()

@@ -232,6 +232,27 @@ pub fn read_snapshot_with_in_memory_telemetry(
         }
     }
 
+    let month_start = crate::gce::utc_month_start_wall_s(now_wall_s);
+    let next_month_start = crate::gce::utc_next_month_start_wall_s(now_wall_s);
+    let mut owner_monthly_gcp_used: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT owner_id, COALESCE(SUM(settled_uusd), 0)
+               FROM gcp_spend_ledger
+              WHERE state = 'SETTLED'
+                AND COALESCE(settled_wall_s, created_wall_s) >= ?1
+                AND COALESCE(settled_wall_s, created_wall_s) < ?2
+              GROUP BY owner_id",
+        )?;
+        let rows = stmt.query_map([month_start, next_month_start], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (owner, used) = row?;
+            owner_monthly_gcp_used.insert(owner, used);
+        }
+    }
+
     let mut owners = Vec::new();
     let mut total_fv_used: i64 = 0;
     let mut total_fm_used: i64 = 0;
@@ -252,13 +273,14 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 .saturating_sub(r.get(1)?)
                 .saturating_sub(reserved)
                 .max(0);
+            let gcp_used = owner_monthly_gcp_used.get(&id).copied().unwrap_or(0);
             Ok(OwnerBudgetView {
                 colab_reserved_mcu: MilliCu(reserved),
                 colab_remaining_mcu: MilliCu(remaining),
-                owner_id: r.get(0)?,
+                owner_id: id,
                 colab_used_mcu: MilliCu(r.get(1)?),
                 colab_limit_mcu: MilliCu(r.get(2)?),
-                gcp_used_uusd: MicroUsd(r.get(3)?),
+                gcp_used_uusd: MicroUsd(gcp_used),
                 gcp_limit_uusd: MicroUsd(r.get(4)?),
                 flow_video_used: FlowCredits(r.get(5)?),
                 flow_video_limit: FlowCredits(r.get(6)?),
@@ -277,14 +299,14 @@ pub fn read_snapshot_with_in_memory_telemetry(
     // Per-account local GCP spend totals using the same UTC monthly & trailing-hour windows as GCE admission.
     let mut local_gcp_by_profile: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
-        let month_start = crate::gce::utc_month_start_wall_s(now_wall_s);
         let hour_start = now_wall_s.saturating_sub(3_600);
         let sql = if has_accounts_table {
             "SELECT
                 profile_id,
                 COALESCE(SUM(CASE
                     WHEN state='RESERVED' THEN reserved_uusd
-                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2 THEN settled_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2
+                         AND COALESCE(settled_wall_s, created_wall_s) < ?3 THEN settled_uusd
                     ELSE 0
                 END), 0),
                 COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
@@ -300,7 +322,8 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 'per',
                 COALESCE(SUM(CASE
                     WHEN state='RESERVED' THEN reserved_uusd
-                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2 THEN settled_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2
+                         AND COALESCE(settled_wall_s, created_wall_s) < ?3 THEN settled_uusd
                     ELSE 0
                 END), 0),
                 COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
@@ -312,7 +335,7 @@ pub fn read_snapshot_with_in_memory_telemetry(
              FROM gcp_spend_ledger WHERE state <> 'CANCELLED'"
         };
         let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map([hour_start, month_start], |r| {
+        let rows = stmt.query_map([hour_start, month_start, next_month_start], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,

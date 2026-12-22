@@ -538,6 +538,59 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertNil(store.gceStatus)
     }
 
+    func testPreFailureGetGceStatusRefreshCannotClearStopFailureAlert() async throws {
+        let gceLeaseJson = """
+        {"lease_id":"gce-1","profile_id":"per","owner_id":"RedOrca","build_id":"b-1",
+         "instance_name":"uc-iso-1","numeric_instance_id":"123","project_id":"p","zone":"z",
+         "machine_type":"e2-standard-8","disk_size_gb":60,"state":"Running",
+         "sleep_policy":"StopOnSleep","hourly_rate_uusd":315000,"reserved_uusd":341250,
+         "settled_uusd":null,"ttl_s":3600,"tail_s":300,"created_wall_s":1700000000,
+         "deadline_wall_s":1700003600,"stop_requested_wall_s":null,
+         "release_confirmed_wall_s":null,"output_manifest_uri":"gs://b/m.json","last_error":null}
+        """
+        let emptyGce = "{\"GceStatus\":{\"gce_leases\":[],\"pending_gce_approvals\":[],\"open_count\":0}}"
+        let openGce = "{\"GceStatus\":{\"gce_leases\":[\(gceLeaseJson)],\"pending_gce_approvals\":[],\"open_count\":1}}"
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 20))
+        defer { close(daemon, store) }
+
+        daemon.reply("GetGceStatus", payload: emptyGce)
+        let initial = await store.refreshGceStatus()
+        XCTAssertNotNil(initial)
+
+        let countBefore = daemon.received("GetGceStatus").count
+        let gate1 = daemon.enqueueHeldReply("GetGceStatus", payload: emptyGce)
+        let gate2 = daemon.enqueueHeldReply("GetGceStatus", payload: openGce)
+        daemon.reply("StopGceBuilds", payload: "{\"Error\":{\"code\":\"INTERNAL\",\"message\":\"boom\"}}")
+
+        // 1. Start pre-failure GetGceStatus refresh and confirm it reached the daemon.
+        let preFailure = Task { @MainActor in await store.refreshGceStatus() }
+        try await wait("pre-failure GetGceStatus arrives") { daemon.received("GetGceStatus").count >= countBefore + 1 }
+
+        // 2. Trigger stop failure, invalidating preFailure and starting post-failure refresh #2.
+        let stopTask = Task { @MainActor in await store.stopGceBuilds(leaseIds: ["gce-1"], reason: "test") }
+        try await wait("stop failure alert and post-failure refresh") {
+            store.persistentStopAlert != nil && daemon.received("GetGceStatus").count >= countBefore + 2
+        }
+
+        // 3. Release pre-failure emptyGce reply: it MUST be discarded and leave the alert intact.
+        gate1.signal()
+        let discarded = await preFailure.value
+        XCTAssertNil(discarded)
+        XCTAssertNotNil(store.persistentStopAlert)
+
+        // 4. Release post-failure openGce reply: lease is still open, so alert stays.
+        gate2.signal()
+        let stopResult = await stopTask.value
+        XCTAssertFalse(stopResult.ok)
+        XCTAssertNotNil(store.persistentStopAlert)
+
+        // 5. Only a subsequent fresh post-failure GetGceStatus clears the alert.
+        daemon.reply("GetGceStatus", payload: emptyGce)
+        let fresh = await store.refreshGceStatus()
+        XCTAssertNotNil(fresh)
+        XCTAssertNil(store.persistentStopAlert)
+    }
+
     private func wait(_ what: String, until condition: () -> Bool) async throws {
         for _ in 0..<500 {
             if condition() { return }

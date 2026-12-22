@@ -37,9 +37,7 @@ fn civil_year_month(wall_s: i64) -> (i64, i64) {
     (year, month)
 }
 
-/// First Unix second of the UTC calendar month containing `wall_s`.
-pub(crate) fn utc_month_start_wall_s(wall_s: i64) -> i64 {
-    let (year, month) = civil_year_month(wall_s);
+fn utc_month_start_for(year: i64, month: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -48,6 +46,22 @@ pub(crate) fn utc_month_start_wall_s(wall_s: i64) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     days.saturating_mul(86_400)
+}
+
+/// First Unix second of the UTC calendar month containing `wall_s`.
+pub(crate) fn utc_month_start_wall_s(wall_s: i64) -> i64 {
+    let (year, month) = civil_year_month(wall_s);
+    utc_month_start_for(year, month)
+}
+
+/// First Unix second of the UTC calendar month immediately following `wall_s`.
+pub(crate) fn utc_next_month_start_wall_s(wall_s: i64) -> i64 {
+    let (year, month) = civil_year_month(wall_s);
+    if month == 12 {
+        utc_month_start_for(year + 1, 1)
+    } else {
+        utc_month_start_for(year, month + 1)
+    }
 }
 
 /// UTC invoice month string (`YYYYMM`) matching `GcpBillingView.invoice_month`.
@@ -75,12 +89,14 @@ pub(crate) fn local_gcp_spend_for_window(
     wall_s: i64,
 ) -> Result<(i64, i64, i64), StoreError> {
     let month_start = utc_month_start_wall_s(wall_s);
+    let next_month_start = utc_next_month_start_wall_s(wall_s);
     let hour_start = wall_s.saturating_sub(3_600);
     let monthly_settled: i64 = conn.query_row(
         "SELECT COALESCE(SUM(settled_uusd), 0) FROM gcp_spend_ledger
           WHERE profile_id = ?1 AND state = 'SETTLED'
-            AND COALESCE(settled_wall_s, created_wall_s) >= ?2",
-        params![profile_id, month_start],
+            AND COALESCE(settled_wall_s, created_wall_s) >= ?2
+            AND COALESCE(settled_wall_s, created_wall_s) < ?3",
+        params![profile_id, month_start, next_month_start],
         |r| r.get(0),
     )?;
     let monthly_reserved: i64 = conn.query_row(
@@ -101,6 +117,31 @@ pub(crate) fn local_gcp_spend_for_window(
         |r| r.get(0),
     )?;
     Ok((monthly_settled, monthly_reserved, trailing_hour))
+}
+
+/// Monthly UTC settled GCP consumption and open cross-month reservations for one owner.
+pub(crate) fn owner_monthly_gcp_used_and_reserved(
+    conn: &Connection,
+    owner_id: &str,
+    wall_s: i64,
+) -> Result<(i64, i64), StoreError> {
+    let month_start = utc_month_start_wall_s(wall_s);
+    let next_month_start = utc_next_month_start_wall_s(wall_s);
+    let monthly_settled: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(settled_uusd), 0) FROM gcp_spend_ledger
+          WHERE owner_id = ?1 AND state = 'SETTLED'
+            AND COALESCE(settled_wall_s, created_wall_s) >= ?2
+            AND COALESCE(settled_wall_s, created_wall_s) < ?3",
+        params![owner_id, month_start, next_month_start],
+        |r| r.get(0),
+    )?;
+    let open_reserved: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(reserved_uusd), 0) FROM gcp_spend_ledger
+          WHERE owner_id = ?1 AND state = 'RESERVED'",
+        params![owner_id],
+        |r| r.get(0),
+    )?;
+    Ok((monthly_settled, open_reserved))
 }
 
 fn read_cached_gcp_billing(
@@ -549,23 +590,23 @@ impl LedgerWriter {
             )
             .optional()?
             .flatten();
-        let owner_budget: Option<(i64, i64)> = tx
+        let owner_gcp_limit: Option<i64> = tx
             .query_row(
-                "SELECT gcp_limit_uusd, gcp_used_uusd FROM owner_budgets WHERE owner_id = ?1",
+                "SELECT gcp_limit_uusd FROM owner_budgets WHERE owner_id = ?1",
                 params![req.spec.owner_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        let Some((gcp_limit, gcp_used)) = owner_budget else {
+        let Some(gcp_limit) = owner_gcp_limit else {
             return Err(StoreError::OwnerNotFound(req.spec.owner_id.clone()));
         };
-        let open_reserved_for_owner: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(reserved_uusd), 0) FROM gcp_spend_ledger
-              WHERE owner_id = ?1 AND state = 'RESERVED'",
-            params![req.spec.owner_id],
-            |r| r.get(0),
-        )?;
-        let owner_remaining = MicroUsd(gcp_limit.saturating_sub(gcp_used).saturating_sub(open_reserved_for_owner));
+        let (owner_monthly_settled, open_reserved_for_owner) =
+            owner_monthly_gcp_used_and_reserved(&tx, &req.spec.owner_id, req.wall_s)?;
+        let owner_remaining = MicroUsd(
+            gcp_limit
+                .saturating_sub(owner_monthly_settled)
+                .saturating_sub(open_reserved_for_owner),
+        );
 
         let (monthly_settled_local, monthly_reserved, trailing_hour_local) =
             local_gcp_spend_for_window(&tx, &req.spec.profile_id, req.wall_s)?;
@@ -898,6 +939,11 @@ impl LedgerWriter {
         operation_name: &str,
         wall_s: i64,
     ) -> Result<(), StoreError> {
+        if operation_name.trim().is_empty() {
+            return Err(StoreError::Domain(
+                "GCE create operation_name cannot be empty".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -910,7 +956,10 @@ impl LedgerWriter {
                     first_absence_wall_s = NULL
               WHERE lease_id = ?1
                 AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')
-                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS')",
+                AND (
+                    create_outcome IN ('UNSENT', 'DISPATCHED', 'AMBIGUOUS')
+                    OR (create_outcome = 'OPERATION_PENDING' AND create_operation_name = ?2)
+                )",
             params![lease_id, operation_name, wall_s],
         )?;
         if updated > 0 {
@@ -938,7 +987,7 @@ impl LedgerWriter {
                     last_create_attempt_wall_s = COALESCE(last_create_attempt_wall_s, ?2)
               WHERE lease_id = ?1
                 AND state NOT IN ('SETTLED', 'VOIDED')
-                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS', 'SUCCEEDED')",
+                AND create_outcome IN ('DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS', 'SUCCEEDED')",
             params![lease_id, wall_s],
         )?;
         if updated > 0 {
@@ -1022,7 +1071,7 @@ impl LedgerWriter {
                     last_error = ?2
               WHERE lease_id = ?1
                 AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')
-                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS')",
+                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'AMBIGUOUS')",
             params![lease_id, reason, wall_s],
         )?;
         if updated > 0 {
@@ -1162,17 +1211,33 @@ impl LedgerWriter {
         numeric_instance_id: Option<&str>,
         wall_s: i64,
     ) -> Result<(), StoreError> {
+        if let Some(nid) = numeric_instance_id
+            && (nid.is_empty() || !nid.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(StoreError::Domain(format!(
+                "invalid numeric GCE instance ID '{nid}'"
+            )));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stop_at: Option<i64> = tx
+        let row: Option<(Option<i64>, Option<String>)> = tx
             .query_row(
-                "SELECT stop_requested_wall_s FROM gce_leases WHERE lease_id = ?1",
+                "SELECT stop_requested_wall_s, numeric_instance_id FROM gce_leases WHERE lease_id = ?1",
                 params![lease_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .flatten();
+            .optional()?;
+        let Some((stop_at, existing_nid)) = row else {
+            return Err(StoreError::LeaseNotFound(lease_id.into()));
+        };
+        if let (Some(cur), Some(obs)) = (existing_nid.as_deref(), numeric_instance_id)
+            && cur != obs
+        {
+            return Err(StoreError::Domain(format!(
+                "numeric GCE instance ID mismatch for {lease_id}: recorded {cur}, observed {obs}"
+            )));
+        }
         if stop_at.is_some() {
             // Respect permanent stop latch: only record numeric instance ID for verified delete.
             if let Some(nid) = numeric_instance_id {
@@ -2004,5 +2069,201 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn operation_pending_cannot_regress_to_ambiguous() {
+        let mut w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        seed_verified_per(&mut w);
+        let lid = admit_one(&mut w, 1_797_000_000, "op-pend");
+        assert!(w.begin_gce_create_send(&lid, 1_797_000_002, 0).unwrap().is_some());
+        assert!(w.record_gce_create_accepted(&lid, " ", 1_797_000_003).is_err());
+        w.record_gce_create_accepted(&lid, "op-123", 1_797_000_004).unwrap();
+        w.record_gce_stop_targets(&[lid.clone()], "stop", 1_797_000_005).unwrap();
+
+        // Late empty op lookup MUST be a no-op and preserve OPERATION_PENDING + op-123.
+        w.record_gce_create_ambiguous(&lid, "late empty list", 1_797_000_010)
+            .unwrap();
+        let rec = w.gce_lease(&lid).unwrap().unwrap();
+        assert_eq!(rec.create_outcome, GceCreateOutcome::OperationPending);
+        assert_eq!(rec.create_operation_name.as_deref(), Some("op-123"));
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_120, 60).is_err());
+
+        // Direct SQL regression MUST fail on the gce_leases_guard trigger.
+        assert!(
+            w.raw_connection()
+                .execute(
+                    "UPDATE gce_leases SET create_outcome = 'AMBIGUOUS' WHERE lease_id = ?1",
+                    params![lid],
+                )
+                .is_err()
+        );
+        // Invalid numeric ID on record_gce_running MUST fail.
+        assert!(w.record_gce_running(&lid, Some("not-digits"), 1_797_000_015).is_err());
+    }
+
+    #[test]
+    fn migration_0008_validates_existing_redorca_total_and_preserves_valid_36() {
+        fn open_v7_with_rows(rows: &[(&str, i64)]) -> Connection {
+            let conn = Connection::open_in_memory().unwrap();
+            for mig in &MIGRATIONS[..7] {
+                conn.execute_batch(mig.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, name, sha256, applied_wall_s) VALUES (?1, ?2, ?3, 1)",
+                    params![mig.version, mig.name, crate::migrations::sha256_hex(mig.sql)],
+                )
+                .unwrap();
+            }
+            for (owner, gcp) in rows {
+                conn.execute(
+                    "INSERT INTO owner_budgets(owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd, flow_video_limit, flow_video_used, flow_music_limit, flow_music_used)
+                     VALUES (?1, 0, 0, ?2, 0, 0, 0, 0, 0)",
+                    params![owner, gcp],
+                )
+                .unwrap();
+            }
+            conn
+        }
+
+        // Existing RedOrca row summing to $37.00 -> MUST abort cleanly.
+        let mut c_bad = open_v7_with_rows(&[
+            ("mag-collector", 7_500_000),
+            ("interior-architect", 6_500_000),
+            ("ultra-cockpit", 22_000_000),
+            ("RedOrca", 1_000_000),
+        ]);
+        assert!(verify_and_apply_migrations(&mut c_bad, 100).is_err());
+
+        // Existing RedOrca row summing to $36.00 -> passes without deducting donors again.
+        let mut c_ok = open_v7_with_rows(&[
+            ("mag-collector", 6_000_000),
+            ("interior-architect", 5_000_000),
+            ("ultra-cockpit", 22_000_000),
+            ("RedOrca", 3_000_000),
+        ]);
+        verify_and_apply_migrations(&mut c_ok, 100).unwrap();
+        let mag: i64 = c_ok
+            .query_row("SELECT gcp_limit_uusd FROM owner_budgets WHERE owner_id='mag-collector'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mag, 6_000_000);
+    }
+
+    #[test]
+    fn owner_budget_renews_across_utc_month_boundary_while_keeping_open_reservations() {
+        let mut w = LedgerWriter::open_in_memory(1_797_897_600).unwrap(); // 2026-12-22T00:00:00Z
+        seed_verified_per(&mut w);
+        let dec_wall = 1_797_897_600_i64;
+        let jan_wall = 1_799_107_200_i64; // 2027-01-05T00:00:00Z
+
+        // Exhaust RedOrca's $3.00 in December via a settled row.
+        w.raw_connection()
+            .execute(
+                "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s, profile_id)
+                 VALUES ('dec-exhaust', 'RedOrca', 'p', 'r', 3000000, 3000000, 'SETTLED', ?1, ?1, 'per')",
+                params![dec_wall],
+            )
+            .unwrap();
+        let spec = sample_spec();
+        w.issue_gce_approval(&NewGceApproval {
+            approval_id: "app-dec".into(),
+            profile_id: "per".into(),
+            verified_subject_id: SUBJ.into(),
+            owner_id: "RedOrca".into(),
+            spec: spec.clone(),
+            max_ttl_s: Seconds(3_600),
+            max_reservation_uusd: MicroUsd(350_000),
+            created_wall_s: dec_wall,
+            expires_wall_s: jan_wall + 86_400,
+            human_auth_nonce: "nonce-dec".into(),
+            canonical_request_sha256: SHA_A.into(),
+        })
+        .unwrap();
+        let dec_out = w
+            .admit_gce_lease(
+                &AdmissionPolicy::default(),
+                &GceAdmissionRequest {
+                    idempotency_key: "idem-dec".into(),
+                    approval_id: "app-dec".into(),
+                    build_id: "build-dec".into(),
+                    spec: spec.clone(),
+                    ttl_s: Seconds(3_600),
+                    tail_s: None,
+                    wall_s: dec_wall,
+                    monotonic_ns: 0,
+                },
+            )
+            .unwrap();
+        assert!(!dec_out.decision.allowed);
+        assert!(dec_out.decision.reasons.iter().any(|r| matches!(
+            r,
+            GceAdmissionBlockReason::GcpPolicy(ultra_domain::admission::GcpBlockReason::OwnerBudgetExceeded { .. })
+        )));
+
+        // Snapshot in January resets RedOrca's displayed gcp_used_uusd to 0.
+        let jan_snap = crate::snapshot::read_snapshot_from_conn(
+            w.raw_connection(),
+            1,
+            jan_wall,
+            true,
+            ultra_contract::DoctorReport {
+                checked_wall_s: jan_wall,
+                all_passed: true,
+                mac_loopback_ok: true,
+                checks: vec![],
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let red_view = jan_snap.owners.iter().find(|o| o.owner_id == "RedOrca").unwrap();
+        assert_eq!(red_view.gcp_used_uusd, MicroUsd::ZERO);
+
+        // Open December RESERVED row of $2.80 MUST still deduct from January remaining ($0.20 < $0.34125).
+        w.raw_connection()
+            .execute(
+                "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s, profile_id)
+                 VALUES ('dec-open-res', 'RedOrca', 'p', 'r', 2800000, 'RESERVED', ?1, 'per')",
+                params![dec_wall],
+            )
+            .unwrap();
+        let jan_blocked = w
+            .admit_gce_lease(
+                &AdmissionPolicy::default(),
+                &GceAdmissionRequest {
+                    idempotency_key: "idem-jan-res".into(),
+                    approval_id: "app-dec".into(),
+                    build_id: "build-jan-res".into(),
+                    spec: spec.clone(),
+                    ttl_s: Seconds(3_600),
+                    tail_s: None,
+                    wall_s: jan_wall,
+                    monotonic_ns: 0,
+                },
+            )
+            .unwrap();
+        assert!(!jan_blocked.decision.allowed);
+
+        // Cancel that open reservation -> January admission now succeeds!
+        w.raw_connection()
+            .execute(
+                "UPDATE gcp_spend_ledger SET state = 'CANCELLED', settled_wall_s = ?1 WHERE idempotency_key = 'dec-open-res'",
+                params![jan_wall],
+            )
+            .unwrap();
+        let jan_ok = w
+            .admit_gce_lease(
+                &AdmissionPolicy::default(),
+                &GceAdmissionRequest {
+                    idempotency_key: "idem-jan-ok".into(),
+                    approval_id: "app-dec".into(),
+                    build_id: "build-jan-ok".into(),
+                    spec,
+                    ttl_s: Seconds(3_600),
+                    tail_s: None,
+                    wall_s: jan_wall,
+                    monotonic_ns: 0,
+                },
+            )
+            .unwrap();
+        assert!(jan_ok.decision.allowed, "{:?}", jan_ok.decision.reasons);
     }
 }

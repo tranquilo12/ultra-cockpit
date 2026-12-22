@@ -284,12 +284,9 @@ final class CockpitStore {
                 issuedRuntimeApprovals = [:]
                 issuedRuntimeJobLabels = [:]
                 lastAdmission = nil
-                gceConnectionEpoch &+= 1
-                inFlightGceRefresh?.cancel()
-                inFlightGceRefresh = nil
+                invalidateGceStatusForStopFailure()
                 gceStatus = nil
                 gceStatusUnavailable = true
-                gceStatusFreshForAlerts = false
             }
             lastDaemonInstanceId = id
         }
@@ -336,15 +333,19 @@ final class CockpitStore {
         publishStopAlert()
     }
 
-    private func handleDisconnected(reason: String?) {
-        latestDaemonConnected = false
-        latestDisconnectReason = reason
+    private func invalidateGceStatusForStopFailure() {
         gceConnectionEpoch &+= 1
         inFlightGceRefresh?.cancel()
         inFlightGceRefresh = nil
+        gceStatusFreshForAlerts = false
+    }
+
+    private func handleDisconnected(reason: String?) {
+        latestDaemonConnected = false
+        latestDisconnectReason = reason
+        invalidateGceStatusForStopFailure()
         gceStatus = nil
         gceStatusUnavailable = true
-        gceStatusFreshForAlerts = false
         currentWallS = Int64(Date().timeIntervalSince1970)
         refreshShm()
 
@@ -855,20 +856,20 @@ final class CockpitStore {
                         Task { _ = await self.refreshGceStatus() }
                     }
                 case .error(let code, let message):
-                    gceStatusFreshForAlerts = false
+                    invalidateGceStatusForStopFailure()
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop refused for \(leaseIds.joined(separator: ", ")). \(code): \(message)")
                     Task { _ = await self.refreshGceStatus() }
                 default:
-                    gceStatusFreshForAlerts = false
+                    invalidateGceStatusForStopFailure()
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop result unknown for \(leaseIds.joined(separator: ", ")): unexpected reply.")
                     Task { _ = await self.refreshGceStatus() }
                 }
             } catch {
-                gceStatusFreshForAlerts = false
+                invalidateGceStatusForStopFailure()
                 stopAlerts.recordFailure(
                     leaseIds: leaseIds, stopsAll: stopsAll,
                     message: "Stop result unknown for \(leaseIds.joined(separator: ", ")). "
@@ -1181,13 +1182,13 @@ final class CockpitStore {
                 stopAlerts.recordAccepted(leaseIds: ids, stopsAll: false)
                 result = ActionResult(ok: true, message: "\(outcome.label): \(affected.count) GCE lease(s)")
             case .error(let code, let message):
-                gceStatusFreshForAlerts = false
+                invalidateGceStatusForStopFailure()
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop refused for \(ids.joined(separator: ", ")). \(code): \(message)")
                 result = ActionResult(ok: false, message: Self.describe(code: code, message: message))
             default:
-                gceStatusFreshForAlerts = false
+                invalidateGceStatusForStopFailure()
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop result unknown for \(ids.joined(separator: ", ")): unexpected reply.")
@@ -1198,7 +1199,7 @@ final class CockpitStore {
             return finish(result)
         } catch {
             let msg = "GCE stop result unknown for \(ids.joined(separator: ", ")): \(error.localizedDescription). Check GCE status before retrying."
-            gceStatusFreshForAlerts = false
+            invalidateGceStatusForStopFailure()
             stopAlerts.recordFailure(leaseIds: ids, stopsAll: false, message: msg)
             publishStopAlert()
             return finish(ActionResult(ok: false, message: msg))

@@ -219,21 +219,36 @@ fn parse_gs_uri(uri: &str) -> Result<(&str, &str), ProviderError> {
     Ok((bucket, object))
 }
 
-fn parse_operation_state(v: &Value) -> GceOperationState {
-    if v.get("status").and_then(Value::as_str) != Some("DONE") {
-        return GceOperationState::Pending;
+fn parse_operation_state(v: &Value) -> Result<GceOperationState, ProviderError> {
+    let Some(obj) = v.as_object() else {
+        return Err(ProviderError::Malformed("operation entry not object"));
+    };
+    match obj.get("status").and_then(Value::as_str) {
+        Some("PENDING") | Some("RUNNING") => Ok(GceOperationState::Pending),
+        Some("DONE") => match obj.get("error") {
+            None | Some(Value::Null) => Ok(GceOperationState::DoneOk),
+            Some(Value::Object(err_obj)) => {
+                let Some(errs) = err_obj.get("errors").and_then(Value::as_array) else {
+                    return Err(ProviderError::Malformed("malformed operation error"));
+                };
+                if errs.is_empty() || !errs.iter().all(Value::is_object) {
+                    return Err(ProviderError::Malformed("malformed operation error"));
+                }
+                let Some(code) = errs[0]
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(ProviderError::Malformed("malformed operation error"));
+                };
+                Ok(GceOperationState::DoneError {
+                    message: code.to_string(),
+                })
+            }
+            Some(_) => Err(ProviderError::Malformed("operation error not object")),
+        },
+        _ => Err(ProviderError::Malformed("invalid operation status")),
     }
-    if let Some(errs) = v.pointer("/error/errors").and_then(Value::as_array)
-        && !errs.is_empty()
-    {
-        let msg = errs[0]
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("OPERATION_ERROR")
-            .to_string();
-        return GceOperationState::DoneError { message: msg };
-    }
-    GceOperationState::DoneOk
 }
 
 fn parse_instance_info(v: &Value) -> Result<GceInstanceInfo, ProviderError> {
@@ -242,6 +257,22 @@ fn parse_instance_info(v: &Value) -> Result<GceInstanceInfo, ProviderError> {
     };
     let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return Err(ProviderError::Malformed("instance entry missing name"));
+    };
+    let numeric_id = match obj.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ProviderError::Malformed("instance id invalid"));
+            }
+            Some(s.clone())
+        }
+        Some(Value::Number(n)) => {
+            let Some(u) = n.as_u64() else {
+                return Err(ProviderError::Malformed("instance id invalid"));
+            };
+            Some(u.to_string())
+        }
+        Some(_) => return Err(ProviderError::Malformed("instance id invalid")),
     };
     let labels = match obj.get("labels") {
         None | Some(Value::Null) => BTreeMap::new(),
@@ -253,11 +284,7 @@ fn parse_instance_info(v: &Value) -> Result<GceInstanceInfo, ProviderError> {
     };
     Ok(GceInstanceInfo {
         name: name.to_string(),
-        numeric_id: obj.get("id").and_then(|id| {
-            id.as_str()
-                .map(str::to_string)
-                .or_else(|| id.as_u64().map(|n| n.to_string()))
-        }),
+        numeric_id,
         status: obj
             .get("status")
             .and_then(Value::as_str)
@@ -487,7 +514,11 @@ impl GceObserver for HttpGceClient {
             .json()
             .await
             .map_err(|_| ProviderError::Malformed("instance JSON"))?;
-        Ok(Some(parse_instance_info(&v)?))
+        let info = parse_instance_info(&v)?;
+        if info.name != name {
+            return Err(ProviderError::Malformed("instance response name mismatch"));
+        }
+        Ok(Some(info))
     }
 
     async fn get_zone_operation(
@@ -520,7 +551,7 @@ impl GceObserver for HttpGceClient {
             .json()
             .await
             .map_err(|_| ProviderError::Malformed("operation JSON"))?;
-        Ok(parse_operation_state(&v))
+        parse_operation_state(&v)
     }
 
     async fn list_managed_instances(
@@ -653,7 +684,7 @@ impl GceObserver for HttpGceClient {
                         out.push(GceInsertOpInfo {
                             name: name.to_string(),
                             client_operation_id,
-                            state: parse_operation_state(item),
+                            state: parse_operation_state(item)?,
                         });
                     }
                 }

@@ -27,6 +27,9 @@ struct MockState {
     malformed_instance_entry: bool,
     invalid_page_token: bool,
     malformed_op_entry: bool,
+    wrong_instance_name: bool,
+    bad_instance_id: bool,
+    op_override: Option<Value>,
 }
 
 async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
@@ -100,9 +103,11 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
                 |State(st): State<Arc<Mutex<MockState>>>, Path((_, _, name)): Path<(String, String, String)>| async move {
                     let s = st.lock().unwrap();
                     if s.instance_present {
+                        let ret_name = if s.wrong_instance_name { "uc-other" } else { name.as_str() };
+                        let ret_id = if s.bad_instance_id { "not-a-number" } else { "999" };
                         (
                             StatusCode::OK,
-                            Json(json!({"name":name,"id":"999","status":"RUNNING","labels":{"managed-by":"ultra-cockpit","ultra-lease-id":"gce-1","build-id":"b1"}})),
+                            Json(json!({"name":ret_name,"id":ret_id,"status":"RUNNING","labels":{"managed-by":"ultra-cockpit","ultra-lease-id":"gce-1","build-id":"b1"}})),
                         )
                     } else {
                         (StatusCode::NOT_FOUND, Json(json!({})))
@@ -145,6 +150,9 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
             "/compute/v1/projects/{project}/zones/{zone}/operations/{op}",
             get(|State(st): State<Arc<Mutex<MockState>>>| async move {
                 let s = st.lock().unwrap();
+                if let Some(ref ov) = s.op_override {
+                    return (StatusCode::OK, Json(ov.clone()));
+                }
                 if s.op_error {
                     (
                         StatusCode::OK,
@@ -283,6 +291,17 @@ async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership()
         client.get_zone_operation(&tok, "p", "z", "op-123").await.unwrap(),
         GceOperationState::DoneError { .. }
     ));
+    state.lock().unwrap().op_error = false;
+    for bad_op in [
+        json!({"status":"DONE","error":{"errors":[null]}}),
+        json!({"status":"DONE","error":{"errors":[]}}),
+        json!({"status":"DONE","error":{"errors":[{}]}}),
+        json!({"status":"BOGUS"}),
+    ] {
+        state.lock().unwrap().op_override = Some(bad_op);
+        assert!(client.get_zone_operation(&tok, "p", "z", "op-123").await.is_err());
+    }
+    state.lock().unwrap().op_override = None;
 
     // Pagination + malformed items rejection.
     state.lock().unwrap().paginated_instances = true;
@@ -312,6 +331,12 @@ async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership()
     // Delete & absence checks + GCS manifest existence & JSON download.
     state.lock().unwrap().instance_present = true;
     assert!(client.get_instance(&tok, "p", "z", "uc-iso-1").await.unwrap().is_some());
+    state.lock().unwrap().wrong_instance_name = true;
+    assert!(client.get_instance(&tok, "p", "z", "uc-iso-1").await.is_err());
+    state.lock().unwrap().wrong_instance_name = false;
+    state.lock().unwrap().bad_instance_id = true;
+    assert!(client.get_instance(&tok, "p", "z", "uc-iso-1").await.is_err());
+    state.lock().unwrap().bad_instance_id = false;
     assert!(matches!(
         client.delete_instance(&tok, "p", "z", "uc-iso-1", "uuid").await.unwrap(),
         GceDeleteOutcome::Accepted { .. }
