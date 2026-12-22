@@ -304,6 +304,7 @@ async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership()
         json!({"name":"op-123","status":"BOGUS"}),
         json!({"status":"DONE"}),
         json!({"name":"op-wrong","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
+        json!({"name":"projects/other/zones/other-zone/operations/op-123","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
     ] {
         state.lock().unwrap().op_override = Some(bad_op);
         assert!(client.get_zone_operation(&tok, "p", "z", "op-123").await.is_err());

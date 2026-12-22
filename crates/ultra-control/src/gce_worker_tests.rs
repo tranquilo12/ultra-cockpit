@@ -1509,6 +1509,7 @@ async fn malformed_or_mismatched_zone_operation_never_voids_or_settles_lease() {
     for override_val in [
         json!({"name":"op-1","status":"DONE","error":{"errors":[{"code":"   "}]}}),
         json!({"name":"op-other","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
+        json!({"name":"projects/other/zones/other-zone/operations/op-1","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
     ] {
         st.lock().unwrap().op_get_override = Some(override_val);
         orch.step(&daemon).await;

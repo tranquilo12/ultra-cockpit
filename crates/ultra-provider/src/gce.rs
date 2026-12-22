@@ -573,7 +573,7 @@ impl GceObserver for HttpGceClient {
         else {
             return Err(ProviderError::Malformed("operation JSON missing name"));
         };
-        if short_op_name(resp_name) != short_op_name(op_name) {
+        if resp_name != short_op_name(op_name) {
             return Err(ProviderError::Malformed("operation response name mismatch"));
         }
         parse_operation_state(&v)
