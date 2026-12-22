@@ -231,18 +231,28 @@ fn parse_operation_state(v: &Value) -> Result<GceOperationState, ProviderError> 
                 let Some(errs) = err_obj.get("errors").and_then(Value::as_array) else {
                     return Err(ProviderError::Malformed("malformed operation error"));
                 };
-                if errs.is_empty() || !errs.iter().all(Value::is_object) {
+                if errs.is_empty() {
                     return Err(ProviderError::Malformed("malformed operation error"));
                 }
-                let Some(code) = errs[0]
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Err(ProviderError::Malformed("malformed operation error"));
-                };
+                let mut first_code: Option<String> = None;
+                for entry in errs {
+                    let Some(eobj) = entry.as_object() else {
+                        return Err(ProviderError::Malformed("malformed operation error"));
+                    };
+                    let Some(code) = eobj
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(ProviderError::Malformed("malformed operation error"));
+                    };
+                    if first_code.is_none() {
+                        first_code = Some(code.to_string());
+                    }
+                }
                 Ok(GceOperationState::DoneError {
-                    message: code.to_string(),
+                    message: first_code.unwrap_or_default(),
                 })
             }
             Some(_) => Err(ProviderError::Malformed("operation error not object")),
@@ -255,7 +265,11 @@ fn parse_instance_info(v: &Value) -> Result<GceInstanceInfo, ProviderError> {
     let Some(obj) = v.as_object() else {
         return Err(ProviderError::Malformed("instance entry not object"));
     };
-    let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let Some(name) = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
         return Err(ProviderError::Malformed("instance entry missing name"));
     };
     let numeric_id = match obj.get("id") {
@@ -551,6 +565,17 @@ impl GceObserver for HttpGceClient {
             .json()
             .await
             .map_err(|_| ProviderError::Malformed("operation JSON"))?;
+        let Some(resp_name) = v
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ProviderError::Malformed("operation JSON missing name"));
+        };
+        if short_op_name(resp_name) != short_op_name(op_name) {
+            return Err(ProviderError::Malformed("operation response name mismatch"));
+        }
         parse_operation_state(&v)
     }
 
@@ -661,7 +686,7 @@ impl GceObserver for HttpGceClient {
                     let Some(name) = item_obj
                         .get("name")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.trim().is_empty())
                     else {
                         return Err(ProviderError::Malformed("operation entry missing name"));
                     };

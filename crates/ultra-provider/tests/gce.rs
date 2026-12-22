@@ -148,20 +148,23 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
         )
         .route(
             "/compute/v1/projects/{project}/zones/{zone}/operations/{op}",
-            get(|State(st): State<Arc<Mutex<MockState>>>| async move {
-                let s = st.lock().unwrap();
-                if let Some(ref ov) = s.op_override {
-                    return (StatusCode::OK, Json(ov.clone()));
-                }
-                if s.op_error {
-                    (
-                        StatusCode::OK,
-                        Json(json!({"status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}})),
-                    )
-                } else {
-                    (StatusCode::OK, Json(json!({"status":"DONE"})))
-                }
-            }),
+            get(
+                |State(st): State<Arc<Mutex<MockState>>>,
+                 Path((_, _, op)): Path<(String, String, String)>| async move {
+                    let s = st.lock().unwrap();
+                    if let Some(ref ov) = s.op_override {
+                        return (StatusCode::OK, Json(ov.clone()));
+                    }
+                    if s.op_error {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"name":op,"status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}})),
+                        )
+                    } else {
+                        (StatusCode::OK, Json(json!({"name":op,"status":"DONE"})))
+                    }
+                },
+            ),
         )
         .route(
             "/storage/v1/b/{bucket}/o/{object}",
@@ -293,10 +296,14 @@ async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership()
     ));
     state.lock().unwrap().op_error = false;
     for bad_op in [
-        json!({"status":"DONE","error":{"errors":[null]}}),
-        json!({"status":"DONE","error":{"errors":[]}}),
-        json!({"status":"DONE","error":{"errors":[{}]}}),
-        json!({"status":"BOGUS"}),
+        json!({"name":"op-123","status":"DONE","error":{"errors":[null]}}),
+        json!({"name":"op-123","status":"DONE","error":{"errors":[]}}),
+        json!({"name":"op-123","status":"DONE","error":{"errors":[{}]}}),
+        json!({"name":"op-123","status":"DONE","error":{"errors":[{"code":"   "}]}}),
+        json!({"name":"op-123","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"},{"code":"  "}]}}),
+        json!({"name":"op-123","status":"BOGUS"}),
+        json!({"status":"DONE"}),
+        json!({"name":"op-wrong","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
     ] {
         state.lock().unwrap().op_override = Some(bad_op);
         assert!(client.get_zone_operation(&tok, "p", "z", "op-123").await.is_err());

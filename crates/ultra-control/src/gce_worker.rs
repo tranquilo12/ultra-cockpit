@@ -565,6 +565,10 @@ impl GceOrchestrator {
             .get_instance(&bearer, &lease.project_id, &lease.zone, &lease.instance_name)
             .await
         {
+            let id = lease.lease_id.clone();
+            let _ = daemon
+                .ledger(move |w| w.reset_gce_absence_observations(&id))
+                .await;
             let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
                 let id = lease.lease_id.clone();
                 let now = daemon.now().wall_s;
@@ -703,6 +707,10 @@ impl GceOrchestrator {
             .await
         {
             Ok(Some(inst)) => {
+                let id = lease.lease_id.clone();
+                let _ = daemon
+                    .ledger(move |w| w.reset_gce_absence_observations(&id))
+                    .await;
                 let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
                     let id = lease.lease_id.clone();
                     let now = daemon.now().wall_s;
@@ -738,10 +746,6 @@ impl GceOrchestrator {
                 let id = lease.lease_id.clone();
                 let nid = observed_nid.to_string();
                 let now = daemon.now().wall_s;
-                let _ = daemon
-                    .ledger(move |w| w.reset_gce_absence_observations(&id))
-                    .await;
-                let id = lease.lease_id.clone();
                 let _ = daemon
                     .ledger(move |w| w.record_gce_running(&id, Some(&nid), now))
                     .await;
@@ -1046,6 +1050,10 @@ impl GceStopWorker {
             .await;
         match before {
             Ok(Some(inst)) => {
+                let id = lease.lease_id.clone();
+                let _ = daemon
+                    .ledger(move |w| w.reset_gce_absence_observations(&id))
+                    .await;
                 let Some(observed_nid) = valid_numeric_id(inst.numeric_id.as_deref()) else {
                     warn!(lease_id = %lease.lease_id, "GCE instance missing valid numeric ID; refusing blind delete");
                     let id = lease.lease_id.clone();
@@ -1091,10 +1099,6 @@ impl GceStopWorker {
                         return StopOutcome::RetryLater;
                     }
                 }
-                let id = lease.lease_id.clone();
-                let _ = daemon
-                    .ledger(move |w| w.reset_gce_absence_observations(&id))
-                    .await;
                 match self
                     .client
                     .delete_instance(

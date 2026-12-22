@@ -1192,7 +1192,11 @@ impl LedgerWriter {
             [],
         )?;
         tx.execute(
-            "UPDATE gce_leases SET last_error = ?2 WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
+            "UPDATE gce_leases
+                SET last_error = ?2,
+                    absence_checks = 0,
+                    first_absence_wall_s = NULL
+              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
             params![lease_id, reason],
         )?;
         append_audit_event(

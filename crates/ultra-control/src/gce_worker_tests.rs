@@ -90,6 +90,7 @@ struct MockGcp {
     instance_name: String,
     instance_labels: Value,
     op_pending: bool,
+    op_get_override: Option<Value>,
     ops_status: u16,
     custom_ops: Option<Value>,
     last_request_id: String,
@@ -230,14 +231,20 @@ async fn start_mock_gcp(st: Arc<Mutex<MockGcp>>) -> String {
         )
         .route(
             "/compute/v1/projects/{project}/zones/{zone}/operations/{op}",
-            get(|State(st): State<Arc<Mutex<MockGcp>>>| async move {
-                let s = st.lock().unwrap();
-                if s.op_pending {
-                    (StatusCode::OK, Json(json!({"status":"RUNNING"})))
-                } else {
-                    (StatusCode::OK, Json(json!({"status":"DONE"})))
-                }
-            }),
+            get(
+                |State(st): State<Arc<Mutex<MockGcp>>>,
+                 Path((_, _, op)): Path<(String, String, String)>| async move {
+                    let s = st.lock().unwrap();
+                    if let Some(ref ov) = s.op_get_override {
+                        return (StatusCode::OK, Json(ov.clone()));
+                    }
+                    if s.op_pending {
+                        (StatusCode::OK, Json(json!({"name":op,"status":"RUNNING"})))
+                    } else {
+                        (StatusCode::OK, Json(json!({"name":op,"status":"DONE"})))
+                    }
+                },
+            ),
         )
         .route(
             "/storage/v1/b/{bucket}/o/{object}",
@@ -1201,6 +1208,23 @@ async fn worker_exit_and_panic_clear_readiness_and_refuse_admission() {
     let (daemon, _clock) = spawn_daemon(1_797_000_000);
     assert!(daemon.gce_workers_ready());
 
+    // Issue a valid approval so refusal proves the worker-unavailable gate specifically.
+    let spec = sample_spec();
+    let app = NewGceApproval {
+        approval_id: "app-valid-exit".into(),
+        profile_id: "per".into(),
+        verified_subject_id: SUBJ.into(),
+        owner_id: "RedOrca".into(),
+        spec: spec.clone(),
+        max_ttl_s: Seconds(3_600),
+        max_reservation_uusd: MicroUsd(350_000),
+        created_wall_s: 1_797_000_000,
+        expires_wall_s: 1_797_000_900,
+        human_auth_nonce: "nonce-valid-exit".into(),
+        canonical_request_sha256: "a".repeat(64),
+    };
+    daemon.ledger(move |w| w.issue_gce_approval(&app)).await.unwrap();
+
     let (tx, rx) = tokio::sync::watch::channel(false);
     let orch = GceOrchestrator::new(HttpGceClient::new(cfg).unwrap(), auth);
     let h = tokio::spawn(run_gce_orchestrator(daemon.clone(), orch, rx));
@@ -1214,14 +1238,21 @@ async fn worker_exit_and_panic_clear_readiness_and_refuse_admission() {
         caller: "local.ultra-cockpit.menubar".into(),
         human_auth: None,
         request: PublicIpcRequest::RequestGceBuild(ultra_contract::GceLeaseRequest {
-            spec: sample_spec(),
+            spec,
             ttl_s: Seconds(3_600),
             tail_s: None,
-            approval_id: "app-none".into(),
+            approval_id: "app-valid-exit".into(),
             build_id: "b-after-exit".into(),
         }),
     };
-    assert!(!daemon.dispatch_v4(build_env.clone()).await.ok);
+    let resp_exit = daemon.dispatch_v4(build_env.clone()).await;
+    assert!(!resp_exit.ok);
+    match resp_exit.payload {
+        ultra_contract::PublicIpcPayload::Error { message, .. } => {
+            assert!(message.contains("GCE workers are unavailable"), "{message}");
+        }
+        other => panic!("expected Error payload, got {other:?}"),
+    }
 
     daemon.mark_gce_workers_ready();
     assert!(daemon.gce_workers_ready());
@@ -1232,6 +1263,278 @@ async fn worker_exit_and_panic_clear_readiness_and_refuse_admission() {
     });
     assert!(panic_handle.await.is_err());
     assert!(!daemon.gce_workers_ready());
-    assert!(!daemon.dispatch_v4(build_env).await.ok);
+    let resp_panic = daemon.dispatch_v4(build_env).await;
+    assert!(!resp_panic.ok);
+    match resp_panic.payload {
+        ultra_contract::PublicIpcPayload::Error { message, .. } => {
+            assert!(message.contains("GCE workers are unavailable"), "{message}");
+        }
+        other => panic!("expected Error payload, got {other:?}"),
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_get_hold_resets_absence_count_for_stop_requested_and_unknown() {
+    // Part 1: STOP_REQUESTED / AMBIGUOUS with missing-ID and ownership-mismatch direct GETs.
+    let st = Arc::new(Mutex::new(MockGcp {
+        insert_status: 500,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(60));
+    let orch = GceOrchestrator::with_shared(
+        HttpGceClient::new(cfg.clone()).unwrap(),
+        auth.clone(),
+        shared.clone(),
+    );
+    let mut stopper = GceStopWorker::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "hold-stop").await;
+    orch.step(&daemon).await; // 500 -> UNKNOWN / AMBIGUOUS
+    let ids = vec![lid.clone()];
+    daemon
+        .ledger_urgent(move |w| w.record_stop_all_confirmed("k-hold-stop", &ids, "stop", 1_797_000_002))
+        .await
+        .unwrap();
+
+    // Check #1 -> absence_checks == 1.
+    stopper.step(&daemon).await;
+    assert_eq!(
+        daemon
+            .ledger_read({
+                let lid = lid.clone();
+                move |w| w.gce_lease(&lid)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .absence_checks,
+        1
+    );
+
+    // Intervening direct GET with missing numeric ID -> hold + absence_checks reset to 0!
+    clock.advance(65);
+    {
+        let mut s = st.lock().unwrap();
+        s.instance_present = true;
+        s.omit_instance_id = true;
+    }
+    stopper.step(&daemon).await;
+    let after_noid = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_noid.state, GceLeaseState::StopRequested);
+    assert_eq!(after_noid.absence_checks, 0);
+
+    // Next absence check records 1 (NOT 2) and MUST stay StopRequested.
+    clock.advance(65);
+    {
+        let mut s = st.lock().unwrap();
+        s.instance_present = false;
+        s.omit_instance_id = false;
+    }
+    stopper.step(&daemon).await;
+    let after_abs1 = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_abs1.state, GceLeaseState::StopRequested);
+    assert_eq!(after_abs1.absence_checks, 1);
+
+    // Intervening direct GET with foreign ownership labels -> hold + absence_checks reset to 0!
+    let saved_labels = st.lock().unwrap().instance_labels.clone();
+    {
+        let mut s = st.lock().unwrap();
+        s.instance_present = true;
+        s.instance_labels = json!({"managed-by":"other"});
+    }
+    clock.advance(65);
+    stopper.step(&daemon).await;
+    let after_foreign = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_foreign.state, GceLeaseState::StopRequested);
+    assert_eq!(after_foreign.absence_checks, 0);
+
+    // Two consecutive complete absences settle cleanly with 0 open outbox work.
+    {
+        let mut s = st.lock().unwrap();
+        s.instance_present = false;
+        s.instance_labels = saved_labels;
+    }
+    clock.advance(65);
+    stopper.step(&daemon).await;
+    let after_reabs1 = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_reabs1.state, GceLeaseState::StopRequested);
+    assert_eq!(after_reabs1.absence_checks, 1);
+    clock.advance(65);
+    stopper.step(&daemon).await;
+    let done = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
+    daemon.shutdown().await;
+
+    // Part 2: UNKNOWN / AMBIGUOUS with missing-ID direct GET.
+    let st2 = Arc::new(Mutex::new(MockGcp {
+        insert_status: 500,
+        ..Default::default()
+    }));
+    let base2 = start_mock_gcp(st2.clone()).await;
+    let cfg2 = GceEndpointConfig {
+        compute_base_url: base2.clone(),
+        storage_base_url: base2,
+        request_timeout: Duration::from_secs(5),
+    };
+    let orch2 = GceOrchestrator::with_shared(
+        HttpGceClient::new(cfg2).unwrap(),
+        Arc::new(MockAuth {
+            script: SCRIPT.to_vec(),
+        }),
+        Arc::new(SharedGceState::new(60)),
+    );
+    let (daemon2, clock2) = spawn_daemon(1_797_000_000);
+    let lid2 = admit(&daemon2, 1_797_000_000, "hold-unk").await;
+    orch2.step(&daemon2).await; // 500 -> UNKNOWN / AMBIGUOUS
+    orch2.step(&daemon2).await; // check #1 -> absence_checks == 1
+    assert_eq!(
+        daemon2
+            .ledger_read({
+                let lid2 = lid2.clone();
+                move |w| w.gce_lease(&lid2)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .absence_checks,
+        1
+    );
+    clock2.advance(65);
+    {
+        let mut s = st2.lock().unwrap();
+        s.instance_present = true;
+        s.omit_instance_id = true;
+    }
+    orch2.step(&daemon2).await; // hold + reset to 0
+    assert_eq!(
+        daemon2
+            .ledger_read({
+                let lid2 = lid2.clone();
+                move |w| w.gce_lease(&lid2)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .absence_checks,
+        0
+    );
+    {
+        let mut s = st2.lock().unwrap();
+        s.instance_present = false;
+        s.omit_instance_id = false;
+    }
+    orch2.step(&daemon2).await; // back to 1, MUST stay Unknown
+    let unk = daemon2
+        .ledger_read({
+            let lid2 = lid2.clone();
+            move |w| w.gce_lease(&lid2)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unk.state, GceLeaseState::Unknown);
+    assert_eq!(unk.absence_checks, 1);
+    daemon2.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_or_mismatched_zone_operation_never_voids_or_settles_lease() {
+    let st = Arc::new(Mutex::new(MockGcp {
+        op_pending: true,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let orch = GceOrchestrator::new(
+        HttpGceClient::new(cfg).unwrap(),
+        Arc::new(MockAuth {
+            script: SCRIPT.to_vec(),
+        }),
+    );
+    let (daemon, _clock) = spawn_daemon(1_797_000_000);
+    let lid = admit(&daemon, 1_797_000_000, "bad-op").await;
+    orch.step(&daemon).await; // op-1 -> OPERATION_PENDING
+
+    for override_val in [
+        json!({"name":"op-1","status":"DONE","error":{"errors":[{"code":"   "}]}}),
+        json!({"name":"op-other","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}),
+    ] {
+        st.lock().unwrap().op_get_override = Some(override_val);
+        orch.step(&daemon).await;
+        let cur = daemon
+            .ledger_read({
+                let lid = lid.clone();
+                move |w| w.gce_lease(&lid)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur.state, GceLeaseState::Starting);
+        assert_eq!(cur.create_outcome, GceCreateOutcome::OperationPending);
+        let spend_state: String = daemon
+            .ledger_read(move |w| {
+                w.raw_connection()
+                    .query_row(
+                        "SELECT state FROM gcp_spend_ledger WHERE entry_id = ?1",
+                        [cur.spend_entry_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(spend_state, "RESERVED");
+    }
     daemon.shutdown().await;
 }
