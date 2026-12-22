@@ -168,7 +168,11 @@ struct RuntimesStopView: View {
             Button("Refresh") { Task { await store.refreshGceStatus() } }
                 .buttonStyle(CCButtonStyle())
         } content: {
-            if openGce.isEmpty {
+            if store.gceStatus == nil {
+                CCAlert(
+                    title: "GCE status unavailable",
+                    message: "GCE build VM status is unknown. Refresh before confirming Stop All.")
+            } else if openGce.isEmpty {
                 CCNote("No open GCE build VM.")
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
@@ -236,7 +240,7 @@ struct RuntimesStopView: View {
                             drift.added.isEmpty ? nil : "New: \(drift.added.joined(separator: ", "))",
                             drift.removed.isEmpty ? nil : "Gone: \(drift.removed.joined(separator: ", "))",
                         ].compactMap { $0 }.joined(separator: "\n"))
-                } else if store.daemonConnected && store.gceStatus == nil {
+                } else if store.gceStatus == nil {
                     CCAlert(
                         title: "GCE status unavailable",
                         message: "Refresh GCE status before confirming Stop All.")
@@ -246,7 +250,7 @@ struct RuntimesStopView: View {
                     Button("Cancel") { self.frozen = nil }
                         .buttonStyle(CCButtonStyle())
                         .keyboardShortcut(.cancelAction)
-                    if store.daemonConnected && store.gceStatus == nil {
+                    if store.gceStatus == nil {
                         Button("Refresh GCE") {
                             Task { _ = await store.refreshGceStatus() }
                         }
@@ -264,7 +268,7 @@ struct RuntimesStopView: View {
                         self.frozen = nil
                     }
                     .buttonStyle(CCButtonStyle(role: .destructive))
-                    .disabled(!drift.isEmpty || (store.daemonConnected && store.gceStatus == nil))
+                    .disabled(!drift.isEmpty || store.gceStatus == nil)
                 }
             }
             .padding(20)

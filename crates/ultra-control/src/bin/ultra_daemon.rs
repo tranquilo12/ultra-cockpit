@@ -263,29 +263,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Ok(orch_client), Ok(stop_client)) => {
                 let auth = Arc::new(ultra_control::gce_worker::ProductionGceAuth);
                 let shared = Arc::new(ultra_control::gce_worker::SharedGceState::default());
-                runtime_handles.push(tokio::spawn(
+                struct GceWorkerExitGuard(DaemonHandle);
+                impl Drop for GceWorkerExitGuard {
+                    fn drop(&mut self) {
+                        self.0.clear_gce_workers_ready();
+                    }
+                }
+                daemon.mark_gce_workers_ready();
+                let orch_daemon = daemon.clone();
+                let orch_shutdown = shutdown_rx.clone();
+                let orch_auth = auth.clone();
+                let orch_shared = shared.clone();
+                runtime_handles.push(tokio::spawn(async move {
+                    let _exit_guard = GceWorkerExitGuard(orch_daemon.clone());
                     ultra_control::gce_worker::run_gce_orchestrator(
-                        daemon.clone(),
+                        orch_daemon,
                         ultra_control::gce_worker::GceOrchestrator::with_shared(
                             orch_client,
-                            auth.clone(),
-                            shared.clone(),
+                            orch_auth,
+                            orch_shared,
                         ),
-                        shutdown_rx.clone(),
-                    ),
-                ));
-                runtime_handles.push(tokio::spawn(
+                        orch_shutdown,
+                    )
+                    .await;
+                }));
+                let stop_daemon = daemon.clone();
+                let stop_shutdown = shutdown_rx.clone();
+                runtime_handles.push(tokio::spawn(async move {
+                    let _exit_guard = GceWorkerExitGuard(stop_daemon.clone());
                     ultra_control::gce_worker::run_gce_stop_worker(
-                        daemon.clone(),
+                        stop_daemon,
                         ultra_control::gce_worker::GceStopWorker::with_shared(
                             stop_client,
                             auth,
                             shared,
                         ),
-                        shutdown_rx.clone(),
-                    ),
-                ));
-                daemon.mark_gce_workers_ready();
+                        stop_shutdown,
+                    )
+                    .await;
+                }));
             }
             _ => warn!("GCE worker HTTP clients failed to initialize"),
         }

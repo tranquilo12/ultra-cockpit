@@ -662,7 +662,11 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 None
             }
         });
-        let acct_gcp_spent = match acct_gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+        let current_invoice_month = crate::gce::utc_invoice_month(now_wall_s);
+        let acct_gcp_spent = match acct_gcp_billing
+            .as_ref()
+            .filter(|b| b.error.is_none() && b.invoice_month == current_invoice_month)
+        {
             Some(b) => b
                 .gross_uusd
                 .0
@@ -670,7 +674,10 @@ pub fn read_snapshot_with_in_memory_telemetry(
                 .max(local_spent),
             None => local_spent,
         };
-        let acct_gcp_hourly = match acct_gcp_billing.as_ref().filter(|b| b.error.is_none()) {
+        let acct_gcp_hourly = match acct_gcp_billing
+            .as_ref()
+            .filter(|b| b.error.is_none() && b.invoice_month == current_invoice_month)
+        {
             Some(b) => b.hourly_gross_uusd.0.max(local_hourly),
             None => local_hourly,
         };

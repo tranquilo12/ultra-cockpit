@@ -24,6 +24,9 @@ struct MockState {
     gcs_present: bool,
     paginated_instances: bool,
     malformed_items: bool,
+    malformed_instance_entry: bool,
+    invalid_page_token: bool,
+    malformed_op_entry: bool,
 }
 
 async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
@@ -60,6 +63,12 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
                     let s = st.lock().unwrap();
                     if s.malformed_items {
                         return (StatusCode::OK, Json(json!({"items":"not-an-array"})));
+                    }
+                    if s.malformed_instance_entry {
+                        return (StatusCode::OK, Json(json!({"items":[{"status":"RUNNING"}]})));
+                    }
+                    if s.invalid_page_token {
+                        return (StatusCode::OK, Json(json!({"items":[],"nextPageToken":123})));
                     }
                     if s.paginated_instances {
                         return if q.get("pageToken").map(String::as_str) == Some("p2") {
@@ -115,7 +124,14 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
         )
         .route(
             "/compute/v1/projects/{project}/zones/{zone}/operations",
-            get(|| async {
+            get(|State(st): State<Arc<Mutex<MockState>>>| async move {
+                let s = st.lock().unwrap();
+                if s.invalid_page_token {
+                    return (StatusCode::OK, Json(json!({"items":[],"nextPageToken":42})));
+                }
+                if s.malformed_op_entry {
+                    return (StatusCode::OK, Json(json!({"items":[{"name":"op-bad"}]})));
+                }
                 (
                     StatusCode::OK,
                     Json(json!({"items":[
@@ -279,6 +295,19 @@ async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership()
     state.lock().unwrap().malformed_items = true;
     assert!(client.list_managed_instances(&tok, "p", "z").await.is_err());
     state.lock().unwrap().malformed_items = false;
+
+    state.lock().unwrap().malformed_instance_entry = true;
+    assert!(client.list_managed_instances(&tok, "p", "z").await.is_err());
+    state.lock().unwrap().malformed_instance_entry = false;
+
+    state.lock().unwrap().invalid_page_token = true;
+    assert!(client.list_managed_instances(&tok, "p", "z").await.is_err());
+    assert!(client.list_insert_operations(&tok, "p", "z", "uc-iso-1").await.is_err());
+    state.lock().unwrap().invalid_page_token = false;
+
+    state.lock().unwrap().malformed_op_entry = true;
+    assert!(client.list_insert_operations(&tok, "p", "z", "uc-iso-1").await.is_err());
+    state.lock().unwrap().malformed_op_entry = false;
 
     // Delete & absence checks + GCS manifest existence & JSON download.
     state.lock().unwrap().instance_present = true;

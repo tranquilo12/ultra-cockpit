@@ -176,6 +176,8 @@ final class CockpitStore {
     // MARK: - Background Push State (Ignored by SwiftUI while HUD is closed)
 
     @ObservationIgnored private var inFlightGceRefresh: Task<GceStatusView?, Never>?
+    @ObservationIgnored private var gceConnectionEpoch: UInt64 = 0
+    @ObservationIgnored private var gceStatusFreshForAlerts: Bool = false
     @ObservationIgnored private var lastDaemonInstanceId: UInt64?
     @ObservationIgnored private var latestSnapshot: CockpitSnapshot?
     @ObservationIgnored private var latestShmFallback: ShmStatus?
@@ -282,6 +284,12 @@ final class CockpitStore {
                 issuedRuntimeApprovals = [:]
                 issuedRuntimeJobLabels = [:]
                 lastAdmission = nil
+                gceConnectionEpoch &+= 1
+                inFlightGceRefresh?.cancel()
+                inFlightGceRefresh = nil
+                gceStatus = nil
+                gceStatusUnavailable = true
+                gceStatusFreshForAlerts = false
             }
             lastDaemonInstanceId = id
         }
@@ -302,7 +310,7 @@ final class CockpitStore {
         currentWallS = Int64(Date().timeIntervalSince1970)
 
         // Also with no visible surface: a stop alert must be there when the person opens one.
-        stopAlerts.ingest(snap, gceLeases: gceStatus?.gce_leases)
+        stopAlerts.ingest(snap, gceLeases: gceStatusFreshForAlerts ? gceStatus?.gce_leases : nil)
         publishStopAlert()
         let live = SafetyEngine.liveConnections(activeConnectionsByLeaseId, snapshot: snap)
         if live != activeConnectionsByLeaseId {
@@ -331,8 +339,12 @@ final class CockpitStore {
     private func handleDisconnected(reason: String?) {
         latestDaemonConnected = false
         latestDisconnectReason = reason
+        gceConnectionEpoch &+= 1
+        inFlightGceRefresh?.cancel()
+        inFlightGceRefresh = nil
         gceStatus = nil
         gceStatusUnavailable = true
+        gceStatusFreshForAlerts = false
         currentWallS = Int64(Date().timeIntervalSince1970)
         refreshShm()
 
@@ -843,17 +855,20 @@ final class CockpitStore {
                         Task { _ = await self.refreshGceStatus() }
                     }
                 case .error(let code, let message):
+                    gceStatusFreshForAlerts = false
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop refused for \(leaseIds.joined(separator: ", ")). \(code): \(message)")
                     Task { _ = await self.refreshGceStatus() }
                 default:
+                    gceStatusFreshForAlerts = false
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop result unknown for \(leaseIds.joined(separator: ", ")): unexpected reply.")
                     Task { _ = await self.refreshGceStatus() }
                 }
             } catch {
+                gceStatusFreshForAlerts = false
                 stopAlerts.recordFailure(
                     leaseIds: leaseIds, stopsAll: stopsAll,
                     message: "Stop result unknown for \(leaseIds.joined(separator: ", ")). "
@@ -1077,24 +1092,35 @@ final class CockpitStore {
     @discardableResult
     func refreshGceStatus() async -> GceStatusView? {
         if let existing = inFlightGceRefresh {
-            return await existing.value
+            let epoch = gceConnectionEpoch
+            let val = await existing.value
+            return epoch == gceConnectionEpoch ? val : nil
         }
+        let requestEpoch = gceConnectionEpoch
         let client = ipcClient
         let task = Task<GceStatusView?, Never> {
             let key = "gce-status-\(UUID().uuidString.lowercased())"
-            guard let resp = try? await callDaemon({
-                try client.sendCommandV4(.getGceStatus, idempotencyKey: key, timeoutSec: 5.0)
-            }), resp.ok, case .gceStatus(let status) = resp.payload else {
+            guard !Task.isCancelled,
+                  let resp = try? await callDaemon({
+                      try client.sendCommandV4(.getGceStatus, idempotencyKey: key, timeoutSec: 5.0)
+                  }),
+                  !Task.isCancelled,
+                  resp.ok,
+                  case .gceStatus(let status) = resp.payload else {
                 return nil
             }
             return status
         }
         inFlightGceRefresh = task
         let result = await task.value
+        guard requestEpoch == gceConnectionEpoch else {
+            return nil
+        }
         inFlightGceRefresh = nil
         if let status = result {
             gceStatus = status
             gceStatusUnavailable = false
+            gceStatusFreshForAlerts = true
             if let snap = latestSnapshot {
                 stopAlerts.ingest(snap, gceLeases: status.gce_leases)
                 publishStopAlert()
@@ -1102,6 +1128,7 @@ final class CockpitStore {
         } else {
             gceStatus = nil
             gceStatusUnavailable = true
+            gceStatusFreshForAlerts = false
         }
         return result
     }
@@ -1154,11 +1181,13 @@ final class CockpitStore {
                 stopAlerts.recordAccepted(leaseIds: ids, stopsAll: false)
                 result = ActionResult(ok: true, message: "\(outcome.label): \(affected.count) GCE lease(s)")
             case .error(let code, let message):
+                gceStatusFreshForAlerts = false
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop refused for \(ids.joined(separator: ", ")). \(code): \(message)")
                 result = ActionResult(ok: false, message: Self.describe(code: code, message: message))
             default:
+                gceStatusFreshForAlerts = false
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop result unknown for \(ids.joined(separator: ", ")): unexpected reply.")
@@ -1169,6 +1198,7 @@ final class CockpitStore {
             return finish(result)
         } catch {
             let msg = "GCE stop result unknown for \(ids.joined(separator: ", ")): \(error.localizedDescription). Check GCE status before retrying."
+            gceStatusFreshForAlerts = false
             stopAlerts.recordFailure(leaseIds: ids, stopsAll: false, message: msg)
             publishStopAlert()
             return finish(ActionResult(ok: false, message: msg))

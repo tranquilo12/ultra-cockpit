@@ -90,6 +90,11 @@ struct MockGcp {
     instance_name: String,
     instance_labels: Value,
     op_pending: bool,
+    ops_status: u16,
+    custom_ops: Option<Value>,
+    last_request_id: String,
+    insert_entered: Option<Arc<tokio::sync::Notify>>,
+    insert_release: Option<Arc<tokio::sync::Notify>>,
     list_page2_name: Option<String>,
     list_always_contains: Option<String>,
     manifest_json: Option<Value>,
@@ -102,12 +107,29 @@ async fn start_mock_gcp(st: Arc<Mutex<MockGcp>>) -> String {
         .route(
             "/compute/v1/projects/{project}/zones/{zone}/instances",
             post(
-                |State(st): State<Arc<Mutex<MockGcp>>>, Json(body): Json<Value>| async move {
-                    let mut s = st.lock().unwrap();
-                    s.inserts += 1;
-                    s.instance_name = body["name"].as_str().unwrap_or("").to_string();
-                    s.instance_labels = body["labels"].clone();
-                    match s.insert_status {
+                |State(st): State<Arc<Mutex<MockGcp>>>,
+                 Query(q): Query<std::collections::HashMap<String, String>>,
+                 Json(body): Json<Value>| async move {
+                    let (entered, release, insert_status, op_pending) = {
+                        let mut s = st.lock().unwrap();
+                        s.inserts += 1;
+                        s.instance_name = body["name"].as_str().unwrap_or("").to_string();
+                        s.instance_labels = body["labels"].clone();
+                        s.last_request_id = q.get("requestId").cloned().unwrap_or_default();
+                        (
+                            s.insert_entered.clone(),
+                            s.insert_release.clone(),
+                            s.insert_status,
+                            s.op_pending,
+                        )
+                    };
+                    if let Some(n) = entered {
+                        n.notify_one();
+                    }
+                    if let Some(r) = release {
+                        r.notified().await;
+                    }
+                    match insert_status {
                         400 => (
                             StatusCode::BAD_REQUEST,
                             Json(json!({"error":{"errors":[{"reason":"QUOTA_EXCEEDED"}]}})),
@@ -117,8 +139,8 @@ async fn start_mock_gcp(st: Arc<Mutex<MockGcp>>) -> String {
                             Json(json!({"error":{}})),
                         ),
                         _ => {
-                            if !s.op_pending {
-                                s.instance_present = true;
+                            if !op_pending {
+                                st.lock().unwrap().instance_present = true;
                             }
                             (StatusCode::OK, Json(json!({"name":"op-1"})))
                         }
@@ -187,10 +209,16 @@ async fn start_mock_gcp(st: Arc<Mutex<MockGcp>>) -> String {
             "/compute/v1/projects/{project}/zones/{zone}/operations",
             get(|State(st): State<Arc<Mutex<MockGcp>>>| async move {
                 let s = st.lock().unwrap();
+                if s.ops_status == 500 {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":{}})));
+                }
+                if let Some(ref custom) = s.custom_ops {
+                    return (StatusCode::OK, Json(custom.clone()));
+                }
                 if s.op_pending {
                     (
                         StatusCode::OK,
-                        Json(json!({"items":[{"name":"op-1","status":"RUNNING","targetLink":format!(".../instances/{}", s.instance_name)}]})),
+                        Json(json!({"items":[{"name":"op-1","clientOperationId":s.last_request_id,"status":"RUNNING","targetLink":format!(".../instances/{}", s.instance_name)}]})),
                     )
                 } else {
                     (StatusCode::OK, Json(json!({"items":[]})))
@@ -390,6 +418,7 @@ async fn happy_path_validated_manifest_triggers_delete_and_60s_minimum_settlemen
     assert_eq!(l2.settled_uusd, Some(MicroUsd(5_250)));
     assert_eq!(estimate_gce_cost_uusd(&l2, l2.started_wall_s.unwrap() + 1), MicroUsd(5_250));
     assert_eq!(st.lock().unwrap().deletes, 1);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
     daemon.shutdown().await;
 }
 
@@ -455,6 +484,7 @@ async fn stop_all_during_pending_create_holds_lease_until_vm_appears_and_is_dele
         .unwrap();
     assert_eq!(done.state, GceLeaseState::Settled);
     assert_eq!(st.lock().unwrap().deletes, 1);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
     daemon.shutdown().await;
 }
 
@@ -518,6 +548,7 @@ async fn ambiguous_500_requires_two_absence_checks_and_catches_late_appearance()
         .unwrap()
         .unwrap();
     assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
     daemon.shutdown().await;
 }
 
@@ -688,5 +719,267 @@ async fn reaper_stops_overdue_gce_lease() {
         .unwrap()
         .unwrap();
     assert_eq!(lease.state, GceLeaseState::StopRequested);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn op_lookup_failure_during_quiet_window_blocks_settlement_and_catches_late_vm() {
+    let st = Arc::new(Mutex::new(MockGcp {
+        insert_status: 500,
+        ops_status: 500,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(60));
+    let orch = GceOrchestrator::with_shared(HttpGceClient::new(cfg.clone()).unwrap(), auth.clone(), shared.clone());
+    let mut stopper = GceStopWorker::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "op500").await;
+    orch.step(&daemon).await; // 500 -> AMBIGUOUS
+    let ids = vec![lid.clone()];
+    daemon
+        .ledger_urgent(move |w| w.record_stop_all_confirmed("k-op500", &ids, "stop", 1_797_000_005))
+        .await
+        .unwrap();
+
+    // Even across 2+ checks and >60s quiet period, ops_status=500 MUST prevent absence/settlement.
+    stopper.step(&daemon).await;
+    clock.advance(90);
+    stopper.step(&daemon).await;
+    orch.step(&daemon).await;
+    let held = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.state, GceLeaseState::StopRequested);
+    assert_eq!(held.absence_checks, 0);
+
+    // Ops lookup recovers and the late VM appears -> numeric ID persisted, VM deleted, settled.
+    {
+        let mut s = st.lock().unwrap();
+        s.ops_status = 200;
+        s.instance_present = true;
+    }
+    clock.advance(65);
+    stopper.step(&daemon).await;
+    assert_eq!(st.lock().unwrap().deletes, 1);
+    clock.advance(5);
+    stopper.step(&daemon).await;
+    let done = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(done.numeric_instance_id.as_deref(), Some("777"));
+    assert_eq!(st.lock().unwrap().deletes, 1);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_all_between_dispatch_commit_and_insert_reply_waits_for_in_flight_guard() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let st = Arc::new(Mutex::new(MockGcp {
+        insert_entered: Some(entered.clone()),
+        insert_release: Some(release.clone()),
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(0));
+    let orch = Arc::new(GceOrchestrator::with_shared(
+        HttpGceClient::new(cfg.clone()).unwrap(),
+        auth.clone(),
+        shared.clone(),
+    ));
+    let mut stopper = GceStopWorker::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "inflight").await;
+    let orch_task = {
+        let orch = orch.clone();
+        let d = daemon.clone();
+        tokio::spawn(async move { orch.step(&d).await })
+    };
+    entered.notified().await;
+
+    // DISPATCHED is committed and POST is paused in flight; Stop All MUST hold.
+    let ids = vec![lid.clone()];
+    daemon
+        .ledger_urgent(move |w| w.record_stop_all_confirmed("k-inf", &ids, "stop", 1_797_000_002))
+        .await
+        .unwrap();
+    stopper.step(&daemon).await;
+    let mid = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid.state, GceLeaseState::StopRequested);
+    assert_eq!(mid.create_outcome, GceCreateOutcome::Dispatched);
+    assert!(mid.release_confirmed_wall_s.is_none());
+
+    // Release POST; VM now exists and stop worker deletes & settles cleanly.
+    release.notify_one();
+    orch_task.await.unwrap();
+    clock.advance(5);
+    stopper.step(&daemon).await;
+    let done = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(st.lock().unwrap().deletes, 1);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn selects_only_matching_client_operation_id_and_rejects_bad_manifests() {
+    let st = Arc::new(Mutex::new(MockGcp {
+        insert_status: 500,
+        ..Default::default()
+    }));
+    let base = start_mock_gcp(st.clone()).await;
+    let cfg = GceEndpointConfig {
+        compute_base_url: base.clone(),
+        storage_base_url: base,
+        request_timeout: Duration::from_secs(5),
+    };
+    let auth = Arc::new(MockAuth {
+        script: SCRIPT.to_vec(),
+    });
+    let shared = Arc::new(SharedGceState::new(0));
+    let orch = GceOrchestrator::with_shared(HttpGceClient::new(cfg.clone()).unwrap(), auth.clone(), shared.clone());
+    let mut stopper = GceStopWorker::with_shared(HttpGceClient::new(cfg).unwrap(), auth, shared);
+    let (daemon, clock) = spawn_daemon(1_797_000_000);
+
+    let lid = admit(&daemon, 1_797_000_000, "opid").await;
+    orch.step(&daemon).await; // 500 -> AMBIGUOUS
+    let lease = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let target = format!(".../instances/{}", lease.instance_name);
+    st.lock().unwrap().custom_ops = Some(json!({
+        "items": [
+            {
+                "name": "op-foreign",
+                "clientOperationId": "other-uuid",
+                "status": "DONE",
+                "error": { "errors": [{ "code": "QUOTA_EXCEEDED" }] },
+                "targetLink": target
+            },
+            {
+                "name": "op-mine",
+                "clientOperationId": lease.request_uuid,
+                "status": "RUNNING",
+                "targetLink": target
+            }
+        ]
+    }));
+
+    // Unrelated DoneError MUST NOT void the lease; matching Pending op moves it to OPERATION_PENDING.
+    orch.step(&daemon).await;
+    let l1 = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(l1.create_outcome, GceCreateOutcome::OperationPending);
+    assert_eq!(l1.create_operation_name.as_deref(), Some("op-mine"));
+
+    // Move to Running and verify invalid manifests (unrelated FAILED, prefix-only, non-.iso, gen 0) are ignored.
+    {
+        let mut s = st.lock().unwrap();
+        s.custom_ops = Some(json!({
+            "items": [{
+                "name": "op-mine",
+                "clientOperationId": lease.request_uuid,
+                "status": "DONE",
+                "targetLink": target
+            }]
+        }));
+        s.instance_present = true;
+        s.op_pending = false;
+    }
+    orch.step(&daemon).await;
+    let mut bad_failed = valid_manifest("opid");
+    bad_failed["status"] = json!("FAILED");
+    bad_failed["build_id"] = json!("wrong-build");
+    let mut bad_prefix = valid_manifest("opid");
+    bad_prefix["iso_gcs_uri"] = json!("gs://my-bucket/redorca/builds/b-opid/");
+    let mut bad_ext = valid_manifest("opid");
+    bad_ext["iso_gcs_uri"] = json!("gs://my-bucket/redorca/builds/b-opid/notes.txt");
+    let mut bad_gen0 = valid_manifest("opid");
+    bad_gen0["iso_generation"] = json!("0");
+    for bad in [bad_failed, bad_prefix, bad_ext, bad_gen0] {
+        st.lock().unwrap().manifest_json = Some(bad);
+        orch.step(&daemon).await;
+        let cur = daemon
+            .ledger_read({
+                let lid = lid.clone();
+                move |w| w.gce_lease(&lid)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur.state, GceLeaseState::Running);
+    }
+
+    // Valid manifest triggers stop & clean settlement.
+    st.lock().unwrap().manifest_json = Some(valid_manifest("opid"));
+    clock.advance(5);
+    orch.step(&daemon).await;
+    stopper.step(&daemon).await;
+    let done = daemon
+        .ledger_read({
+            let lid = lid.clone();
+            move |w| w.gce_lease(&lid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, GceLeaseState::Settled);
+    assert_eq!(daemon.open_gce_work_count().await.unwrap(), 0);
     daemon.shutdown().await;
 }

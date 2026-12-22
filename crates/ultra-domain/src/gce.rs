@@ -18,6 +18,8 @@ pub const PHASE1_GCE_HOURLY_COMPUTE_UUSD: i64 = 300_000;
 pub const PHASE1_GCE_DISK_GB_HOURLY_UUSD: i64 = 250;
 /// Minimum Phase 1 build VM lifetime (30 s, matching GCE maxRunDuration).
 pub const PHASE1_GCE_MIN_TTL_S: u64 = 30;
+/// Google Compute Engine minimum billable duration (60 s floor for reservation & settlement).
+pub const PHASE1_GCE_MIN_BILLABLE_S: u64 = 60;
 /// Maximum Phase 1 build VM lifetime (60 min).
 pub const PHASE1_GCE_MAX_TTL_S: u64 = 3_600;
 /// Default teardown tail margin (5 min).
@@ -281,8 +283,9 @@ pub fn checked_gce_reserved_uusd(
     let total_s = (ttl_s.0 as u128)
         .checked_add(tail_s.0 as u128)
         .ok_or(UnitError::Overflow)?;
+    let billable_s = total_s.max(PHASE1_GCE_MIN_BILLABLE_S as u128);
     let num = (hourly_uusd.0 as u128)
-        .checked_mul(total_s)
+        .checked_mul(billable_s)
         .ok_or(UnitError::Overflow)?;
     let ceil_uusd = num.checked_add(3_599).ok_or(UnitError::Overflow)? / 3_600;
     let as_i64 = i64::try_from(ceil_uusd).map_err(|_| UnitError::OutOfI64Range(ceil_uusd))?;
@@ -728,5 +731,13 @@ mod tests {
         assert!(GceCreateOutcome::OperationPending.blocks_release_confirmation());
         assert!(!GceCreateOutcome::Succeeded.blocks_release_confirmation());
         assert!(!GceCreateOutcome::Ambiguous.blocks_release_confirmation());
+    }
+
+    #[test]
+    fn reservation_enforces_gce_60s_minimum_billable_duration() {
+        let rate = checked_gce_hourly_rate_uusd(PHASE1_GCE_MACHINE_TYPE, 60).unwrap();
+        assert_eq!(rate, MicroUsd(315_000));
+        let reserved = checked_gce_reserved_uusd(rate, Seconds(30), Seconds(0)).unwrap();
+        assert_eq!(reserved, MicroUsd(5_250));
     }
 }

@@ -260,7 +260,7 @@ struct StopArgs {
     /// Stop all runtimes. Name each lease that you confirm with --confirm-ids.
     #[arg(long, requires = "confirm_ids")]
     all: bool,
-    /// Lease IDs from `ultra status`, separated by commas.
+    /// Lease IDs from `ultra status` and `ultra gce status`, separated by commas.
     #[arg(long, value_delimiter = ',', requires = "all")]
     confirm_ids: Vec<String>,
     #[arg(long, default_value = "CLI operator stop")]

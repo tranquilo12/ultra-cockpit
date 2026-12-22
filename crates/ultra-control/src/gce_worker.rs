@@ -22,8 +22,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use ultra_domain::{GceCreateOutcome, GceLeaseState, MicroUsd};
 use ultra_provider::{
-    GceDeleteOutcome, GceInsertOutcome, GceInsertRequest, GceObserver, GceOperationState,
-    GceProvisioner, GceTerminator, HttpGceClient, ProviderError, SecretToken,
+    GceDeleteOutcome, GceInsertOpInfo, GceInsertOutcome, GceInsertRequest, GceObserver,
+    GceOperationState, GceProvisioner, GceTerminator, HttpGceClient, ProviderError, SecretToken,
 };
 use ultra_store::GceLeaseRecord;
 
@@ -229,22 +229,18 @@ enum ManifestVerdict {
     Invalid(String),
 }
 
+fn select_matching_insert_op(
+    ops: Vec<GceInsertOpInfo>,
+    request_uuid: &str,
+) -> Option<GceInsertOpInfo> {
+    ops.into_iter()
+        .find(|op| op.client_operation_id.as_deref() == Some(request_uuid))
+}
+
 fn validate_manifest_json(lease: &GceLeaseRecord, v: &Value) -> ManifestVerdict {
     let Some(obj) = v.as_object() else {
         return ManifestVerdict::Invalid("manifest is not a JSON object".into());
     };
-    let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-    if status == "FAILED" {
-        let msg = obj
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("build reported FAILED")
-            .to_string();
-        return ManifestVerdict::Failed(msg);
-    }
-    if status != "SUCCEEDED" {
-        return ManifestVerdict::Invalid(format!("unexpected manifest status '{status}'"));
-    }
     if obj.get("build_id").and_then(Value::as_str) != Some(lease.build_id.as_str()) {
         return ManifestVerdict::Invalid("manifest build_id mismatch".into());
     }
@@ -260,24 +256,41 @@ fn validate_manifest_json(lease: &GceLeaseRecord, v: &Value) -> ManifestVerdict 
     {
         return ManifestVerdict::Invalid("manifest bundle_sha256 mismatch".into());
     }
+    let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "FAILED" {
+        let msg = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("build reported FAILED")
+            .to_string();
+        return ManifestVerdict::Failed(msg);
+    }
+    if status != "SUCCEEDED" {
+        return ManifestVerdict::Invalid(format!("unexpected manifest status '{status}'"));
+    }
     let expected_prefix = format!(
         "{}/{}/",
         lease.spec.output_gcs_prefix.trim_end_matches('/'),
         lease.build_id
     );
-    if !obj
+    let valid_iso_uri = obj
         .get("iso_gcs_uri")
         .and_then(Value::as_str)
-        .is_some_and(|u| u.starts_with(&expected_prefix))
-    {
-        return ManifestVerdict::Invalid("manifest iso_gcs_uri outside build prefix".into());
+        .and_then(|u| u.strip_prefix(&expected_prefix))
+        .is_some_and(|rel| rel.len() > 4 && !rel.contains('/') && rel.ends_with(".iso"));
+    if !valid_iso_uri {
+        return ManifestVerdict::Invalid("manifest iso_gcs_uri must name an .iso under build prefix".into());
     }
-    if !obj
+    let valid_iso_gen = obj
         .get("iso_generation")
         .and_then(Value::as_str)
-        .is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return ManifestVerdict::Invalid("manifest iso_generation missing or non-numeric".into());
+        .is_some_and(|g| {
+            !g.is_empty()
+                && g.bytes().all(|b| b.is_ascii_digit())
+                && g.parse::<u64>().is_ok_and(|n| n > 0)
+        });
+    if !valid_iso_gen {
+        return ManifestVerdict::Invalid("manifest iso_generation must be a positive integer".into());
     }
     if !obj
         .get("sha256")
@@ -379,6 +392,9 @@ impl GceOrchestrator {
             }
         };
 
+        // Hold in_flight_creates BEFORE committing DISPATCHED so Stop All never races dispatch.
+        let _guard = self.shared.mark_in_flight(lease.lease_id.clone());
+
         // Persist STARTING + DISPATCHED durably (and enforce deadline/TTL clamp) before sending.
         let now_sample = daemon.now();
         let id = lease.lease_id.clone();
@@ -389,7 +405,6 @@ impl GceOrchestrator {
             return;
         };
 
-        let _guard = self.shared.mark_in_flight(lease.lease_id.clone());
         let req = GceInsertRequest {
             lease_id: lease.lease_id.clone(),
             request_uuid: lease.request_uuid.clone(),
@@ -466,7 +481,7 @@ impl GceOrchestrator {
                 Ok(ops) => {
                     let now = daemon.now().wall_s;
                     let id = lease.lease_id.clone();
-                    if let Some(op) = ops.into_iter().next() {
+                    if let Some(op) = select_matching_insert_op(ops, &lease.request_uuid) {
                         match op.state {
                             GceOperationState::Pending => {
                                 let name = op.name;
@@ -599,8 +614,9 @@ impl GceOrchestrator {
         if let Ok(true) = confirm_complete_absence(&self.client, &bearer, lease).await {
             let id = lease.lease_id.clone();
             let now = daemon.now().wall_s;
+            let min_quiet = self.shared.ambiguous_quiet_s;
             let _ = daemon
-                .ledger(move |w| w.record_gce_release_confirmed(&id, now))
+                .ledger(move |w| w.record_gce_release_confirmed(&id, now, min_quiet))
                 .await;
         }
     }
@@ -612,19 +628,37 @@ impl GceOrchestrator {
         let Ok(bearer) = self.auth.bearer_token(&target).await else {
             return;
         };
-        if let Ok(ops) = self
+        let ops = match self
             .client
             .list_insert_operations(&bearer, &lease.project_id, &lease.zone, &lease.instance_name)
             .await
-            && let Some(op) = ops.into_iter().find(|o| matches!(o.state, GceOperationState::Pending))
         {
+            Ok(ops) => ops,
+            Err(_) => return,
+        };
+        if let Some(op) = select_matching_insert_op(ops, &lease.request_uuid) {
             let id = lease.lease_id.clone();
-            let name = op.name;
             let now = daemon.now().wall_s;
-            let _ = daemon
-                .ledger(move |w| w.record_gce_create_accepted(&id, &name, now))
-                .await;
-            return;
+            match op.state {
+                GceOperationState::Pending => {
+                    let name = op.name;
+                    let _ = daemon
+                        .ledger(move |w| w.record_gce_create_accepted(&id, &name, now))
+                        .await;
+                    return;
+                }
+                GceOperationState::DoneError { message } => {
+                    let _ = daemon
+                        .ledger(move |w| w.record_gce_create_refusal(&id, &message, now))
+                        .await;
+                    return;
+                }
+                GceOperationState::DoneOk => {
+                    let _ = daemon
+                        .ledger(move |w| w.record_gce_create_op_succeeded(&id, now))
+                        .await;
+                }
+            }
         }
         match self
             .client
@@ -668,11 +702,11 @@ impl GceOrchestrator {
                         let last_attempt = lease
                             .last_create_attempt_wall_s
                             .unwrap_or(lease.created_wall_s);
-                        if checks >= 2 && now.saturating_sub(last_attempt) >= self.shared.ambiguous_quiet_s
-                        {
+                        let min_quiet = self.shared.ambiguous_quiet_s;
+                        if checks >= 2 && now.saturating_sub(last_attempt) >= min_quiet {
                             let id = lease.lease_id.clone();
                             let _ = daemon
-                                .ledger(move |w| w.record_gce_release_confirmed(&id, now))
+                                .ledger(move |w| w.record_gce_release_confirmed(&id, now, min_quiet))
                                 .await;
                         }
                     }
@@ -742,7 +776,7 @@ impl GceStopWorker {
             let outcome = self
                 .try_stop_lease(daemon, &lease, &item.request_uuid)
                 .await;
-            let now = daemon.now().wall_s;
+            let after_sample = daemon.now();
             match outcome {
                 StopOutcome::Done => {
                     self.attempts.remove(&item.outbox_id);
@@ -763,11 +797,11 @@ impl GceStopWorker {
                                 oid,
                                 "FAILED",
                                 Some("delete/absence or create outcome unconfirmed"),
-                                now,
+                                after_sample.wall_s,
                             )
                         })
                         .await;
-                    let due_ns = now_sample
+                    let due_ns = after_sample
                         .monotonic_ns
                         .saturating_add(wait_s.saturating_mul(1_000_000_000));
                     self.attempts.insert(oid, (tries, due_ns));
@@ -776,9 +810,8 @@ impl GceStopWorker {
             }
         }
 
-        next_due_ns.map(|due| {
-            Duration::from_nanos(due.saturating_sub(now_sample.monotonic_ns).max(1_000_000))
-        })
+        let end_mono = daemon.now().monotonic_ns;
+        next_due_ns.map(|due| Duration::from_nanos(due.saturating_sub(end_mono).max(1_000_000)))
     }
 
     async fn try_stop_lease(
@@ -815,7 +848,7 @@ impl GceStopWorker {
                 {
                     let now = daemon.now().wall_s;
                     let id = lease.lease_id.clone();
-                    if let Some(op) = ops.into_iter().next() {
+                    if let Some(op) = select_matching_insert_op(ops, &lease.request_uuid) {
                         match op.state {
                             GceOperationState::Pending => {
                                 let name = op.name;
@@ -894,7 +927,7 @@ impl GceStopWorker {
                 }
             }
             GceCreateOutcome::Ambiguous => {
-                if let Ok(ops) = self
+                let ops = match self
                     .client
                     .list_insert_operations(
                         &bearer,
@@ -904,25 +937,32 @@ impl GceStopWorker {
                     )
                     .await
                 {
-                    if let Some(op) = ops
-                        .iter()
-                        .find(|o| matches!(o.state, GceOperationState::Pending))
-                    {
-                        let id = lease.lease_id.clone();
-                        let name = op.name.clone();
-                        let now = daemon.now().wall_s;
-                        let _ = daemon
-                            .ledger(move |w| w.record_gce_create_accepted(&id, &name, now))
-                            .await;
-                        return StopOutcome::RetryLater;
-                    }
-                    if ops.iter().any(|o| matches!(o.state, GceOperationState::DoneOk)) {
-                        let id = lease.lease_id.clone();
-                        let now = daemon.now().wall_s;
-                        let _ = daemon
-                            .ledger(move |w| w.record_gce_create_op_succeeded(&id, now))
-                            .await;
-                        create_outcome = GceCreateOutcome::Succeeded;
+                    Ok(ops) => ops,
+                    Err(_) => return StopOutcome::RetryLater,
+                };
+                if let Some(op) = select_matching_insert_op(ops, &lease.request_uuid) {
+                    let id = lease.lease_id.clone();
+                    let now = daemon.now().wall_s;
+                    match op.state {
+                        GceOperationState::Pending => {
+                            let name = op.name;
+                            let _ = daemon
+                                .ledger(move |w| w.record_gce_create_accepted(&id, &name, now))
+                                .await;
+                            return StopOutcome::RetryLater;
+                        }
+                        GceOperationState::DoneError { message } => {
+                            let _ = daemon
+                                .ledger(move |w| w.record_gce_create_refusal(&id, &message, now))
+                                .await;
+                            return StopOutcome::Done;
+                        }
+                        GceOperationState::DoneOk => {
+                            let _ = daemon
+                                .ledger(move |w| w.record_gce_create_op_succeeded(&id, now))
+                                .await;
+                            create_outcome = GceCreateOutcome::Succeeded;
+                        }
                     }
                 }
             }
@@ -936,10 +976,29 @@ impl GceStopWorker {
             .await;
         match before {
             Ok(Some(inst)) => {
+                let Some(observed_nid) = inst
+                    .numeric_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    warn!(lease_id = %lease.lease_id, "GCE instance missing valid numeric ID; refusing blind delete");
+                    let id = lease.lease_id.clone();
+                    let now = daemon.now().wall_s;
+                    let _ = daemon
+                        .ledger(move |w| {
+                            w.record_gce_reconciliation_hold(
+                                &id,
+                                "instance missing valid numeric ID during stop; manual inspection required",
+                                now,
+                            )
+                        })
+                        .await;
+                    return StopOutcome::RetryLater;
+                };
                 let id_ok = lease
                     .numeric_instance_id
                     .as_deref()
-                    .is_none_or(|expected| inst.numeric_id.as_deref() == Some(expected));
+                    .is_none_or(|expected| observed_nid == expected);
                 if !inst.is_owned_by(&lease.lease_id, &lease.build_id) || !id_ok {
                     warn!(lease_id = %lease.lease_id, "GCE ownership mismatch; refusing blind delete");
                     let id = lease.lease_id.clone();
@@ -954,6 +1013,17 @@ impl GceStopWorker {
                         })
                         .await;
                     return StopOutcome::RetryLater;
+                }
+                if lease.numeric_instance_id.is_none() {
+                    let id = lease.lease_id.clone();
+                    let nid = observed_nid.to_string();
+                    if daemon
+                        .ledger(move |w| w.record_gce_numeric_id(&id, &nid))
+                        .await
+                        .is_err()
+                    {
+                        return StopOutcome::RetryLater;
+                    }
                 }
                 let id = lease.lease_id.clone();
                 let _ = daemon
@@ -1004,9 +1074,10 @@ impl GceStopWorker {
             }
         }
 
+        let min_quiet = self.shared.ambiguous_quiet_s;
         let id = lease.lease_id.clone();
         if daemon
-            .ledger(move |w| w.record_gce_release_confirmed(&id, now))
+            .ledger(move |w| w.record_gce_release_confirmed(&id, now, min_quiet))
             .await
             .is_err()
         {

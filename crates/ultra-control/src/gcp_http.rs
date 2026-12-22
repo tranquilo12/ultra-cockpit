@@ -395,8 +395,13 @@ impl GcpHttpClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.adc
-                .invalidate_google_token_for(credential_id, GOOGLE_SCOPE, project);
+            self.adc.invalidate_google_token_source(
+                credential_id,
+                adc_path,
+                gcloud_config,
+                GOOGLE_SCOPE,
+                project,
+            );
         }
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();

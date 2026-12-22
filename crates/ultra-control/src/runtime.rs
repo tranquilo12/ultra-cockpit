@@ -1063,6 +1063,10 @@ impl DaemonHandle {
         self.gce_workers_ready.store(true, Ordering::SeqCst);
     }
 
+    pub fn clear_gce_workers_ready(&self) {
+        self.gce_workers_ready.store(false, Ordering::SeqCst);
+    }
+
     pub fn gce_workers_ready(&self) -> bool {
         self.gce_workers_ready.load(Ordering::SeqCst)
     }

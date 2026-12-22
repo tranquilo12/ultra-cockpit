@@ -15,7 +15,7 @@ CREATE TEMP TABLE _mig0008_pre (
 INSERT INTO _mig0008_pre (populated, total_before, donors_ok)
 SELECT
     CASE
-        WHEN EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id IN ('mag-collector', 'interior-architect'))
+        WHEN EXISTS (SELECT 1 FROM owner_budgets WHERE gcp_limit_uusd > 0)
          AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca')
         THEN 1 ELSE 0
     END,
@@ -42,7 +42,10 @@ CREATE TEMP TABLE _mig0008_guard (
 );
 
 INSERT INTO _mig0008_guard (ok)
-SELECT CASE WHEN populated = 0 OR donors_ok = 1 THEN 1 ELSE 0 END FROM _mig0008_pre;
+SELECT CASE
+    WHEN populated = 0 OR (donors_ok = 1 AND total_before = 36000000)
+    THEN 1 ELSE 0
+END FROM _mig0008_pre;
 
 UPDATE owner_budgets
    SET gcp_limit_uusd = gcp_limit_uusd - 1500000
@@ -58,12 +61,34 @@ SELECT 'RedOrca', 0, 0, 3000000, 0, 0, 0, 0, 0
 
 INSERT INTO _mig0008_guard (ok)
 SELECT CASE
-    WHEN populated = 0 OR COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0) = total_before
+    WHEN populated = 0 OR COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0) = 36000000
     THEN 1 ELSE 0
 END FROM _mig0008_pre;
 
 DROP TABLE _mig0008_guard;
 DROP TABLE _mig0008_pre;
+
+-- Replace legacy lifetime ceiling trigger with the UTC monthly rule matching admission.
+DROP TRIGGER gcp_spend_ceiling_insert;
+CREATE TRIGGER gcp_spend_ceiling_insert
+BEFORE INSERT ON gcp_spend_ledger
+WHEN NEW.state <> 'CANCELLED'
+BEGIN
+    SELECT CASE
+        WHEN COALESCE((
+            SELECT SUM(CASE WHEN state = 'SETTLED' THEN settled_uusd ELSE reserved_uusd END)
+            FROM gcp_spend_ledger
+            WHERE state <> 'CANCELLED'
+              AND profile_id = NEW.profile_id
+              AND (
+                  state = 'RESERVED'
+                  OR strftime('%Y-%m', COALESCE(settled_wall_s, created_wall_s), 'unixepoch')
+                     = strftime('%Y-%m', NEW.created_wall_s, 'unixepoch')
+              )
+        ), 0) + NEW.reserved_uusd > 36000000
+        THEN RAISE(ABORT, 'GCP active ceiling ($36.00 / 36,000,000 uUSD) exceeded for account')
+    END;
+END;
 
 -- Single-transition guard on gcp_spend_ledger: RESERVED -> SETTLED | CANCELLED exactly once.
 CREATE TRIGGER gcp_spend_ledger_update_guard
@@ -215,6 +240,12 @@ BEGIN
             THEN RAISE(ABORT, 'sent gce create cannot be voided without proven refusal')
         WHEN NEW.state = 'RELEASE_CONFIRMED' AND NEW.create_outcome IN ('DISPATCHED', 'OPERATION_PENDING')
             THEN RAISE(ABORT, 'cannot confirm GCE release while create is dispatched or pending')
+        WHEN NEW.state = 'RELEASE_CONFIRMED' AND NEW.create_outcome = 'AMBIGUOUS' AND NEW.absence_checks < 2
+            THEN RAISE(ABORT, 'cannot confirm GCE release for ambiguous create before 2 absence checks')
+        WHEN OLD.create_outcome = 'SUCCEEDED' AND NEW.create_outcome IN ('DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS', 'REFUSED')
+            THEN RAISE(ABORT, 'gce create_outcome cannot regress from SUCCEEDED')
+        WHEN OLD.create_outcome = 'REFUSED' AND NEW.create_outcome <> 'REFUSED'
+            THEN RAISE(ABORT, 'gce create_outcome cannot change from REFUSED')
     END;
 END;
 
@@ -245,6 +276,13 @@ CREATE TABLE gce_outbox (
     created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
     updated_wall_s INTEGER NOT NULL CHECK(updated_wall_s >= 0)
 ) STRICT;
+
+CREATE TRIGGER gce_outbox_acked_immutable
+BEFORE UPDATE ON gce_outbox
+WHEN OLD.status = 'ACKED' AND NEW.status <> 'ACKED'
+BEGIN
+    SELECT RAISE(ABORT, 'acknowledged gce_outbox row cannot revert');
+END;
 
 CREATE INDEX idx_gce_leases_state ON gce_leases(state, created_wall_s DESC);
 CREATE INDEX idx_gce_outbox_pending ON gce_outbox(effect_kind, status, outbox_id ASC);

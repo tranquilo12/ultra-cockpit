@@ -95,6 +95,7 @@ impl GceInstanceInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GceInsertOpInfo {
     pub name: String,
+    pub client_operation_id: Option<String>,
     pub state: GceOperationState,
 }
 
@@ -235,33 +236,46 @@ fn parse_operation_state(v: &Value) -> GceOperationState {
     GceOperationState::DoneOk
 }
 
-fn parse_instance_info(v: &Value) -> GceInstanceInfo {
-    let labels = v
-        .get("labels")
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    GceInstanceInfo {
-        name: v
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        numeric_id: v.get("id").and_then(|id| {
+fn parse_instance_info(v: &Value) -> Result<GceInstanceInfo, ProviderError> {
+    let Some(obj) = v.as_object() else {
+        return Err(ProviderError::Malformed("instance entry not object"));
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Err(ProviderError::Malformed("instance entry missing name"));
+    };
+    let labels = match obj.get("labels") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(lobj)) => lobj
+            .iter()
+            .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect(),
+        Some(_) => return Err(ProviderError::Malformed("instance labels not object")),
+    };
+    Ok(GceInstanceInfo {
+        name: name.to_string(),
+        numeric_id: obj.get("id").and_then(|id| {
             id.as_str()
                 .map(str::to_string)
                 .or_else(|| id.as_u64().map(|n| n.to_string()))
         }),
-        status: v
+        status: obj
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("UNKNOWN")
             .to_string(),
         labels,
+    })
+}
+
+fn parse_next_page_token(
+    obj: &serde_json::Map<String, Value>,
+    err_label: &'static str,
+) -> Result<Option<String>, ProviderError> {
+    match obj.get("nextPageToken") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ProviderError::Malformed(err_label)),
     }
 }
 
@@ -473,7 +487,7 @@ impl GceObserver for HttpGceClient {
             .json()
             .await
             .map_err(|_| ProviderError::Malformed("instance JSON"))?;
-        Ok(Some(parse_instance_info(&v)))
+        Ok(Some(parse_instance_info(&v)?))
     }
 
     async fn get_zone_operation(
@@ -552,10 +566,12 @@ impl GceObserver for HttpGceClient {
                 let Some(arr) = items_val.as_array() else {
                     return Err(ProviderError::Malformed("instances items not array"));
                 };
-                out.extend(arr.iter().map(parse_instance_info));
+                for item in arr {
+                    out.push(parse_instance_info(item)?);
+                }
             }
-            match obj.get("nextPageToken").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                Some(next) => page_token = Some(next.to_string()),
+            match parse_next_page_token(obj, "instances nextPageToken not string")? {
+                Some(next) => page_token = Some(next),
                 None => return Ok(out),
             }
         }
@@ -608,22 +624,42 @@ impl GceObserver for HttpGceClient {
                     return Err(ProviderError::Malformed("operations items not array"));
                 };
                 for item in arr {
-                    let target = item
-                        .get("targetLink")
+                    let Some(item_obj) = item.as_object() else {
+                        return Err(ProviderError::Malformed("operation entry not object"));
+                    };
+                    let Some(name) = item_obj
+                        .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if target.ends_with(&suffix)
-                        && let Some(name) = item.get("name").and_then(Value::as_str)
-                    {
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(ProviderError::Malformed("operation entry missing name"));
+                    };
+                    let Some(target) = item_obj.get("targetLink").and_then(Value::as_str) else {
+                        return Err(ProviderError::Malformed(
+                            "operation entry missing targetLink",
+                        ));
+                    };
+                    if target.ends_with(&suffix) {
+                        let client_operation_id = match item_obj.get("clientOperationId") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) if s.is_empty() => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Err(ProviderError::Malformed(
+                                    "operation clientOperationId not string",
+                                ));
+                            }
+                        };
                         out.push(GceInsertOpInfo {
                             name: name.to_string(),
+                            client_operation_id,
                             state: parse_operation_state(item),
                         });
                     }
                 }
             }
-            match obj.get("nextPageToken").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                Some(next) => page_token = Some(next.to_string()),
+            match parse_next_page_token(obj, "operations nextPageToken not string")? {
+                Some(next) => page_token = Some(next),
                 None => return Ok(out),
             }
         }

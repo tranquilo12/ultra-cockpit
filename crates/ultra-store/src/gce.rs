@@ -56,13 +56,16 @@ pub(crate) fn utc_invoice_month(wall_s: i64) -> String {
     format!("{year:04}{month:02}")
 }
 
-/// Validate `build_id` as a safe single GCS path component.
+/// Validate `build_id` as a safe single GCS path component and valid GCE label value
+/// (lowercase ASCII letters, digits, hyphens, underscores; starts with letter/digit; 1..=48 chars).
 fn is_valid_build_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 48
-        && !s.contains("..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 48
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 /// Unified monthly + trailing-hour local `gcp_spend_ledger` totals for a profile.
@@ -822,12 +825,17 @@ impl LedgerWriter {
             return Ok(None);
         }
         let rem_wall = deadline_wall.map(|d| d.saturating_sub(wall_s));
+        let rem_mono_s = deadline_mono
+            .and_then(|m| u64::try_from(m).ok())
+            .map(|m| m.saturating_sub(monotonic_ns) / 1_000_000_000);
         let mono_expired = deadline_mono
             .and_then(|m| u64::try_from(m).ok())
             .is_some_and(|m| monotonic_ns >= m);
         let wall_expired = deadline_wall.is_some_and(|d| wall_s >= d);
-        let too_short = rem_wall.is_some_and(|r| r < i64::try_from(PHASE1_GCE_MIN_TTL_S).unwrap_or(30));
-        if wall_expired || mono_expired || too_short {
+        let min_ttl_i64 = i64::try_from(PHASE1_GCE_MIN_TTL_S).unwrap_or(30);
+        let wall_too_short = rem_wall.is_some_and(|r| r < min_ttl_i64);
+        let mono_too_short = rem_mono_s.is_some_and(|r| r < PHASE1_GCE_MIN_TTL_S);
+        if wall_expired || mono_expired || wall_too_short || mono_too_short {
             tx.execute(
                 "UPDATE gce_leases
                     SET state = 'VOIDED',
@@ -858,9 +866,13 @@ impl LedgerWriter {
             return Ok(None);
         }
         let base_ttl = u64::try_from(ttl_s.max(0)).unwrap_or(0);
-        let effective_ttl = rem_wall
-            .map(|r| u64::try_from(r.max(0)).unwrap_or(0).min(base_ttl))
-            .unwrap_or(base_ttl);
+        let mut effective_ttl = base_ttl;
+        if let Some(r) = rem_wall {
+            effective_ttl = effective_ttl.min(u64::try_from(r.max(0)).unwrap_or(0));
+        }
+        if let Some(r) = rem_mono_s {
+            effective_ttl = effective_ttl.min(r);
+        }
         tx.execute(
             "UPDATE gce_leases
                 SET state = 'STARTING',
@@ -889,21 +901,25 @@ impl LedgerWriter {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE gce_leases
                 SET create_operation_name = ?2,
                     create_outcome = 'OPERATION_PENDING',
                     last_create_attempt_wall_s = ?3,
                     absence_checks = 0,
                     first_absence_wall_s = NULL
-              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
+              WHERE lease_id = ?1
+                AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')
+                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS')",
             params![lease_id, operation_name, wall_s],
         )?;
-        tx.execute(
-            "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
-              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
-            params![lease_id, wall_s],
-        )?;
+        if updated > 0 {
+            tx.execute(
+                "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
+                  WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE' AND status <> 'ACKED'",
+                params![lease_id, wall_s],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -916,18 +932,22 @@ impl LedgerWriter {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE gce_leases
                 SET create_outcome = 'SUCCEEDED',
                     last_create_attempt_wall_s = COALESCE(last_create_attempt_wall_s, ?2)
-              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED')",
+              WHERE lease_id = ?1
+                AND state NOT IN ('SETTLED', 'VOIDED')
+                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS', 'SUCCEEDED')",
             params![lease_id, wall_s],
         )?;
-        tx.execute(
-            "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
-              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
-            params![lease_id, wall_s],
-        )?;
+        if updated > 0 {
+            tx.execute(
+                "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
+                  WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE' AND status <> 'ACKED'",
+                params![lease_id, wall_s],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -944,7 +964,9 @@ impl LedgerWriter {
         let spend_entry_id: Option<i64> = tx
             .query_row(
                 "SELECT spend_entry_id FROM gce_leases
-                  WHERE lease_id = ?1 AND state IN ('RESERVED', 'STARTING', 'STOP_REQUESTED', 'UNKNOWN')",
+                  WHERE lease_id = ?1
+                    AND state IN ('RESERVED', 'STARTING', 'STOP_REQUESTED', 'UNKNOWN')
+                    AND create_outcome NOT IN ('SUCCEEDED', 'REFUSED')",
                 params![lease_id],
                 |r| r.get(0),
             )
@@ -968,7 +990,7 @@ impl LedgerWriter {
         )?;
         tx.execute(
             "UPDATE gce_outbox SET status = 'ACKED', last_error = ?2, updated_wall_s = ?3
-              WHERE lease_id = ?1 AND effect_kind IN ('CREATE_INSTANCE', 'DELETE_INSTANCE')",
+              WHERE lease_id = ?1 AND effect_kind IN ('CREATE_INSTANCE', 'DELETE_INSTANCE') AND status <> 'ACKED'",
             params![lease_id, reason, wall_s],
         )?;
         append_audit_event(
@@ -990,7 +1012,7 @@ impl LedgerWriter {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE gce_leases
                 SET state = CASE WHEN state = 'STOP_REQUESTED' THEN 'STOP_REQUESTED' ELSE 'UNKNOWN' END,
                     create_outcome = 'AMBIGUOUS',
@@ -998,19 +1020,65 @@ impl LedgerWriter {
                     absence_checks = 0,
                     first_absence_wall_s = NULL,
                     last_error = ?2
-              WHERE lease_id = ?1 AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')",
+              WHERE lease_id = ?1
+                AND state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')
+                AND create_outcome IN ('UNSENT', 'DISPATCHED', 'OPERATION_PENDING', 'AMBIGUOUS')",
             params![lease_id, reason, wall_s],
         )?;
+        if updated > 0 {
+            tx.execute(
+                "UPDATE gce_outbox SET status = 'FAILED', last_error = ?2, updated_wall_s = ?3
+                  WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE' AND status <> 'ACKED'",
+                params![lease_id, reason, wall_s],
+            )?;
+            append_audit_event(
+                &tx,
+                wall_s,
+                "WARN",
+                &format!("GCE create outcome ambiguous for {lease_id}: {reason}; holding reservation"),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist the first verified provider numeric instance ID before deletion.
+    /// Fails if a different numeric ID is already recorded for the lease.
+    pub fn record_gce_numeric_id(
+        &mut self,
+        lease_id: &str,
+        numeric_id: &str,
+    ) -> Result<(), StoreError> {
+        if numeric_id.is_empty() || !numeric_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(StoreError::Domain(format!(
+                "invalid numeric GCE instance ID '{numeric_id}'"
+            )));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Option<String>> = tx
+            .query_row(
+                "SELECT numeric_instance_id FROM gce_leases WHERE lease_id = ?1",
+                params![lease_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = existing else {
+            return Err(StoreError::LeaseNotFound(lease_id.into()));
+        };
+        if let Some(ref cur) = current {
+            if cur != numeric_id {
+                return Err(StoreError::Domain(format!(
+                    "numeric GCE instance ID mismatch for {lease_id}: recorded {cur}, observed {numeric_id}"
+                )));
+            }
+            return Ok(());
+        }
         tx.execute(
-            "UPDATE gce_outbox SET status = 'FAILED', last_error = ?2, updated_wall_s = ?3
-              WHERE lease_id = ?1 AND effect_kind = 'CREATE_INSTANCE'",
-            params![lease_id, reason, wall_s],
-        )?;
-        append_audit_event(
-            &tx,
-            wall_s,
-            "WARN",
-            &format!("GCE create outcome ambiguous for {lease_id}: {reason}; holding reservation"),
+            "UPDATE gce_leases SET numeric_instance_id = ?2
+              WHERE lease_id = ?1 AND numeric_instance_id IS NULL",
+            params![lease_id, numeric_id],
         )?;
         tx.commit()?;
         Ok(())
@@ -1151,8 +1219,15 @@ impl LedgerWriter {
         wall_s: i64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE gce_outbox SET status = ?2, attempts = attempts + 1, last_error = ?3, updated_wall_s = ?4
-              WHERE outbox_id = ?1",
+            "UPDATE gce_outbox
+                SET status = ?2, attempts = attempts + 1, last_error = ?3, updated_wall_s = ?4
+              WHERE outbox_id = ?1
+                AND status <> 'ACKED'
+                AND EXISTS (
+                    SELECT 1 FROM gce_leases l
+                     WHERE l.lease_id = gce_outbox.lease_id
+                       AND l.state NOT IN ('SETTLED', 'VOIDED', 'RELEASE_CONFIRMED')
+                )",
             params![outbox_id, status, err, wall_s],
         )?;
         Ok(())
@@ -1162,10 +1237,39 @@ impl LedgerWriter {
         &mut self,
         lease_id: &str,
         wall_s: i64,
+        min_quiet_s: i64,
     ) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT state, create_outcome, absence_checks, last_create_attempt_wall_s, created_wall_s
+                   FROM gce_leases WHERE lease_id = ?1",
+                params![lease_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((state_s, outcome_s, absence_checks, last_attempt, created_wall_s)) = row else {
+            return Err(StoreError::LeaseNotFound(lease_id.into()));
+        };
+        if matches!(state_s.as_str(), "SETTLED" | "VOIDED") {
+            return Ok(());
+        }
+        if matches!(outcome_s.as_str(), "DISPATCHED" | "OPERATION_PENDING") {
+            return Err(StoreError::Domain(format!(
+                "cannot confirm GCE release for {lease_id} while create_outcome={outcome_s}"
+            )));
+        }
+        if outcome_s == "AMBIGUOUS" {
+            let since_attempt = wall_s.saturating_sub(last_attempt.unwrap_or(created_wall_s));
+            let quiet = min_quiet_s.max(0);
+            if absence_checks < 2 || since_attempt < quiet {
+                return Err(StoreError::Domain(format!(
+                    "cannot confirm GCE release for ambiguous create {lease_id}: absence_checks={absence_checks}, elapsed={since_attempt}s < {quiet}s"
+                )));
+            }
+        }
         tx.execute(
             "UPDATE gce_leases
                 SET state = 'RELEASE_CONFIRMED',
@@ -1176,7 +1280,9 @@ impl LedgerWriter {
         )?;
         tx.execute(
             "UPDATE gce_outbox SET status = 'ACKED', updated_wall_s = ?2
-              WHERE lease_id = ?1 AND effect_kind = 'DELETE_INSTANCE'",
+              WHERE lease_id = ?1
+                AND effect_kind IN ('CREATE_INSTANCE', 'DELETE_INSTANCE')
+                AND status <> 'ACKED'",
             params![lease_id, wall_s],
         )?;
         append_audit_event(
@@ -1564,9 +1670,10 @@ mod tests {
         w.record_gce_create_op_succeeded(&lid, 1_797_000_008).unwrap();
         w.record_gce_running(&lid, Some("123456"), 1_797_000_010).unwrap();
         w.record_gce_stop_targets(&[lid.clone()], "done", 1_797_000_100).unwrap();
-        w.record_gce_release_confirmed(&lid, 1_797_000_120).unwrap();
+        w.record_gce_release_confirmed(&lid, 1_797_000_120, 60).unwrap();
         let overrun = w.settle_gce_lease(&lid, MicroUsd(250_000), 1_797_000_130).unwrap();
         assert!(!overrun);
+        assert_eq!(w.open_gce_work_count().unwrap(), 0);
 
         let ledger_rows: i64 = w.raw_connection().query_row("SELECT COUNT(*) FROM gcp_spend_ledger", [], |r| r.get(0)).unwrap();
         let settled_sum: i64 = w.raw_connection().query_row("SELECT SUM(settled_uusd) FROM gcp_spend_ledger WHERE state='SETTLED'", [], |r| r.get(0)).unwrap();
@@ -1581,8 +1688,9 @@ mod tests {
         assert!(w.begin_gce_create_send(&lid2, 1_797_014_405, 0).unwrap().is_some());
         w.record_gce_create_op_succeeded(&lid2, 1_797_014_408).unwrap();
         w.record_gce_stop_targets(&[lid2.clone()], "over", 1_797_014_410).unwrap();
-        w.record_gce_release_confirmed(&lid2, 1_797_014_420).unwrap();
+        w.record_gce_release_confirmed(&lid2, 1_797_014_420, 60).unwrap();
         assert!(w.settle_gce_lease(&lid2, MicroUsd(400_000), 1_797_014_430).unwrap());
+        assert_eq!(w.open_gce_work_count().unwrap(), 0);
         let recon: i64 = w.raw_connection().query_row("SELECT reconciliation_pending FROM ledger_state WHERE id=1", [], |r| r.get(0)).unwrap();
         let holds: i64 = w.raw_connection().query_row("SELECT COUNT(*) FROM gce_reconciliation_holds WHERE cleared_wall_s IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!((recon, holds), (1, 1));
@@ -1623,10 +1731,10 @@ mod tests {
         let lid = admit_one(&mut w, 1_797_000_000, "p01");
         assert!(w.begin_gce_create_send(&lid, 1_797_000_005, 0).unwrap().is_some());
         w.record_gce_stop_targets(&[lid.clone()], "stop early", 1_797_000_006).unwrap();
-        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_007).is_err());
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_007, 60).is_err());
 
         w.record_gce_create_accepted(&lid, "op-99", 1_797_000_008).unwrap();
-        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_009).is_err());
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_009, 60).is_err());
 
         // Definite refusal while STOP_REQUESTED cancels reservation & acks both outbox rows.
         w.record_gce_create_refusal(&lid, "ZONE_RESOURCE_POOL_EXHAUSTED", 1_797_000_010).unwrap();
@@ -1729,5 +1837,172 @@ mod tests {
             .unwrap();
         assert!(!blocked.decision.allowed);
         assert!(blocked.decision.projected_monthly_uusd.0 >= 36_141_250);
+    }
+
+    #[test]
+    fn migration_0008_rejects_both_donors_missing_wrong_total_and_enforces_monthly_ceiling() {
+        fn open_v7_with_rows(rows: &[(&str, i64)]) -> Connection {
+            let conn = Connection::open_in_memory().unwrap();
+            for mig in &MIGRATIONS[..7] {
+                conn.execute_batch(mig.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, name, sha256, applied_wall_s) VALUES (?1, ?2, ?3, 1)",
+                    params![mig.version, mig.name, crate::migrations::sha256_hex(mig.sql)],
+                )
+                .unwrap();
+            }
+            for (owner, gcp) in rows {
+                conn.execute(
+                    "INSERT INTO owner_budgets(owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd, flow_video_limit, flow_video_used, flow_music_limit, flow_music_used)
+                     VALUES (?1, 0, 0, ?2, 0, 0, 0, 0, 0)",
+                    params![owner, gcp],
+                )
+                .unwrap();
+            }
+            conn
+        }
+
+        // Both donors missing on a populated DB -> abort cleanly.
+        let mut c_both_missing = open_v7_with_rows(&[("ultra-cockpit", 22_000_000)]);
+        assert!(verify_and_apply_migrations(&mut c_both_missing, 100).is_err());
+
+        // Populated DB with wrong $37.00 initial total -> abort cleanly.
+        let old_plan = verified_rev21_plan();
+        let mut wrong_rows: Vec<(String, i64)> = old_plan
+            .owners
+            .iter()
+            .filter(|o| o.owner_id != "RedOrca")
+            .map(|o| {
+                let gcp = match o.owner_id.as_str() {
+                    "mag-collector" => 8_500_000, // +$1.00 -> $37.00 total
+                    "interior-architect" => 6_500_000,
+                    _ => o.gcp_uusd.0,
+                };
+                (o.owner_id.clone(), gcp)
+            })
+            .collect();
+        let wrong_refs: Vec<(&str, i64)> =
+            wrong_rows.iter_mut().map(|(k, v)| (k.as_str(), *v)).collect();
+        let mut c_wrong_total = open_v7_with_rows(&wrong_refs);
+        assert!(verify_and_apply_migrations(&mut c_wrong_total, 100).is_err());
+
+        // Monthly ceiling trigger: $36.00 prior-month settled allows new month, same-month blocks.
+        let w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        let prev_month_s = utc_month_start_wall_s(1_797_000_000) - 86_400;
+        w.raw_connection()
+            .execute(
+                "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, settled_uusd, state, created_wall_s, settled_wall_s, profile_id)
+                 VALUES ('prev-cap', 'RedOrca', 'p', 'r', 36000000, 36000000, 'SETTLED', ?1, ?1, 'per')",
+                params![prev_month_s],
+            )
+            .unwrap();
+        w.raw_connection()
+            .execute(
+                "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s, profile_id)
+                 VALUES ('cur-ok', 'RedOrca', 'p', 'r', 350000, 'RESERVED', 1797000000, 'per')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            w.raw_connection()
+                .execute(
+                    "INSERT INTO gcp_spend_ledger(idempotency_key, owner_id, project_id, route, reserved_uusd, state, created_wall_s, profile_id)
+                     VALUES ('cur-over', 'RedOrca', 'p', 'r', 36000000, 'RESERVED', 1797000000, 'per')",
+                    [],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ambiguous_settlement_acks_both_outbox_rows_and_blocks_stale_retries_and_starting_hold_clear() {
+        let mut w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        seed_verified_per(&mut w);
+        let lid = admit_one(&mut w, 1_797_000_000, "amb-outbox");
+        assert!(w.begin_gce_create_send(&lid, 1_797_000_005, 0).unwrap().is_some());
+        // Ownership hold while STARTING must block clear_reconciliation_flag.
+        w.record_gce_reconciliation_hold(&lid, "foreign VM collision", 1_797_000_006)
+            .unwrap();
+        assert!(w.clear_reconciliation_flag(1_797_000_007, "manual").is_err());
+
+        w.record_gce_create_ambiguous(&lid, "HTTP 500", 1_797_000_010)
+            .unwrap();
+        let (_, del_oids) = w
+            .record_gce_stop_targets(&[lid.clone()], "stop", 1_797_000_012)
+            .unwrap();
+        let del_oid = del_oids[0];
+
+        // Ambiguous release refused until 2 absence checks + quiet period elapse.
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_020, 60).is_err());
+        w.record_gce_absence_observation(&lid, 1_797_000_020).unwrap();
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_075, 60).is_err());
+        w.record_gce_absence_observation(&lid, 1_797_000_075).unwrap();
+        assert!(w.record_gce_release_confirmed(&lid, 1_797_000_050, 60).is_err());
+
+        // Succeeds after 2 checks + quiet window, acking BOTH CREATE and DELETE outbox rows.
+        w.record_gce_release_confirmed(&lid, 1_797_000_080, 60).unwrap();
+        w.settle_gce_lease(&lid, MicroUsd(5_250), 1_797_000_085).unwrap();
+        assert_eq!(w.open_gce_work_count().unwrap(), 0);
+
+        // Stale delete retry after ACKED is ignored by store guard AND blocked by SQL trigger.
+        w.record_gce_delete_attempt(del_oid, "FAILED", Some("late"), 1_797_000_090)
+            .unwrap();
+        let status: String = w
+            .raw_connection()
+            .query_row(
+                "SELECT status FROM gce_outbox WHERE outbox_id = ?1",
+                params![del_oid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "ACKED");
+        assert!(
+            w.raw_connection()
+                .execute(
+                    "UPDATE gce_outbox SET status = 'FAILED' WHERE outbox_id = ?1",
+                    params![del_oid],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn build_id_rejects_periods_and_begin_send_enforces_monotonic_deadline_and_clamp() {
+        assert!(!is_valid_build_id("build.1"));
+        assert!(!is_valid_build_id("Build-1"));
+        assert!(!is_valid_build_id("-build"));
+        assert!(is_valid_build_id("build-1_ok"));
+
+        let mut w = LedgerWriter::open_in_memory(1_797_000_000).unwrap();
+        seed_verified_per(&mut w);
+
+        // Wall clock has 3600s remaining, monotonic clock has only 100s remaining -> clamps to 100s.
+        let lid1 = admit_one(&mut w, 1_797_000_000, "mono1");
+        let eff = w
+            .begin_gce_create_send(&lid1, 1_797_000_000, 3_500_000_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eff, 100);
+
+        // Wall clock has 3600s remaining, monotonic clock has only 20s (<30s) -> voided!
+        let mut w2 = LedgerWriter::open_in_memory(1_797_000_010).unwrap();
+        seed_verified_per(&mut w2);
+        let lid2 = admit_one(&mut w2, 1_797_000_010, "mono2");
+        assert!(
+            w2.begin_gce_create_send(&lid2, 1_797_000_010, 3_580_000_000_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(w2.gce_lease(&lid2).unwrap().unwrap().state, GceLeaseState::Voided);
+        assert_eq!(
+            w2.raw_connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM gce_outbox WHERE lease_id = ?1 AND status <> 'ACKED'",
+                    params![lid2],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
     }
 }

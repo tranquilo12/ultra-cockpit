@@ -9,7 +9,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-static OAUTH_REFRESH_BACKOFF: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+type OAuthBackoffKey = (String, Option<String>);
+static OAUTH_REFRESH_BACKOFF: OnceLock<RwLock<HashMap<OAuthBackoffKey, Instant>>> = OnceLock::new();
+
+fn normalize_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
 
 use serde::Deserialize;
 use tokio::process::Command;
@@ -38,6 +45,8 @@ impl fmt::Debug for SecretToken {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScopeKey {
     pub credential_id: String,
+    pub adc_path: Option<String>,
+    pub gcloud_config: Option<String>,
     pub quota_project: String,
     pub scope: String,
 }
@@ -182,8 +191,12 @@ impl SingleFlightAdc {
         scope: &str,
         quota_project_fallback: &str,
     ) -> Result<(SecretToken, String, bool), String> {
+        let norm_adc = normalize_opt(adc_path);
+        let norm_cfg = normalize_opt(gcloud_config);
         let key = ScopeKey {
             credential_id: credential_id.to_string(),
+            adc_path: norm_adc,
+            gcloud_config: norm_cfg,
             quota_project: quota_project_fallback.to_string(),
             scope: scope.to_string(),
         };
@@ -259,8 +272,27 @@ impl SingleFlightAdc {
         scope: &str,
         quota_project_fallback: &str,
     ) {
+        if let Ok(mut guard) = self.google_cache.write() {
+            guard.retain(|k, _| {
+                !(k.credential_id == credential_id
+                    && k.scope == scope
+                    && k.quota_project == quota_project_fallback)
+            });
+        }
+    }
+
+    pub fn invalidate_google_token_source(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        scope: &str,
+        quota_project_fallback: &str,
+    ) {
         let key = ScopeKey {
             credential_id: credential_id.to_string(),
+            adc_path: normalize_opt(adc_path),
+            gcloud_config: normalize_opt(gcloud_config),
             quota_project: quota_project_fallback.to_string(),
             scope: scope.to_string(),
         };
@@ -300,70 +332,105 @@ async fn refresh_google_adc_token(
     gcloud_config: Option<&str>,
     quota_project_fallback: &str,
 ) -> Result<CachedGoogleAuth, String> {
+    let norm_adc = normalize_opt(explicit_adc);
+    let norm_cfg = normalize_opt(gcloud_config);
+    let explicit_adc_only = norm_adc.is_some() && norm_cfg.is_none();
+    let backoff_key: OAuthBackoffKey = (credential_id.to_string(), norm_adc.clone());
     let backoff = OAUTH_REFRESH_BACKOFF.get_or_init(|| RwLock::new(HashMap::new()));
     let oauth_backed_off = backoff
         .read()
         .ok()
-        .and_then(|g| g.get(credential_id).copied())
+        .and_then(|g| g.get(&backoff_key).copied())
         .is_some_and(|until| Instant::now() < until);
 
-    let use_adc_file = explicit_adc.is_some() || gcloud_config.is_none();
-    if use_adc_file
-        && !oauth_backed_off
-        && let Some(path) = adc_file_path(explicit_adc)
-        && let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(adc) = serde_json::from_str::<AdcFile>(&raw)
-        && adc.cred_type.as_deref() == Some("authorized_user")
-        && let (Some(cid), Some(csec), Some(rtok)) =
-            (adc.client_id, adc.client_secret, adc.refresh_token)
-    {
-        let qp = adc
-            .quota_project_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| quota_project_fallback.to_string());
+    let use_adc_file = norm_adc.is_some() || norm_cfg.is_none();
+    if use_adc_file {
+        if oauth_backed_off {
+            if explicit_adc_only {
+                return Err("explicit ADC OAuth2 refresh is backed off".into());
+            }
+        } else if let Some(path) = adc_file_path(norm_adc.as_deref()) {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(r) => r,
+                Err(e) if explicit_adc_only => {
+                    return Err(format!("explicit ADC file unreadable: {e}"));
+                }
+                Err(_) => String::new(),
+            };
+            let parsed_adc = if raw.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<AdcFile>(&raw).ok()
+            };
+            match parsed_adc {
+                Some(adc)
+                    if adc.cred_type.as_deref() == Some("authorized_user")
+                        && adc.client_id.is_some()
+                        && adc.client_secret.is_some()
+                        && adc.refresh_token.is_some() =>
+                {
+                    let cid = adc.client_id.unwrap_or_default();
+                    let csec = adc.client_secret.unwrap_or_default();
+                    let rtok = adc.refresh_token.unwrap_or_default();
+                    let qp = adc
+                        .quota_project_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| quota_project_fallback.to_string());
 
-        let resp = http
-            .post("https://oauth2.googleapis.com/token")
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", cid.as_str()),
-                ("client_secret", csec.as_str()),
-                ("refresh_token", rtok.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("oauth2 token request failed: {e}"))?;
+                    let resp = http
+                        .post("https://oauth2.googleapis.com/token")
+                        .form(&[
+                            ("grant_type", "refresh_token"),
+                            ("client_id", cid.as_str()),
+                            ("client_secret", csec.as_str()),
+                            ("refresh_token", rtok.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| format!("oauth2 token request failed: {e}"))?;
 
-        if resp.status().is_success() {
-            let parsed: OAuthTokenResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("oauth2 token JSON decode failed: {e}"))?;
-            let ttl_s = parsed.expires_in.clamp(180, 3_600);
-            return Ok(CachedGoogleAuth {
-                token: SecretToken::new(parsed.access_token),
-                quota_project: qp,
-                from_gcloud_cli: false,
-                expires_at: Instant::now() + Duration::from_secs(ttl_s),
-            });
-        }
-        if matches!(
-            resp.status(),
-            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
-        ) && let Ok(mut guard) = backoff.write()
-        {
-            guard.insert(
-                credential_id.to_string(),
-                Instant::now() + Duration::from_secs(600),
-            );
+                    if resp.status().is_success() {
+                        let parsed: OAuthTokenResponse = resp
+                            .json()
+                            .await
+                            .map_err(|e| format!("oauth2 token JSON decode failed: {e}"))?;
+                        let ttl_s = parsed.expires_in.clamp(180, 3_600);
+                        return Ok(CachedGoogleAuth {
+                            token: SecretToken::new(parsed.access_token),
+                            quota_project: qp,
+                            from_gcloud_cli: false,
+                            expires_at: Instant::now() + Duration::from_secs(ttl_s),
+                        });
+                    }
+                    let status = resp.status();
+                    if matches!(
+                        status,
+                        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
+                    ) && let Ok(mut guard) = backoff.write()
+                    {
+                        guard.insert(backoff_key, Instant::now() + Duration::from_secs(600));
+                    }
+                    if explicit_adc_only {
+                        return Err(format!("explicit ADC OAuth2 refresh returned HTTP {status}"));
+                    }
+                }
+                _ if explicit_adc_only => {
+                    return Err(
+                        "explicit ADC file is invalid or missing authorized_user fields".into(),
+                    );
+                }
+                _ => {}
+            }
+        } else if explicit_adc_only {
+            return Err("explicit ADC credentials file not found".into());
         }
     }
 
     // Fallback: single-flight `gcloud auth print-access-token` scoped by optional named configuration.
     let mut cmd = Command::new("gcloud");
     cmd.arg("--quiet");
-    if let Some(cfg) = gcloud_config.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cfg) = norm_cfg.as_deref() {
         cmd.args(["--configuration", cfg]);
     }
     cmd.args(["auth", "print-access-token"])
@@ -408,11 +475,15 @@ mod tests {
 
         let k_colab = ScopeKey {
             credential_id: "acct-1".into(),
+            adc_path: None,
+            gcloud_config: None,
             quota_project: "my-ai-searcher-1681174227601".into(),
             scope: "colab".into(),
         };
         let k_notebook = ScopeKey {
             credential_id: "acct-1".into(),
+            adc_path: None,
+            gcloud_config: None,
             quota_project: "my-ai-searcher-1681174227601".into(),
             scope: "notebook".into(),
         };
@@ -461,5 +532,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rn.opaque_token_id, "tok-notebook");
+    }
+
+    #[tokio::test]
+    async fn scope_key_isolates_credential_sources_and_explicit_adc_refuses_ambient_fallback() {
+        let adc = SingleFlightAdc::new(Duration::from_secs(2));
+        let k_a = ScopeKey {
+            credential_id: "acct-1".into(),
+            adc_path: Some("/tmp/adc-a.json".into()),
+            gcloud_config: None,
+            quota_project: "proj".into(),
+            scope: "scope".into(),
+        };
+        let k_b = ScopeKey {
+            credential_id: "acct-1".into(),
+            adc_path: Some("/tmp/adc-b.json".into()),
+            gcloud_config: None,
+            quota_project: "proj".into(),
+            scope: "scope".into(),
+        };
+        let k_cfg = ScopeKey {
+            credential_id: "acct-1".into(),
+            adc_path: None,
+            gcloud_config: Some("cfg-1".into()),
+            quota_project: "proj".into(),
+            scope: "scope".into(),
+        };
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, k_cfg);
+        assert_ne!(k_b, k_cfg);
+
+        // Missing explicit ADC with no gcloud_config MUST fail instead of calling ambient gcloud.
+        let http = reqwest::Client::new();
+        let err = adc
+            .get_google_access_token_for(
+                &http,
+                "acct-explicit-missing",
+                Some("/nonexistent/ultra-cockpit-missing-adc.json"),
+                None,
+                "https://www.googleapis.com/auth/cloud-platform",
+                "proj",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("explicit ADC"), "{err}");
     }
 }

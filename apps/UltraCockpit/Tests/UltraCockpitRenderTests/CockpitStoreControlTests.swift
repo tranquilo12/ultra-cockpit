@@ -482,6 +482,62 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertEqual(callbacks, 2)
     }
 
+    func testStaleGceStatusDoesNotClearFailedStopAndOlderEpochRefreshIsDiscarded() async throws {
+        let gceLeaseJson = """
+        {"lease_id":"gce-1","profile_id":"per","owner_id":"RedOrca","build_id":"b-1",
+         "instance_name":"uc-iso-1","numeric_instance_id":"123","project_id":"p","zone":"z",
+         "machine_type":"e2-standard-8","disk_size_gb":60,"state":"Running",
+         "sleep_policy":"StopOnSleep","hourly_rate_uusd":315000,"reserved_uusd":341250,
+         "settled_uusd":null,"ttl_s":3600,"tail_s":300,"created_wall_s":1700000000,
+         "deadline_wall_s":1700003600,"stop_requested_wall_s":null,
+         "release_confirmed_wall_s":null,"output_manifest_uri":"gs://b/m.json","last_error":null}
+        """
+        let emptyGce = "{\"GceStatus\":{\"gce_leases\":[],\"pending_gce_approvals\":[],\"open_count\":0}}"
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 10))
+        defer { close(daemon, store) }
+
+        // Populate a fresh GCE status showing no open GCE VM (stale snapshot after a later failure).
+        daemon.reply("GetGceStatus", payload: emptyGce)
+        let loaded = await store.refreshGceStatus()
+        XCTAssertNotNil(loaded)
+
+        // Hold the next refresh that fires after the stop failure.
+        daemon.hold("GetGceStatus")
+        daemon.reply("StopGceBuilds", payload: "{\"Error\":{\"code\":\"INTERNAL\",\"message\":\"boom\"}}")
+        let fail = await Task { @MainActor () -> ActionResult in
+            // Use detached helper so StopGceBuilds returns after recording failure while refresh waits.
+            let res = await withTaskGroup(of: ActionResult?.self) { group in
+                group.addTask { @MainActor in
+                    await store.stopGceBuilds(leaseIds: ["gce-1"], reason: "test")
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+                // Release after checking alert survives a snapshot push while stale.
+                try? daemon.push(oneLeaseSnapshot(sequence: 11))
+                try? await Task.sleep(for: .milliseconds(50))
+                let alertWhileStale = store.persistentStopAlert
+                XCTAssertNotNil(alertWhileStale)
+                daemon.release("GetGceStatus")
+                return await group.next() ?? nil
+            }
+            return res ?? ActionResult(ok: false, message: "missing")
+        }.value
+        XCTAssertFalse(fail.ok)
+
+        // Now verify an older-epoch GetGceStatus reply arriving after reconnect is discarded.
+        daemon.reply("GetGceStatus", payload: "{\"GceStatus\":{\"gce_leases\":[\(gceLeaseJson)],\"pending_gce_approvals\":[],\"open_count\":1}}")
+        let countBefore = daemon.received("GetGceStatus").count
+        daemon.hold("GetGceStatus")
+        let oldRefresh = Task { @MainActor in await store.refreshGceStatus() }
+        try await wait("held GetGceStatus arrives") { daemon.received("GetGceStatus").count > countBefore }
+        // Simulate daemon restart / disconnect bumping gceConnectionEpoch.
+        daemon.stop()
+        try await wait("disconnect clears gceStatus") { store.gceStatus == nil && store.gceStatusUnavailable }
+        daemon.release("GetGceStatus")
+        let staleResult = await oldRefresh.value
+        XCTAssertNil(staleResult)
+        XCTAssertNil(store.gceStatus)
+    }
+
     private func wait(_ what: String, until condition: () -> Bool) async throws {
         for _ in 0..<500 {
             if condition() { return }

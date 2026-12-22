@@ -1672,7 +1672,11 @@ impl LedgerWriter {
                   WHERE state IN ('UNKNOWN','STOP_REQUESTED')
                      OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')))
               + (SELECT COUNT(*) FROM gce_leases
-                  WHERE state IN ('UNKNOWN','STOP_REQUESTED'))",
+                  WHERE state IN ('UNKNOWN','STOP_REQUESTED'))
+              + (SELECT COUNT(*) FROM gce_reconciliation_holds h
+                   JOIN gce_leases l ON l.lease_id = h.lease_id
+                  WHERE h.cleared_wall_s IS NULL
+                    AND l.state NOT IN ('SETTLED','VOIDED'))",
             [],
             |r| r.get(0),
         )?;

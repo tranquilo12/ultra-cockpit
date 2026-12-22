@@ -251,7 +251,7 @@ struct PopoverView: View {
                     Text("The open runtimes changed. Review them again.")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HudInk.warning(colorScheme))
-                } else if store.daemonConnected && store.gceStatus == nil {
+                } else if store.gceStatus == nil {
                     Text("GCE status unavailable — refresh before Stop All.")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HudInk.warning(colorScheme))
@@ -261,7 +261,7 @@ struct PopoverView: View {
                     HairlineButton(title: "Cancel", help: "Send no stop") {
                         frozenStopAll = nil
                     }
-                    if store.daemonConnected && store.gceStatus == nil {
+                    if store.gceStatus == nil {
                         HairlineButton(title: "Refresh GCE", help: "Fetch live GCE status") {
                             Task { _ = await store.refreshGceStatus() }
                         }
