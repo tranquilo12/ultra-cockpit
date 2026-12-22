@@ -47,9 +47,9 @@ pub use calibration::{
 pub use config::EndpointConfig;
 pub use error::ProviderError;
 pub use gce::{
-    GceDeleteOutcome, GceEndpointConfig, GceInsertOutcome, GceInsertRequest, GceInstanceInfo,
-    GceObserver, GceOperationState, GceProvisioner, GceTerminator, HttpGceClient,
-    MAX_STARTUP_SCRIPT_BYTES, build_insert_payload,
+    GceDeleteOutcome, GceEndpointConfig, GceInsertOpInfo, GceInsertOutcome, GceInsertRequest,
+    GceInstanceInfo, GceObserver, GceOperationState, GceProvisioner, GceTerminator, HttpGceClient,
+    MAX_MANIFEST_BYTES, MAX_STARTUP_SCRIPT_BYTES, build_insert_payload,
 };
 pub use jupyter::{ExecutionOutput, JupyterClient, ProxyHttpReply, ProxyWebSocket, ProxyWsMessage};
 pub use observer::{ColabObserver, Observer};

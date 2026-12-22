@@ -8,19 +8,24 @@
 //! - Uses `requestId` UUIDv4 for idempotency on `insert` and `delete`.
 //! - Separate HTTP connection pool, `no_proxy()`, no redirects, and zero bearer token logging.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ultra_domain::{GceBuildSpec, GceProvisioningModel};
+use ultra_domain::{GceBuildSpec, GceProvisioningModel, PHASE1_GCE_MACHINE_TYPE, PHASE1_GCE_MIN_TTL_S, PHASE1_GCE_MAX_TTL_S};
 
 use crate::error::ProviderError;
 use crate::secret::SecretToken;
 
 /// Google's documented inline metadata startup script limit (256 KiB).
 pub const MAX_STARTUP_SCRIPT_BYTES: usize = 256 * 1024;
+/// Maximum JSON manifest body read from GCS (64 KiB).
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Hard ceiling on paginated GCE list calls (fail closed if exceeded).
+const MAX_LIST_PAGES: usize = 50;
 pub const DEFAULT_COMPUTE_BASE_URL: &str = "https://compute.googleapis.com";
 pub const DEFAULT_STORAGE_BASE_URL: &str = "https://storage.googleapis.com";
 
@@ -43,6 +48,7 @@ impl Default for GceEndpointConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GceInsertRequest {
+    pub lease_id: String,
     pub request_uuid: String,
     pub instance_name: String,
     pub build_id: String,
@@ -72,6 +78,24 @@ pub struct GceInstanceInfo {
     pub name: String,
     pub numeric_id: Option<String>,
     pub status: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl GceInstanceInfo {
+    /// Strict ownership check before adopting an instance or issuing a delete.
+    pub fn is_owned_by(&self, lease_id: &str, build_id: &str) -> bool {
+        self.labels.get("managed-by").map(String::as_str) == Some("ultra-cockpit")
+            && self.labels.get("ultra-lease-id").map(String::as_str)
+                == Some(lease_id.to_ascii_lowercase().as_str())
+            && self.labels.get("build-id").map(String::as_str)
+                == Some(build_id.to_ascii_lowercase().as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GceInsertOpInfo {
+    pub name: String,
+    pub state: GceOperationState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,11 +143,25 @@ pub trait GceObserver: Send + Sync {
         zone: &str,
     ) -> impl Future<Output = Result<Vec<GceInstanceInfo>, ProviderError>> + Send;
 
+    fn list_insert_operations(
+        &self,
+        bearer: &SecretToken,
+        project: &str,
+        zone: &str,
+        instance_name: &str,
+    ) -> impl Future<Output = Result<Vec<GceInsertOpInfo>, ProviderError>> + Send;
+
     fn gcs_object_exists(
         &self,
         bearer: &SecretToken,
         gs_uri: &str,
     ) -> impl Future<Output = Result<bool, ProviderError>> + Send;
+
+    fn gcs_download_json(
+        &self,
+        bearer: &SecretToken,
+        gs_uri: &str,
+    ) -> impl Future<Output = Result<Option<Value>, ProviderError>> + Send;
 }
 
 pub trait GceTerminator: Send + Sync {
@@ -180,7 +218,33 @@ fn parse_gs_uri(uri: &str) -> Result<(&str, &str), ProviderError> {
     Ok((bucket, object))
 }
 
+fn parse_operation_state(v: &Value) -> GceOperationState {
+    if v.get("status").and_then(Value::as_str) != Some("DONE") {
+        return GceOperationState::Pending;
+    }
+    if let Some(errs) = v.pointer("/error/errors").and_then(Value::as_array)
+        && !errs.is_empty()
+    {
+        let msg = errs[0]
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("OPERATION_ERROR")
+            .to_string();
+        return GceOperationState::DoneError { message: msg };
+    }
+    GceOperationState::DoneOk
+}
+
 fn parse_instance_info(v: &Value) -> GceInstanceInfo {
+    let labels = v
+        .get("labels")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
     GceInstanceInfo {
         name: v
             .get("name")
@@ -197,6 +261,7 @@ fn parse_instance_info(v: &Value) -> GceInstanceInfo {
             .and_then(Value::as_str)
             .unwrap_or("UNKNOWN")
             .to_string(),
+        labels,
     }
 }
 
@@ -229,6 +294,7 @@ pub fn build_insert_payload(req: &GceInsertRequest, startup_script: &str) -> Val
         "machineType": machine_type_url,
         "labels": {
             "managed-by": "ultra-cockpit",
+            "ultra-lease-id": req.lease_id.to_ascii_lowercase(),
             "owner": spec.owner_id.to_ascii_lowercase().replace('/', "-"),
             "build-id": req.build_id.to_ascii_lowercase(),
         },
@@ -288,7 +354,12 @@ impl GceProvisioner for HttpGceClient {
                 "only STANDARD provisioning model is permitted in Phase 1",
             ));
         }
-        if req.ttl_s < 30 || req.ttl_s > 3_600 {
+        if req.spec.machine_type != PHASE1_GCE_MACHINE_TYPE {
+            return Err(ProviderError::InvalidArgument(
+                "only e2-standard-8 machine type is permitted in Phase 1",
+            ));
+        }
+        if req.ttl_s < PHASE1_GCE_MIN_TTL_S || req.ttl_s > PHASE1_GCE_MAX_TTL_S {
             return Err(ProviderError::InvalidArgument(
                 "maxRunDuration ttl_s must be within 30..=3600",
             ));
@@ -435,20 +506,7 @@ impl GceObserver for HttpGceClient {
             .json()
             .await
             .map_err(|_| ProviderError::Malformed("operation JSON"))?;
-        if v.get("status").and_then(Value::as_str) != Some("DONE") {
-            return Ok(GceOperationState::Pending);
-        }
-        if let Some(errs) = v.pointer("/error/errors").and_then(Value::as_array)
-            && !errs.is_empty()
-        {
-            let msg = errs[0]
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("OPERATION_ERROR")
-                .to_string();
-            return Ok(GceOperationState::DoneError { message: msg });
-        }
-        Ok(GceOperationState::DoneOk)
+        Ok(parse_operation_state(&v))
     }
 
     async fn list_managed_instances(
@@ -461,31 +519,115 @@ impl GceObserver for HttpGceClient {
             "{}/compute/v1/projects/{project}/zones/{zone}/instances",
             self.config.compute_base_url.trim_end_matches('/')
         );
-        let resp = self
-            .base_req(bearer, Method::GET, &url)
-            .query(&[("filter", "labels.managed-by=ultra-cockpit")])
-            .send()
-            .await
-            .map_err(|_| ProviderError::Transport)?;
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            return Err(ProviderError::Unauthorized);
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let mut req = self
+                .base_req(bearer, Method::GET, &url)
+                .query(&[("filter", "labels.managed-by=ultra-cockpit")]);
+            if let Some(ref tok) = page_token {
+                req = req.query(&[("pageToken", tok.as_str())]);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                return Err(ProviderError::Unauthorized);
+            }
+            if !resp.status().is_success() {
+                return Err(ProviderError::Status {
+                    status: resp.status().as_u16(),
+                    rpc_status: None,
+                });
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|_| ProviderError::Malformed("instances list JSON"))?;
+            let Some(obj) = v.as_object() else {
+                return Err(ProviderError::Malformed("instances list not object"));
+            };
+            if let Some(items_val) = obj.get("items") {
+                let Some(arr) = items_val.as_array() else {
+                    return Err(ProviderError::Malformed("instances items not array"));
+                };
+                out.extend(arr.iter().map(parse_instance_info));
+            }
+            match obj.get("nextPageToken").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(next) => page_token = Some(next.to_string()),
+                None => return Ok(out),
+            }
         }
-        if !resp.status().is_success() {
-            return Err(ProviderError::Status {
-                status: resp.status().as_u16(),
-                rpc_status: None,
-            });
+        Err(ProviderError::Malformed("too many instance pages"))
+    }
+
+    async fn list_insert_operations(
+        &self,
+        bearer: &SecretToken,
+        project: &str,
+        zone: &str,
+        instance_name: &str,
+    ) -> Result<Vec<GceInsertOpInfo>, ProviderError> {
+        let url = format!(
+            "{}/compute/v1/projects/{project}/zones/{zone}/operations",
+            self.config.compute_base_url.trim_end_matches('/')
+        );
+        let suffix = format!("/instances/{instance_name}");
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let mut req = self
+                .base_req(bearer, Method::GET, &url)
+                .query(&[("filter", "operationType=\"insert\"")]);
+            if let Some(ref tok) = page_token {
+                req = req.query(&[("pageToken", tok.as_str())]);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                return Err(ProviderError::Unauthorized);
+            }
+            if !resp.status().is_success() {
+                return Err(ProviderError::Status {
+                    status: resp.status().as_u16(),
+                    rpc_status: None,
+                });
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|_| ProviderError::Malformed("operations list JSON"))?;
+            let Some(obj) = v.as_object() else {
+                return Err(ProviderError::Malformed("operations list not object"));
+            };
+            if let Some(items_val) = obj.get("items") {
+                let Some(arr) = items_val.as_array() else {
+                    return Err(ProviderError::Malformed("operations items not array"));
+                };
+                for item in arr {
+                    let target = item
+                        .get("targetLink")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if target.ends_with(&suffix)
+                        && let Some(name) = item.get("name").and_then(Value::as_str)
+                    {
+                        out.push(GceInsertOpInfo {
+                            name: name.to_string(),
+                            state: parse_operation_state(item),
+                        });
+                    }
+                }
+            }
+            match obj.get("nextPageToken").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(next) => page_token = Some(next.to_string()),
+                None => return Ok(out),
+            }
         }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|_| ProviderError::Malformed("instances list JSON"))?;
-        let items = v
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(parse_instance_info).collect())
-            .unwrap_or_default();
-        Ok(items)
+        Err(ProviderError::Malformed("too many operation pages"))
     }
 
     async fn gcs_object_exists(
@@ -518,6 +660,50 @@ impl GceObserver for HttpGceClient {
             });
         }
         Ok(true)
+    }
+
+    async fn gcs_download_json(
+        &self,
+        bearer: &SecretToken,
+        gs_uri: &str,
+    ) -> Result<Option<Value>, ProviderError> {
+        let (bucket, object) = parse_gs_uri(gs_uri)?;
+        let url = format!(
+            "{}/storage/v1/b/{}/o/{}?alt=media",
+            self.config.storage_base_url.trim_end_matches('/'),
+            percent_encode_object(bucket),
+            percent_encode_object(object)
+        );
+        let resp = self
+            .base_req(bearer, Method::GET, &url)
+            .send()
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(ProviderError::Unauthorized);
+        }
+        if !resp.status().is_success() {
+            return Err(ProviderError::Status {
+                status: resp.status().as_u16(),
+                rpc_status: None,
+            });
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        if body.len() > MAX_MANIFEST_BYTES {
+            return Err(ProviderError::Malformed("GCS manifest exceeds 64 KiB"));
+        }
+        let v: Value = serde_json::from_slice(&body)
+            .map_err(|_| ProviderError::Malformed("GCS manifest JSON"))?;
+        if !v.is_object() {
+            return Err(ProviderError::Malformed("GCS manifest not object"));
+        }
+        Ok(Some(v))
     }
 }
 

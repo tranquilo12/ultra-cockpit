@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ultra_contract::{GcpBillingView, GcpServiceSpendView, LiveServiceProbeView};
 use ultra_domain::MicroUsd;
 
@@ -15,6 +16,8 @@ use crate::adc::SingleFlightAdc;
 const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const METADATA_TTL: Duration = Duration::from_secs(1_800);
 const BQ_FRESH_TTL: Duration = Duration::from_secs(60);
+const SUBJECT_CACHE_TTL: Duration = Duration::from_secs(300);
+const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 
 #[derive(Debug, Clone)]
 pub struct GcpServiceMeta {
@@ -35,6 +38,7 @@ pub struct GcpHttpClient {
     table_cache: Arc<RwLock<HashMap<String, (Instant, String)>>>,
     meta_cache: Arc<RwLock<HashMap<String, (Instant, GcpServiceMeta)>>>,
     bq_cache: Arc<RwLock<HashMap<String, BqCacheEntry>>>,
+    subject_cache: Arc<RwLock<HashMap<(String, String), Instant>>>,
 }
 
 static SHARED_GCP_HTTP: OnceLock<GcpHttpClient> = OnceLock::new();
@@ -73,6 +77,7 @@ impl GcpHttpClient {
             table_cache: Arc::new(RwLock::new(HashMap::new())),
             meta_cache: Arc::new(RwLock::new(HashMap::new())),
             bq_cache: Arc::new(RwLock::new(HashMap::new())),
+            subject_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -114,18 +119,70 @@ impl GcpHttpClient {
         &self,
         project: &str,
     ) -> Result<(crate::adc::SecretToken, String), String> {
+        self.google_access_token_for("google-adc", None, None, project)
+            .await
+    }
+
+    pub async fn google_access_token_for(
+        &self,
+        credential_id: &str,
+        adc_path: Option<&str>,
+        gcloud_config: Option<&str>,
+        project: &str,
+    ) -> Result<(crate::adc::SecretToken, String), String> {
         let (tok, qp, _from_cli) = self
             .adc
             .get_google_access_token_for(
                 &self.http,
-                "google-adc",
-                None,
-                None,
+                credential_id,
+                adc_path,
+                gcloud_config,
                 GOOGLE_SCOPE,
                 project,
             )
             .await?;
         Ok((tok, qp))
+    }
+
+    /// Confirm that `token` belongs to `expected_subject_id` (lowercase hex SHA-256 of OpenID `sub`).
+    /// Cached per `(token_sha256, expected_subject_id)` for 5 minutes.
+    pub async fn verify_google_subject(
+        &self,
+        token: &crate::adc::SecretToken,
+        expected_subject_id: &str,
+    ) -> Result<(), String> {
+        let tok_hash = hex::encode(Sha256::digest(token.expose().as_bytes()));
+        let key = (tok_hash, expected_subject_id.to_string());
+        if let Ok(guard) = self.subject_cache.read()
+            && guard.get(&key).is_some_and(|exp| Instant::now() < *exp)
+        {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .get(USERINFO_URL)
+            .bearer_auth(token.expose())
+            .send()
+            .await
+            .map_err(|e| format!("userinfo identity check failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("userinfo identity check returned HTTP {}", resp.status()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("userinfo JSON decode failed: {e}"))?;
+        let Some(sub) = body.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err("userinfo response missing subject".into());
+        };
+        let actual_hash = hex::encode(Sha256::digest(sub.as_bytes()));
+        if actual_hash != expected_subject_id {
+            return Err("GCP credential subject does not match approved account".into());
+        }
+        if let Ok(mut guard) = self.subject_cache.write() {
+            guard.insert(key, Instant::now() + SUBJECT_CACHE_TTL);
+        }
+        Ok(())
     }
 
     async fn bearer_headers_for(

@@ -16,6 +16,8 @@ pub const PHASE1_GCE_MACHINE_TYPE: &str = "e2-standard-8";
 pub const PHASE1_GCE_HOURLY_COMPUTE_UUSD: i64 = 300_000;
 /// Conservative persistent-disk hourly rate per GB ($0.00025/GB/h).
 pub const PHASE1_GCE_DISK_GB_HOURLY_UUSD: i64 = 250;
+/// Minimum Phase 1 build VM lifetime (30 s, matching GCE maxRunDuration).
+pub const PHASE1_GCE_MIN_TTL_S: u64 = 30;
 /// Maximum Phase 1 build VM lifetime (60 min).
 pub const PHASE1_GCE_MAX_TTL_S: u64 = 3_600;
 /// Default teardown tail margin (5 min).
@@ -72,6 +74,48 @@ pub enum GceLeaseState {
     ReleaseConfirmed,
     Settled,
     Voided,
+}
+
+/// Durable outcome of the single `instances.insert` call for a GCE lease.
+/// Prevents `Stop All` or absence checks from settling a lease while creation
+/// can still complete on GCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GceCreateOutcome {
+    Unsent,
+    Dispatched,
+    OperationPending,
+    Succeeded,
+    Refused,
+    Ambiguous,
+}
+
+impl GceCreateOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsent => "UNSENT",
+            Self::Dispatched => "DISPATCHED",
+            Self::OperationPending => "OPERATION_PENDING",
+            Self::Succeeded => "SUCCEEDED",
+            Self::Refused => "REFUSED",
+            Self::Ambiguous => "AMBIGUOUS",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "UNSENT" => Some(Self::Unsent),
+            "DISPATCHED" => Some(Self::Dispatched),
+            "OPERATION_PENDING" => Some(Self::OperationPending),
+            "SUCCEEDED" => Some(Self::Succeeded),
+            "REFUSED" => Some(Self::Refused),
+            "AMBIGUOUS" => Some(Self::Ambiguous),
+            _ => None,
+        }
+    }
+
+    pub const fn blocks_release_confirmation(self) -> bool {
+        matches!(self, Self::Dispatched | Self::OperationPending)
+    }
 }
 
 impl GceLeaseState {
@@ -290,6 +334,9 @@ pub enum GceAdmissionBlockReason {
         ttl_s: u64,
         max_ttl_s: u64,
     },
+    DuplicateBuildDestination {
+        build_id: String,
+    },
     ApprovalMissing,
     ApprovalConsumedOrRevoked,
     ApprovalExpired {
@@ -421,7 +468,7 @@ pub fn evaluate_gce_admission(
             machine_type: spec.machine_type.clone(),
         });
     }
-    if input.ttl_s.0 == 0 || input.ttl_s.0 > PHASE1_GCE_MAX_TTL_S {
+    if input.ttl_s.0 < PHASE1_GCE_MIN_TTL_S || input.ttl_s.0 > PHASE1_GCE_MAX_TTL_S {
         reasons.push(GceAdmissionBlockReason::InvalidTtl {
             ttl_s: input.ttl_s.0,
             max_ttl_s: PHASE1_GCE_MAX_TTL_S,
@@ -454,7 +501,7 @@ pub fn evaluate_gce_admission(
             if app.consumed || app.revoked {
                 reasons.push(GceAdmissionBlockReason::ApprovalConsumedOrRevoked);
             }
-            if input.now_wall_s > app.expires_wall_s {
+            if input.now_wall_s >= app.expires_wall_s {
                 reasons.push(GceAdmissionBlockReason::ApprovalExpired {
                     expires_wall_s: app.expires_wall_s,
                 });
@@ -651,5 +698,35 @@ mod tests {
             Some(100),
             true
         ));
+    }
+
+    #[test]
+    fn min_ttl_and_exact_expiry_boundary_are_enforced_before_consumption() {
+        let mut input = healthy_input();
+        input.ttl_s = Seconds(29);
+        let d = evaluate_gce_admission(&AdmissionPolicy::default(), &input);
+        assert!(!d.allowed);
+        assert!(d.reasons.iter().any(|r| matches!(
+            r,
+            GceAdmissionBlockReason::InvalidTtl { ttl_s: 29, .. }
+        )));
+
+        let mut ok_input = healthy_input();
+        ok_input.ttl_s = Seconds(30);
+        assert!(evaluate_gce_admission(&AdmissionPolicy::default(), &ok_input).allowed);
+
+        let mut exp_input = healthy_input();
+        exp_input.now_wall_s = exp_input.approval.as_ref().unwrap().expires_wall_s;
+        let d_exp = evaluate_gce_admission(&AdmissionPolicy::default(), &exp_input);
+        assert!(!d_exp.allowed);
+        assert!(d_exp.reasons.iter().any(|r| matches!(
+            r,
+            GceAdmissionBlockReason::ApprovalExpired { .. }
+        )));
+
+        assert!(GceCreateOutcome::Dispatched.blocks_release_confirmation());
+        assert!(GceCreateOutcome::OperationPending.blocks_release_confirmation());
+        assert!(!GceCreateOutcome::Succeeded.blocks_release_confirmation());
+        assert!(!GceCreateOutcome::Ambiguous.blocks_release_confirmation());
     }
 }

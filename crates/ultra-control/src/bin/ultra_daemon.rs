@@ -262,20 +262,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             (Ok(orch_client), Ok(stop_client)) => {
                 let auth = Arc::new(ultra_control::gce_worker::ProductionGceAuth);
+                let shared = Arc::new(ultra_control::gce_worker::SharedGceState::default());
                 runtime_handles.push(tokio::spawn(
                     ultra_control::gce_worker::run_gce_orchestrator(
                         daemon.clone(),
-                        ultra_control::gce_worker::GceOrchestrator::new(orch_client, auth.clone()),
+                        ultra_control::gce_worker::GceOrchestrator::with_shared(
+                            orch_client,
+                            auth.clone(),
+                            shared.clone(),
+                        ),
                         shutdown_rx.clone(),
                     ),
                 ));
                 runtime_handles.push(tokio::spawn(
                     ultra_control::gce_worker::run_gce_stop_worker(
                         daemon.clone(),
-                        ultra_control::gce_worker::GceStopWorker::new(stop_client, auth),
+                        ultra_control::gce_worker::GceStopWorker::with_shared(
+                            stop_client,
+                            auth,
+                            shared,
+                        ),
                         shutdown_rx.clone(),
                     ),
                 ));
+                daemon.mark_gce_workers_ready();
             }
             _ => warn!("GCE worker HTTP clients failed to initialize"),
         }
@@ -292,13 +302,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut seq_rx = daemon.subscribe_seq();
                 let power_daemon = daemon.clone();
                 let mut power_shutdown = shutdown_rx.clone();
+                let gce_initial = power_daemon
+                    .gce_leases()
+                    .await
+                    .map(|rows| {
+                        rows.into_iter()
+                            .filter(|g| is_gce_power_active_state(g.state))
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let initial_count = power_daemon
                     .latest_snapshot_arc()
                     .runtime_leases
                     .iter()
                     .filter(|l| is_power_active_state(l.state))
                     .count()
-                    + power_daemon.open_gce_work_count().await.unwrap_or(0);
+                    + gce_initial;
                 if let Err(code) = monitor.sync_active_leases(initial_count) {
                     warn!(code, "initial macOS power assertion sync failed");
                 }
@@ -314,13 +333,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if res.is_err() {
                                     break;
                                 }
+                                let gce_count = power_daemon
+                                    .gce_leases()
+                                    .await
+                                    .map(|rows| {
+                                        rows.into_iter()
+                                            .filter(|g| is_gce_power_active_state(g.state))
+                                            .count()
+                                    })
+                                    .unwrap_or(0);
                                 let count = power_daemon
                                     .latest_snapshot_arc()
                                     .runtime_leases
                                     .iter()
                                     .filter(|l| is_power_active_state(l.state))
                                     .count()
-                                    + power_daemon.open_gce_work_count().await.unwrap_or(0);
+                                    + gce_count;
                                 if let Err(code) = monitor.sync_active_leases(count) {
                                     warn!(code, "macOS power assertion sync failed");
                                 }

@@ -311,6 +311,8 @@ pub struct DaemonHandle {
     stop_notify: Arc<Notify>,
     orchestrator_notify: Arc<Notify>,
     gce_notify: Arc<Notify>,
+    gce_stop_notify: Arc<Notify>,
+    gce_workers_ready: Arc<AtomicBool>,
     attach_proxies: AttachProxyRegistry,
     /// The same sessions, without keeping them alive. A proxy session holds this.
     proxy_revoker: WeakProxyRegistry,
@@ -398,7 +400,7 @@ fn open_work(writer: &LedgerWriter) -> Result<usize, StoreError> {
             .filter(|effect| effect.reappeared)
             .map(|effect| effect.lease_id),
     );
-    let gce_open = writer.open_gce_work_count().unwrap_or(0);
+    let gce_open = writer.open_gce_work_count()?;
     Ok(open.len() + gce_open)
 }
 
@@ -1012,6 +1014,8 @@ impl DaemonHandle {
             stop_notify: Arc::new(Notify::new()),
             orchestrator_notify: Arc::new(Notify::new()),
             gce_notify: Arc::new(Notify::new()),
+            gce_stop_notify: Arc::new(Notify::new()),
+            gce_workers_ready: Arc::new(AtomicBool::new(false)),
             proxy_revoker: attach_proxies.downgrade(),
             attach_proxies,
             observation_locks: Arc::default(),
@@ -1049,6 +1053,18 @@ impl DaemonHandle {
 
     pub fn gce_notifier(&self) -> Arc<Notify> {
         self.gce_notify.clone()
+    }
+
+    pub fn gce_stop_notifier(&self) -> Arc<Notify> {
+        self.gce_stop_notify.clone()
+    }
+
+    pub fn mark_gce_workers_ready(&self) {
+        self.gce_workers_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn gce_workers_ready(&self) -> bool {
+        self.gce_workers_ready.load(Ordering::SeqCst)
     }
 
     pub fn wake_state(&self) -> WakeState {
@@ -1295,6 +1311,7 @@ impl DaemonHandle {
             })
             .await?;
         self.gce_notify.notify_one();
+        self.gce_stop_notify.notify_one();
         Ok(out)
     }
 
@@ -1321,7 +1338,7 @@ impl DaemonHandle {
             self.revoke_lease_proxies(lease_id);
         }
         self.note_new_stop(&record.affected);
-        self.gce_notify.notify_one();
+        self.gce_stop_notify.notify_one();
         self.settlement_notify.notify_one();
     }
 
@@ -1400,7 +1417,11 @@ impl DaemonHandle {
         };
         let (ok, payload) = match result {
             Ok(payload) => (
-                !matches!(payload, PublicIpcPayload::RuntimeRejected { .. }),
+                !matches!(
+                    payload,
+                    PublicIpcPayload::RuntimeRejected { .. }
+                        | PublicIpcPayload::GceBuildRejected { .. }
+                ),
                 payload,
             ),
             Err(error) => (
@@ -1751,9 +1772,6 @@ impl DaemonHandle {
                 Ok(PublicIpcPayload::GceApprovalIssued(summary))
             }
             R::RequestGceBuild(req) => {
-                if self.admissions_closed() {
-                    return Err(V4Error::new("shutting_down", SHUTTING_DOWN));
-                }
                 let policy = self.policy;
                 let now = self.now();
                 let store_req = ultra_store::GceAdmissionRequest {
@@ -1766,8 +1784,20 @@ impl DaemonHandle {
                     wall_s: now.wall_s,
                     monotonic_ns: now.monotonic_ns,
                 };
+                let closed = self.admissions_closed.clone();
+                let gce_ready = self.gce_workers_ready.clone();
                 let outcome = self
-                    .ledger(move |w| w.admit_gce_lease(&policy, &store_req))
+                    .ledger(move |w| {
+                        if closed.load(Ordering::SeqCst) {
+                            return Err(StoreError::Domain(SHUTTING_DOWN.into()));
+                        }
+                        if !gce_ready.load(Ordering::SeqCst) {
+                            return Err(StoreError::Domain(
+                                "GCE workers are unavailable; admission refused".into(),
+                            ));
+                        }
+                        w.admit_gce_lease(&policy, &store_req)
+                    })
                     .await?;
                 Ok(match outcome.lease_id {
                     Some(lease_id) => {
@@ -1783,23 +1813,17 @@ impl DaemonHandle {
                 })
             }
             R::StopGceBuilds { lease_ids, reason } => {
-                let now = self.now().wall_s;
-                let (affected, outbox_ids) = self
-                    .ledger_urgent(move |w| w.record_gce_stop_targets(&lease_ids, &reason, now))
-                    .await?;
-                self.gce_notify.notify_one();
-                Ok(PublicIpcPayload::StopAccepted {
-                    outcome: if !outbox_ids.is_empty() {
-                        KillOutcome::StopRequested
-                    } else {
-                        KillOutcome::Settled
-                    },
-                    affected_lease_ids: affected,
-                    outbox_ids,
-                })
+                if lease_ids.is_empty() || !lease_ids.iter().all(|id| id.starts_with("gce-")) {
+                    return Err(V4Error::new(
+                        "rejected",
+                        "StopGceBuilds only accepts non-empty GCE lease IDs.",
+                    ));
+                }
+                self.stop_v4(key, lease_ids, reason, false).await
             }
             R::GetGceStatus => {
-                let status = self.ledger_read(|w| w.gce_status_view()).await?;
+                let now = self.now().wall_s;
+                let status = self.ledger_read(move |w| w.gce_status_view(now)).await?;
                 Ok(PublicIpcPayload::GceStatus(status))
             }
         }

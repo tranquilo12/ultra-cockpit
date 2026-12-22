@@ -274,27 +274,45 @@ pub fn read_snapshot_with_in_memory_telemetry(
         }
     }
 
-    // Per-account local GCP spend totals.
+    // Per-account local GCP spend totals using the same UTC monthly & trailing-hour windows as GCE admission.
     let mut local_gcp_by_profile: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
+        let month_start = crate::gce::utc_month_start_wall_s(now_wall_s);
+        let hour_start = now_wall_s.saturating_sub(3_600);
         let sql = if has_accounts_table {
             "SELECT
                 profile_id,
-                COALESCE(SUM(CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0),
+                COALESCE(SUM(CASE
+                    WHEN state='RESERVED' THEN reserved_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2 THEN settled_uusd
+                    ELSE 0
+                END), 0),
                 COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN created_wall_s >= ?1 THEN (CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END) ELSE 0 END), 0)
+                COALESCE(SUM(CASE
+                    WHEN state='RESERVED' THEN reserved_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?1 THEN settled_uusd
+                    ELSE 0
+                END), 0)
              FROM gcp_spend_ledger WHERE state <> 'CANCELLED'
              GROUP BY profile_id"
         } else {
             "SELECT
                 'per',
-                COALESCE(SUM(CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END), 0),
+                COALESCE(SUM(CASE
+                    WHEN state='RESERVED' THEN reserved_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?2 THEN settled_uusd
+                    ELSE 0
+                END), 0),
                 COALESCE(SUM(CASE WHEN state='RESERVED' THEN reserved_uusd ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN created_wall_s >= ?1 THEN (CASE WHEN state='SETTLED' THEN settled_uusd ELSE reserved_uusd END) ELSE 0 END), 0)
+                COALESCE(SUM(CASE
+                    WHEN state='RESERVED' THEN reserved_uusd
+                    WHEN state='SETTLED' AND COALESCE(settled_wall_s, created_wall_s) >= ?1 THEN settled_uusd
+                    ELSE 0
+                END), 0)
              FROM gcp_spend_ledger WHERE state <> 'CANCELLED'"
         };
         let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map([now_wall_s.saturating_sub(3_600)], |r| {
+        let rows = stmt.query_map([hour_start, month_start], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,

@@ -236,13 +236,22 @@ struct RuntimesStopView: View {
                             drift.added.isEmpty ? nil : "New: \(drift.added.joined(separator: ", "))",
                             drift.removed.isEmpty ? nil : "Gone: \(drift.removed.joined(separator: ", "))",
                         ].compactMap { $0 }.joined(separator: "\n"))
+                } else if store.daemonConnected && store.gceStatus == nil {
+                    CCAlert(
+                        title: "GCE status unavailable",
+                        message: "Refresh GCE status before confirming Stop All.")
                 }
                 HStack {
                     Spacer()
                     Button("Cancel") { self.frozen = nil }
                         .buttonStyle(CCButtonStyle())
                         .keyboardShortcut(.cancelAction)
-                    if !drift.isEmpty {
+                    if store.daemonConnected && store.gceStatus == nil {
+                        Button("Refresh GCE") {
+                            Task { _ = await store.refreshGceStatus() }
+                        }
+                        .buttonStyle(CCButtonStyle(role: .focal))
+                    } else if !drift.isEmpty {
                         Button("Review again") {
                             self.frozen = SafetyEngine.freezeStopAll(live, gceLeases: liveGce)
                         }
@@ -255,7 +264,7 @@ struct RuntimesStopView: View {
                         self.frozen = nil
                     }
                     .buttonStyle(CCButtonStyle(role: .destructive))
-                    .disabled(!drift.isEmpty)
+                    .disabled(!drift.isEmpty || (store.daemonConnected && store.gceStatus == nil))
                 }
             }
             .padding(20)

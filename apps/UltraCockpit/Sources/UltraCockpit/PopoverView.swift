@@ -251,13 +251,21 @@ struct PopoverView: View {
                     Text("The open runtimes changed. Review them again.")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HudInk.warning(colorScheme))
+                } else if store.daemonConnected && store.gceStatus == nil {
+                    Text("GCE status unavailable — refresh before Stop All.")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HudInk.warning(colorScheme))
                 }
                 HStack(spacing: 6) {
                     Spacer()
                     HairlineButton(title: "Cancel", help: "Send no stop") {
                         frozenStopAll = nil
                     }
-                    if drift.isEmpty {
+                    if store.daemonConnected && store.gceStatus == nil {
+                        HairlineButton(title: "Refresh GCE", help: "Fetch live GCE status") {
+                            Task { _ = await store.refreshGceStatus() }
+                        }
+                    } else if drift.isEmpty {
                         HairlineButton(
                             title: "Stop \(frozen.leaseIds.count)",
                             tint: HudInk.critical(colorScheme),

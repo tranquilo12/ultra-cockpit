@@ -26,11 +26,12 @@ pub use admission::{
 pub use allowance::{OwnerBudget, UltraPlanSpec, verified_rev21_plan};
 pub use gce::{
     GceAdmissionBlockReason, GceAdmissionDecision, GceAdmissionInput, GceApprovalBinding,
-    GceBuildSpec, GceLeaseState, GceProvisioningModel, PHASE1_GCE_DEFAULT_TAIL_S,
-    PHASE1_GCE_DISK_GB_HOURLY_UUSD, PHASE1_GCE_HOURLY_COMPUTE_UUSD, PHASE1_GCE_MACHINE_TYPE,
-    PHASE1_GCE_MAX_CONCURRENT, PHASE1_GCE_MAX_DISK_GB, PHASE1_GCE_MAX_TTL_S,
-    PHASE1_GCE_MIN_DISK_GB, can_gce_transition_to_voided, can_gce_transition_with_latch,
-    checked_gce_hourly_rate_uusd, checked_gce_reserved_uusd, evaluate_gce_admission,
+    GceBuildSpec, GceCreateOutcome, GceLeaseState, GceProvisioningModel,
+    PHASE1_GCE_DEFAULT_TAIL_S, PHASE1_GCE_DISK_GB_HOURLY_UUSD, PHASE1_GCE_HOURLY_COMPUTE_UUSD,
+    PHASE1_GCE_MACHINE_TYPE, PHASE1_GCE_MAX_CONCURRENT, PHASE1_GCE_MAX_DISK_GB,
+    PHASE1_GCE_MAX_TTL_S, PHASE1_GCE_MIN_DISK_GB, PHASE1_GCE_MIN_TTL_S,
+    can_gce_transition_to_voided, can_gce_transition_with_latch, checked_gce_hourly_rate_uusd,
+    checked_gce_reserved_uusd, evaluate_gce_admission,
 };
 pub use hardware::{CatalogError, HardwareCatalogEntry, HardwareSpecKey};
 pub use lease::{

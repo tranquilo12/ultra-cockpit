@@ -260,7 +260,7 @@ final class ControlPlaneTests: XCTestCase {
 
         state.ingest(snapshot(leases: [
             lease("lease-new", state: .stopRequested, stopRequested: now),
-        ]))
+        ]), gceLeases: [])
         XCTAssertNil(state.message)
     }
 
@@ -321,6 +321,34 @@ final class ControlPlaneTests: XCTestCase {
         let drift = SafetyEngine.stopAllDrift(frozen, snap, gceLeases: gceChanged)
         XCTAssertEqual(drift.added, ["gce-new"])
         XCTAssertEqual(drift.removed, ["gce-unk"])
+    }
+
+    func testStopAlertStatePreservesFailedStopAllWhenGceUnavailableOrUncovered() {
+        func gce(_ id: String, state: GceLeaseState, stopAt: Int64? = nil) -> GceLeaseView {
+            GceLeaseView(
+                lease_id: id, profile_id: "per", owner_id: "RedOrca", build_id: "b-\(id)",
+                instance_name: "inst-\(id)", project_id: "my-ai-searcher-1681174227601",
+                zone: "us-central1-a", machine_type: "e2-standard-8", disk_size_gb: 60,
+                state: state, sleep_policy: .stopOnSleep, hourly_rate_uusd: 315_000,
+                reserved_uusd: 341_250, ttl_s: 3_600, tail_s: 300, created_wall_s: now,
+                stop_requested_wall_s: stopAt,
+                output_manifest_uri: "gs://my-bucket/redorca/builds/b-\(id)/manifest.json"
+            )
+        }
+        var state = StopAlertState()
+        state.recordFailure(leaseIds: ["gce-1"], stopsAll: true, message: "Stop All refused")
+
+        // Empty Colab snapshot with unavailable GCE status (nil) must KEEP alert alive.
+        state.ingest(snapshot(), gceLeases: nil)
+        XCTAssertEqual(state.message, "Stop All refused")
+
+        // Uncovered GCE lease must KEEP alert alive.
+        state.ingest(snapshot(), gceLeases: [gce("gce-1", state: .running)])
+        XCTAssertEqual(state.message, "Stop All refused")
+
+        // Covered GCE lease clears the alert.
+        state.ingest(snapshot(), gceLeases: [gce("gce-1", state: .stopRequested, stopAt: now)])
+        XCTAssertNil(state.message)
     }
 
     func testConnectionsEndWithTheirLease() {

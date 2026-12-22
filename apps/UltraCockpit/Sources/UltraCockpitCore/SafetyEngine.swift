@@ -954,20 +954,33 @@ public struct StopAlertState: Equatable, Sendable {
     }
 
     /// Take the conditions of a current snapshot. A failed stop ends when each of its leases is
-    /// gone or has a recorded stop. A failed Stop All ends only when that holds for every lease,
-    /// also for one that started later.
-    public mutating func ingest(_ snapshot: CockpitSnapshot) {
+    /// gone or has a recorded stop. A failed Stop All ends only when that holds for every Colab
+    /// and GCE lease (and stays alive while `gceLeases` is unavailable / `nil`).
+    public mutating func ingest(
+        _ snapshot: CockpitSnapshot,
+        gceLeases: [GceLeaseView]? = nil
+    ) {
         conditions = SafetyEngine.stopAlertConditions(snapshot)
-        func covered(_ lease: RuntimeLeaseV4View) -> Bool {
+        func coveredColab(_ lease: RuntimeLeaseV4View) -> Bool {
+            lease.state.isTerminal || lease.stop_requested_wall_s != nil
+                || lease.release_confirmed_wall_s != nil
+        }
+        func coveredGce(_ lease: GceLeaseView) -> Bool {
             lease.state.isTerminal || lease.stop_requested_wall_s != nil
                 || lease.release_confirmed_wall_s != nil
         }
         failures.removeAll { failed in
             if failed.stopsAll {
-                return snapshot.runtimeLeases.allSatisfy(covered)
+                guard let gceLeases else { return false }
+                return snapshot.runtimeLeases.allSatisfy(coveredColab)
+                    && gceLeases.allSatisfy(coveredGce)
             }
             return failed.leaseIds.allSatisfy { id in
-                snapshot.runtimeLeases.first { $0.lease_id == id }.map(covered) ?? true
+                if id.hasPrefix("gce-") {
+                    guard let gceLeases else { return false }
+                    return gceLeases.first { $0.lease_id == id }.map(coveredGce) ?? true
+                }
+                return snapshot.runtimeLeases.first { $0.lease_id == id }.map(coveredColab) ?? true
             }
         }
         // A condition that ends and then returns must show again.

@@ -278,7 +278,7 @@ impl StopArgs {
         } = self;
         let ids = if all { &confirm_ids } else { &lease_ids };
         if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
-            return Err("A lease ID is empty. Copy the IDs from `ultra status`.".into());
+            return Err("A lease ID is empty. Copy IDs from `ultra status` and `ultra gce status`.".into());
         }
         Ok(if all {
             PublicIpcRequest::StopAllConfirmed {
@@ -992,7 +992,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     PublicIpcResponse {
-                        ok: true,
                         payload: PublicIpcPayload::GceBuildRejected { decision },
                         ..
                     } => {

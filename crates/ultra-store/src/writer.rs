@@ -1667,9 +1667,12 @@ impl LedgerWriter {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let unresolved: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM leases
-             WHERE state IN ('UNKNOWN','STOP_REQUESTED')
-                OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED'))",
+            "SELECT
+                (SELECT COUNT(*) FROM leases
+                  WHERE state IN ('UNKNOWN','STOP_REQUESTED')
+                     OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')))
+              + (SELECT COUNT(*) FROM gce_leases
+                  WHERE state IN ('UNKNOWN','STOP_REQUESTED'))",
             [],
             |r| r.get(0),
         )?;
@@ -1678,6 +1681,12 @@ impl LedgerWriter {
                 "cannot clear reconciliation while {unresolved} lease(s) remain UNKNOWN, STOP_REQUESTED or quarantined"
             )));
         }
+        tx.execute(
+            "UPDATE gce_reconciliation_holds
+                SET cleared_wall_s = ?1, cleared_note = ?2
+              WHERE cleared_wall_s IS NULL",
+            params![wall_s, note],
+        )?;
         tx.execute(
             "UPDATE ledger_state SET reconciliation_pending = 0 WHERE id = 1",
             [],

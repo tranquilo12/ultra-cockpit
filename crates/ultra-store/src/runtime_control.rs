@@ -3950,10 +3950,11 @@ impl LedgerWriter {
             .cloned()
             .collect();
         if !gce_targets.is_empty() {
-            let (gce_aff, gce_out) =
+            let (gce_aff, gce_out, gce_voided) =
                 crate::gce::stop_gce_leases_in_tx(&tx, &gce_targets, reason, wall_s)?;
             record.affected.extend(gce_aff);
             record.outbox_ids.extend(gce_out);
+            record.voided.extend(gce_voided);
         }
         for lease in open.iter().filter(|l| targets.contains(&l.lease_id)) {
             // The provider already confirmed the release of these.
@@ -4236,12 +4237,15 @@ impl LedgerWriter {
         };
         stamp_removal_in(&tx, lease_id)?;
         // Keep the hold while another lease still needs a person or a provider answer. A
-        // quarantined lease that can settle needs neither.
+        // quarantined lease that can settle needs neither. Independent GCE holds also keep
+        // the global flag latched.
         let unresolved: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM leases
              WHERE state IN ('UNKNOWN','STOP_REQUESTED')
                 OR (quarantined = 1 AND state NOT IN ('RELEASED','VOIDED')
-                    AND NOT (state = 'SETTLING' AND verified_subject_id IS NOT NULL)))",
+                    AND NOT (state = 'SETTLING' AND verified_subject_id IS NOT NULL)))
+             OR EXISTS(SELECT 1 FROM gce_reconciliation_holds WHERE cleared_wall_s IS NULL)
+             OR EXISTS(SELECT 1 FROM gce_leases WHERE state IN ('UNKNOWN', 'STOP_REQUESTED'))",
             [],
             |r| r.get(0),
         )?;

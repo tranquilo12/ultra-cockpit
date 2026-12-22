@@ -3,21 +3,67 @@
 --   - Single-transition guard on gcp_spend_ledger (prevents double-count / post-settlement edits)
 --   - Separate STRICT tables: gce_approvals, gce_leases, gce_outbox
 
--- Populated-DB transfer (no-op on empty fresh DBs, where migrations.rs seeds all 14 owners).
+-- Populated-DB transfer: abort migration cleanly if owner_budgets is populated and RedOrca
+-- is absent, yet either donor is missing, either donor lacks $1.50 uncommitted balance
+-- (limit - used - open reserved), or total gcp_limit_uusd would change.
+CREATE TEMP TABLE _mig0008_pre (
+    populated INTEGER NOT NULL,
+    total_before INTEGER NOT NULL,
+    donors_ok INTEGER NOT NULL
+);
+
+INSERT INTO _mig0008_pre (populated, total_before, donors_ok)
+SELECT
+    CASE
+        WHEN EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id IN ('mag-collector', 'interior-architect'))
+         AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca')
+        THEN 1 ELSE 0
+    END,
+    COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0),
+    CASE
+        WHEN (
+            SELECT COUNT(*) FROM owner_budgets b
+             WHERE b.owner_id IN ('mag-collector', 'interior-architect')
+               AND (
+                   b.gcp_limit_uusd
+                   - b.gcp_used_uusd
+                   - COALESCE((
+                       SELECT SUM(s.reserved_uusd)
+                         FROM gcp_spend_ledger s
+                        WHERE s.owner_id = b.owner_id AND s.state = 'RESERVED'
+                   ), 0)
+               ) >= 1500000
+        ) = 2
+        THEN 1 ELSE 0
+    END;
+
+CREATE TEMP TABLE _mig0008_guard (
+    ok INTEGER NOT NULL CHECK(ok = 1)
+);
+
+INSERT INTO _mig0008_guard (ok)
+SELECT CASE WHEN populated = 0 OR donors_ok = 1 THEN 1 ELSE 0 END FROM _mig0008_pre;
+
 UPDATE owner_budgets
    SET gcp_limit_uusd = gcp_limit_uusd - 1500000
  WHERE owner_id IN ('mag-collector', 'interior-architect')
-   AND EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'mag-collector')
-   AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca')
-   AND gcp_limit_uusd >= 1500000;
+   AND (SELECT populated FROM _mig0008_pre) = 1;
 
 INSERT INTO owner_budgets (
     owner_id, colab_limit_mcu, colab_used_mcu, gcp_limit_uusd, gcp_used_uusd,
     flow_video_limit, flow_video_used, flow_music_limit, flow_music_used
 )
 SELECT 'RedOrca', 0, 0, 3000000, 0, 0, 0, 0, 0
- WHERE EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'mag-collector')
-   AND NOT EXISTS (SELECT 1 FROM owner_budgets WHERE owner_id = 'RedOrca');
+ WHERE (SELECT populated FROM _mig0008_pre) = 1;
+
+INSERT INTO _mig0008_guard (ok)
+SELECT CASE
+    WHEN populated = 0 OR COALESCE((SELECT SUM(gcp_limit_uusd) FROM owner_budgets), 0) = total_before
+    THEN 1 ELSE 0
+END FROM _mig0008_pre;
+
+DROP TABLE _mig0008_guard;
+DROP TABLE _mig0008_pre;
 
 -- Single-transition guard on gcp_spend_ledger: RESERVED -> SETTLED | CANCELLED exactly once.
 CREATE TRIGGER gcp_spend_ledger_update_guard
@@ -96,7 +142,7 @@ CREATE TABLE gce_leases (
     owner_id TEXT NOT NULL REFERENCES owner_budgets(owner_id),
     approval_id TEXT NOT NULL REFERENCES gce_approvals(approval_id),
     spend_entry_id INTEGER NOT NULL REFERENCES gcp_spend_ledger(entry_id),
-    build_id TEXT NOT NULL,
+    build_id TEXT NOT NULL UNIQUE,
     request_uuid TEXT NOT NULL UNIQUE,
     instance_name TEXT NOT NULL UNIQUE,
     numeric_instance_id TEXT,
@@ -133,8 +179,20 @@ CREATE TABLE gce_leases (
     create_operation_name TEXT,
     create_sent INTEGER NOT NULL DEFAULT 0 CHECK(create_sent IN (0, 1)),
     create_refused INTEGER NOT NULL DEFAULT 0 CHECK(create_refused IN (0, 1)),
-    output_manifest_uri TEXT NOT NULL,
-    last_error TEXT
+    create_outcome TEXT NOT NULL DEFAULT 'UNSENT' CHECK(create_outcome IN (
+        'UNSENT',
+        'DISPATCHED',
+        'OPERATION_PENDING',
+        'SUCCEEDED',
+        'REFUSED',
+        'AMBIGUOUS'
+    )),
+    last_create_attempt_wall_s INTEGER,
+    absence_checks INTEGER NOT NULL DEFAULT 0 CHECK(absence_checks >= 0),
+    first_absence_wall_s INTEGER,
+    output_manifest_uri TEXT NOT NULL UNIQUE,
+    last_error TEXT,
+    CHECK(NOT (state = 'RESERVED' AND create_sent = 1))
 ) STRICT;
 
 CREATE TRIGGER gce_leases_no_delete
@@ -155,7 +213,24 @@ BEGIN
             THEN RAISE(ABORT, 'stopped gce lease cannot restart')
         WHEN NEW.state = 'VOIDED' AND OLD.create_sent = 1 AND NEW.create_refused = 0
             THEN RAISE(ABORT, 'sent gce create cannot be voided without proven refusal')
+        WHEN NEW.state = 'RELEASE_CONFIRMED' AND NEW.create_outcome IN ('DISPATCHED', 'OPERATION_PENDING')
+            THEN RAISE(ABORT, 'cannot confirm GCE release while create is dispatched or pending')
     END;
+END;
+
+CREATE TABLE gce_reconciliation_holds (
+    hold_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lease_id TEXT NOT NULL REFERENCES gce_leases(lease_id),
+    reason TEXT NOT NULL,
+    created_wall_s INTEGER NOT NULL CHECK(created_wall_s >= 0),
+    cleared_wall_s INTEGER,
+    cleared_note TEXT
+) STRICT;
+
+CREATE TRIGGER gce_reconciliation_holds_no_delete
+BEFORE DELETE ON gce_reconciliation_holds
+BEGIN
+    SELECT RAISE(ABORT, 'DELETE forbidden on gce_reconciliation_holds');
 END;
 
 CREATE TABLE gce_outbox (

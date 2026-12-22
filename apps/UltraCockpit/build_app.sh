@@ -285,10 +285,10 @@ backup_ledger() {
 # A rollback would drop the work that the live ledger still holds: leases that are not released,
 # and since schema v6 also the deletes of runtimes that appeared again after their release.
 assert_no_open_leases() {
-  local v6_tables gce_tables count query
-  [[ -f "$DB_PATH" ]] || return 0
+  local db="${1:-$DB_PATH}" v6_tables gce_tables count query
+  [[ -f "$db" ]] || return 0
   query="SELECT (SELECT COUNT(*) FROM leases WHERE state NOT IN ('RELEASED','VOIDED'))"
-  v6_tables="$(sql -cmd '.timeout 5000' "$DB_PATH" \
+  v6_tables="$(sql -cmd '.timeout 5000' "$db" \
     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('runtimes','effect_outbox');")" ||
     die "cannot read the ledger schema; rollback refused"
   if [[ "$v6_tables" == "2" ]]; then
@@ -299,19 +299,19 @@ assert_no_open_leases() {
                   AND effect_kind IN ('STOP_RUNTIME','EMERGENCY_KILL','UNASSIGN_RUNTIME'))
              + (SELECT COUNT(*) FROM runtimes WHERE state = 'STOPPING')"
   fi
-  gce_tables="$(sql -cmd '.timeout 5000' "$DB_PATH" \
+  gce_tables="$(sql -cmd '.timeout 5000' "$db" \
     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('gce_leases','gce_outbox');")" ||
     die "cannot read the GCE schema; rollback refused"
   if [[ "$gce_tables" == "2" ]]; then
     query+=" + (SELECT COUNT(*) FROM gce_leases WHERE state NOT IN ('SETTLED','VOIDED'))
              + (SELECT COUNT(*) FROM gce_outbox
                 WHERE status IN ('PENDING','DISPATCHED','FAILED')
-                  AND effect_kind = 'DELETE_INSTANCE')"
+                  AND effect_kind IN ('CREATE_INSTANCE','DELETE_INSTANCE'))"
   fi
-  count="$(sql -cmd '.timeout 5000' "$DB_PATH" "$query;")" ||
+  count="$(sql -cmd '.timeout 5000' "$db" "$query;")" ||
     die "cannot read the lease table; rollback refused"
   [[ "$count" == "0" ]] ||
-    die "rollback refused: $count lease(s), delete(s) or runtime(s) are still open"
+    die "rollback refused: $count lease(s), intent(s) or runtime(s) are still open in $db"
 }
 
 # --- Cleanup -----------------------------------------------------------------
@@ -374,7 +374,8 @@ rollback() {
     [[ "$ledger_kind" == "production" ]] ||
       die "rollback refused: the backup is not a production ledger: $RESTORE_BACKUP"
   fi
-  assert_no_open_leases
+  assert_no_open_leases "$DB_PATH"
+  assert_no_open_leases "$RESTORE_BACKUP"
 
   AGENTS_STOPPED=1
   stop_agents
@@ -384,7 +385,8 @@ rollback() {
   lockf -s -t 5 9 || die "another process holds the ledger lock"
   assert_ledger_closed
   # A lease can arrive between the first check and the stop.
-  assert_no_open_leases
+  assert_no_open_leases "$DB_PATH"
+  assert_no_open_leases "$RESTORE_BACKUP"
 
   if [[ -f "$DB_PATH" ]]; then
     safety="$STATE_DIR/backups/pre-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -518,12 +520,6 @@ fi
 PREVIOUS_RELEASE="$(readlink "$STATE_DIR/current" 2>/dev/null || true)"
 BACKUP_DIR="$STATE_DIR/backups/$RELEASE_ID"
 (umask 077 && mkdir -p "$BACKUP_DIR")
-if [[ -f "$DB_PATH" ]]; then
-  backup_ledger "$BACKUP_DIR"
-  if [[ -n "$PREVIOUS_RELEASE" ]]; then
-    echo "[backup] Rollback command: $0 --rollback ${PREVIOUS_RELEASE##*/} --restore-backup $BACKUP_DIR/cockpit.db"
-  fi
-fi
 # The first versioned install has no earlier release, so keep the installed plists too.
 for label in "$DAEMON_LABEL" "$MENUBAR_LABEL"; do
   if [[ -f "$LAUNCH_AGENTS_DIR/$label.plist" ]]; then
@@ -534,6 +530,12 @@ done
 AGENTS_STOPPED=1
 stop_agents
 assert_ledger_closed
+if [[ -f "$DB_PATH" ]]; then
+  backup_ledger "$BACKUP_DIR"
+  if [[ -n "$PREVIOUS_RELEASE" ]]; then
+    echo "[backup] Rollback command: $0 --rollback ${PREVIOUS_RELEASE##*/} --restore-backup $BACKUP_DIR/cockpit.db"
+  fi
+fi
 activate_release "$STATE_DIR" "$RELEASE_ID"
 start_agents
 AGENTS_STOPPED=0

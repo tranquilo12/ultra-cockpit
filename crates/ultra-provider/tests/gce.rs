@@ -22,6 +22,8 @@ struct MockState {
     op_error: bool,
     instance_present: bool,
     gcs_present: bool,
+    paginated_instances: bool,
+    malformed_items: bool,
 }
 
 async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
@@ -52,17 +54,36 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
                     }
                 },
             )
-            .get(|State(st): State<Arc<Mutex<MockState>>>| async move {
-                let s = st.lock().unwrap();
-                if s.instance_present {
-                    (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"name":"uc-iso-1","id":"999","status":"RUNNING"}]})),
-                    )
-                } else {
-                    (StatusCode::OK, Json(json!({"items":[]})))
-                }
-            }),
+            .get(
+                |State(st): State<Arc<Mutex<MockState>>>,
+                 Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let s = st.lock().unwrap();
+                    if s.malformed_items {
+                        return (StatusCode::OK, Json(json!({"items":"not-an-array"})));
+                    }
+                    if s.paginated_instances {
+                        return if q.get("pageToken").map(String::as_str) == Some("p2") {
+                            (
+                                StatusCode::OK,
+                                Json(json!({"items":[{"name":"uc-iso-page2","id":"222","status":"RUNNING","labels":{"managed-by":"ultra-cockpit","ultra-lease-id":"gce-1","build-id":"b1"}}]})),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({"items":[{"name":"uc-iso-page1","id":"111","status":"RUNNING"}],"nextPageToken":"p2"})),
+                            )
+                        };
+                    }
+                    if s.instance_present {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"items":[{"name":"uc-iso-1","id":"999","status":"RUNNING","labels":{"managed-by":"ultra-cockpit","ultra-lease-id":"gce-1","build-id":"b1"}}]})),
+                        )
+                    } else {
+                        (StatusCode::OK, Json(json!({"items":[]})))
+                    }
+                },
+            ),
         )
         .route(
             "/compute/v1/projects/{project}/zones/{zone}/instances/{name}",
@@ -72,7 +93,7 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
                     if s.instance_present {
                         (
                             StatusCode::OK,
-                            Json(json!({"name":name,"id":"999","status":"RUNNING"})),
+                            Json(json!({"name":name,"id":"999","status":"RUNNING","labels":{"managed-by":"ultra-cockpit","ultra-lease-id":"gce-1","build-id":"b1"}})),
                         )
                     } else {
                         (StatusCode::NOT_FOUND, Json(json!({})))
@@ -93,6 +114,18 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
             ),
         )
         .route(
+            "/compute/v1/projects/{project}/zones/{zone}/operations",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"items":[
+                        {"name":"op-other","status":"DONE","targetLink":".../instances/other"},
+                        {"name":"op-match","status":"RUNNING","targetLink":"https://compute.googleapis.com/compute/v1/projects/p/zones/z/instances/uc-iso-1"}
+                    ]})),
+                )
+            }),
+        )
+        .route(
             "/compute/v1/projects/{project}/zones/{zone}/operations/{op}",
             get(|State(st): State<Arc<Mutex<MockState>>>| async move {
                 let s = st.lock().unwrap();
@@ -108,14 +141,20 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
         )
         .route(
             "/storage/v1/b/{bucket}/o/{object}",
-            get(|State(st): State<Arc<Mutex<MockState>>>| async move {
-                let s = st.lock().unwrap();
-                if s.gcs_present {
-                    (StatusCode::OK, Json(json!({"name":"manifest.json"})))
-                } else {
-                    (StatusCode::NOT_FOUND, Json(json!({})))
-                }
-            }),
+            get(
+                |State(st): State<Arc<Mutex<MockState>>>,
+                 Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let s = st.lock().unwrap();
+                    if !s.gcs_present {
+                        return (StatusCode::NOT_FOUND, Json(json!({})));
+                    }
+                    if q.get("alt").map(String::as_str) == Some("media") {
+                        (StatusCode::OK, Json(json!({"status":"SUCCEEDED","build_id":"b1"})))
+                    } else {
+                        (StatusCode::OK, Json(json!({"name":"manifest.json"})))
+                    }
+                },
+            ),
         )
         .with_state(state);
 
@@ -129,6 +168,7 @@ async fn start_mock(state: Arc<Mutex<MockState>>) -> String {
 
 fn sample_req(script: &[u8], sha: &str) -> GceInsertRequest {
     GceInsertRequest {
+        lease_id: "gce-1".into(),
         request_uuid: "11111111-1111-4111-8111-111111111111".into(),
         instance_name: "uc-iso-1".into(),
         build_id: "b1".into(),
@@ -156,7 +196,7 @@ fn sample_req(script: &[u8], sha: &str) -> GceInsertRequest {
 }
 
 #[tokio::test]
-async fn gce_client_enforces_standard_ttl_sha_and_handles_outcomes() {
+async fn gce_client_enforces_standard_machine_ttl_sha_pagination_and_ownership() {
     let state = Arc::new(Mutex::new(MockState::default()));
     let base = start_mock(state.clone()).await;
     let client = HttpGceClient::new(GceEndpointConfig {
@@ -169,12 +209,15 @@ async fn gce_client_enforces_standard_ttl_sha_and_handles_outcomes() {
     let script = b"#!/usr/bin/env bash\necho hi\n";
     let sha = hex::encode(Sha256::digest(script));
 
-    // Pre-flight SHA mismatch sends ZERO HTTP requests.
+    // Pre-flight SHA mismatch and non-e2-standard-8 send ZERO HTTP requests.
     let bad = sample_req(script, &"0".repeat(64));
     assert!(client.insert_instance(&tok, &bad).await.is_err());
+    let mut bad_mt = sample_req(script, &sha);
+    bad_mt.spec.machine_type = "n2-standard-16".into();
+    assert!(client.insert_instance(&tok, &bad_mt).await.is_err());
     assert!(state.lock().unwrap().inserts.is_empty());
 
-    // Valid Standard insert carries maxRunDuration.seconds string, DELETE, autoDelete=true.
+    // Valid Standard insert carries lease label, maxRunDuration.seconds, DELETE, autoDelete=true.
     let req = sample_req(script, &sha);
     match client.insert_instance(&tok, &req).await.unwrap() {
         GceInsertOutcome::Accepted { operation_name } => assert_eq!(operation_name, "op-123"),
@@ -187,6 +230,7 @@ async fn gce_client_enforces_standard_ttl_sha_and_handles_outcomes() {
     assert_eq!(payload["scheduling"]["instanceTerminationAction"], "DELETE");
     assert_eq!(payload["disks"][0]["autoDelete"], true);
     assert_eq!(payload["labels"]["managed-by"], "ultra-cockpit");
+    assert_eq!(payload["labels"]["ultra-lease-id"], "gce-1");
 
     // 400 -> DefiniteNonCreatingRefusal, 409 -> AlreadyExists, 500 -> Ambiguous.
     state.lock().unwrap().insert_mode = 400;
@@ -208,24 +252,35 @@ async fn gce_client_enforces_standard_ttl_sha_and_handles_outcomes() {
         }
     ));
 
-    // Operation error inspection.
+    // Operation error inspection and list_insert_operations targetLink filter.
     assert_eq!(
-        client
-            .get_zone_operation(&tok, "p", "z", "op-123")
-            .await
-            .unwrap(),
+        client.get_zone_operation(&tok, "p", "z", "op-123").await.unwrap(),
         GceOperationState::DoneOk
     );
+    let ops = client.list_insert_operations(&tok, "p", "z", "uc-iso-1").await.unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].name, "op-match");
+    assert_eq!(ops[0].state, GceOperationState::Pending);
+
     state.lock().unwrap().op_error = true;
     assert!(matches!(
-        client
-            .get_zone_operation(&tok, "p", "z", "op-123")
-            .await
-            .unwrap(),
+        client.get_zone_operation(&tok, "p", "z", "op-123").await.unwrap(),
         GceOperationState::DoneError { .. }
     ));
 
-    // Delete & absence checks + GCS manifest existence.
+    // Pagination + malformed items rejection.
+    state.lock().unwrap().paginated_instances = true;
+    let paged = client.list_managed_instances(&tok, "p", "z").await.unwrap();
+    assert_eq!(paged.len(), 2);
+    assert_eq!(paged[1].name, "uc-iso-page2");
+    assert!(paged[1].is_owned_by("gce-1", "b1"));
+    assert!(!paged[1].is_owned_by("gce-other", "b1"));
+    state.lock().unwrap().paginated_instances = false;
+    state.lock().unwrap().malformed_items = true;
+    assert!(client.list_managed_instances(&tok, "p", "z").await.is_err());
+    state.lock().unwrap().malformed_items = false;
+
+    // Delete & absence checks + GCS manifest existence & JSON download.
     state.lock().unwrap().instance_present = true;
     assert!(client.get_instance(&tok, "p", "z", "uc-iso-1").await.unwrap().is_some());
     assert!(matches!(
@@ -237,7 +292,12 @@ async fn gce_client_enforces_standard_ttl_sha_and_handles_outcomes() {
         client.delete_instance(&tok, "p", "z", "uc-iso-1", "uuid").await.unwrap(),
         GceDeleteOutcome::NotFound
     ));
-    assert!(!client.gcs_object_exists(&tok, "gs://my-bucket/redorca/builds/b1/manifest.json").await.unwrap());
+    assert!(client.gcs_download_json(&tok, "gs://my-bucket/redorca/builds/b1/manifest.json").await.unwrap().is_none());
     state.lock().unwrap().gcs_present = true;
-    assert!(client.gcs_object_exists(&tok, "gs://my-bucket/redorca/builds/b1/manifest.json").await.unwrap());
+    let m = client
+        .gcs_download_json(&tok, "gs://my-bucket/redorca/builds/b1/manifest.json")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m["status"], "SUCCEEDED");
 }

@@ -138,7 +138,7 @@ impl Reaper {
                 {
                     warn!(%error, "automatic GCE deadline stop failed");
                 } else {
-                    daemon.gce_notifier().notify_one();
+                    daemon.gce_stop_notifier().notify_one();
                 }
             }
         }
