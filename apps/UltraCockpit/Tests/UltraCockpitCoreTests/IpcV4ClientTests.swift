@@ -90,9 +90,13 @@ final class IpcV4ClientTests: XCTestCase {
             return XCTFail("Expected Snapshot, got \(response.payload)")
         }
         XCTAssertEqual(snapshot.accounts.count, 2)
-        // A new ledger has the 13 project budgets and no runtime.
-        XCTAssertEqual(snapshot.ownerMonthlyUsage.count, 13)
-        XCTAssertEqual(snapshot.owners.count, 13)
+        // Migration 0008 adds RedOrca. The budget and usage lists must cover the same owners.
+        let owners = Set(snapshot.owners.map(\.ownerId))
+        XCTAssertEqual(owners.count, 14)
+        XCTAssertEqual(snapshot.owners.count, owners.count)
+        XCTAssertEqual(snapshot.owners.first { $0.ownerId == "RedOrca" }?.gcpLimitUusd, 3_000_000)
+        XCTAssertEqual(snapshot.ownerMonthlyUsage.count, owners.count)
+        XCTAssertEqual(Set(snapshot.ownerMonthlyUsage.map(\.owner_id)), owners)
         XCTAssertEqual(snapshot.runtimeLeases, [])
         XCTAssertEqual(snapshot.pendingApprovals, [])
         XCTAssertNil(snapshot.stopWorkerAlert)
