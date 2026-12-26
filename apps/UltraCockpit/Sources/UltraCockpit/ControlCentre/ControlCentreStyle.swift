@@ -1,7 +1,7 @@
 import SwiftUI
 import UltraCockpitCore
 
-/// The Control Centre uses three type sizes, neutral ink, hairline rules and one accent.
+/// The Control Centre uses three type sizes, plum ink, hairline rules and one accent.
 /// Warning and critical ink show only risks and stop controls.
 enum CC {
     static let heading = Font.system(size: 15, weight: .semibold)
@@ -244,7 +244,7 @@ struct CCNote: View {
     }
 }
 
-/// Text inside a 1 px rule. `focal` marks the one next step; `destructive` marks a stop.
+/// A quiet filled control. `focal` marks the one next step; `destructive` marks a stop.
 struct CCButtonStyle: ButtonStyle {
     enum Role { case plain, focal, destructive }
     var role: Role = .plain
@@ -258,13 +258,23 @@ struct CCButtonStyle: ButtonStyle {
         let configuration: Configuration
         @Environment(\.colorScheme) private var scheme
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
 
         private var ink: Color {
             guard isEnabled else { return HudInk.muted(scheme) }
             switch role {
             case .plain: return HudInk.primary(scheme)
-            case .focal: return HudInk.accent(scheme)
+            case .focal: return HudInk.paper(scheme)
             case .destructive: return HudInk.critical(scheme)
+            }
+        }
+
+        private var fill: Color {
+            guard isEnabled else { return HudInk.primary(scheme).opacity(0.04) }
+            switch role {
+            case .plain: return HudInk.primary(scheme).opacity(hovered ? 0.13 : 0.07)
+            case .focal: return HudInk.accent(scheme).opacity(hovered ? 0.88 : 1)
+            case .destructive: return HudInk.critical(scheme).opacity(hovered ? 0.18 : 0.09)
             }
         }
 
@@ -273,14 +283,18 @@ struct CCButtonStyle: ButtonStyle {
                 .font(CC.strong)
                 .foregroundStyle(ink)
                 .lineLimit(1)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(isEnabled ? ink.opacity(0.55) : HudInk.divider(scheme), lineWidth: 1)
+                    if role == .destructive && isEnabled {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(ink.opacity(0.45), lineWidth: 1)
+                    }
                 }
                 .contentShape(Rectangle())
-                .opacity(configuration.isPressed ? 0.6 : (isEnabled ? 1 : 0.6))
+                .opacity(configuration.isPressed ? 0.65 : 1)
+                .onHover { hovered = $0 }
                 .fixedSize()
         }
     }
@@ -290,25 +304,29 @@ struct CCButtonStyle: ButtonStyle {
 struct CCAlert: View {
     let title: String
     let message: String
+    var tone: Color? = nil
+    var maxLines: Int? = nil
     var dismiss: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Rectangle()
-                .fill(HudInk.critical(scheme))
+                .fill(tone ?? HudInk.critical(scheme))
                 .frame(width: 2)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(CC.strong)
-                    .foregroundStyle(HudInk.critical(scheme))
+                    .foregroundStyle(tone ?? HudInk.critical(scheme))
                     .accessibilityAddTraits(.isHeader)
                 Text(message)
                     .font(CC.body)
                     .foregroundStyle(HudInk.primary(scheme))
                     .textSelection(.enabled)
+                    .lineLimit(maxLines)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(message)
             }
             Spacer(minLength: 8)
             if let dismiss {
@@ -319,5 +337,162 @@ struct CCAlert: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Records that never clip their actions
+
+/// One named value of a record.
+struct CCMetric {
+    let name: String
+    let value: String
+    var tone: Color? = nil
+}
+
+/// Rows with an identity, some numbers and actions. A wide panel shows one aligned table.
+/// A narrow panel puts the numbers and the actions below the identity, so no action clips.
+struct CCRecords<Row, Identity: View, Actions: View>: View {
+    let rows: [Row]
+    let id: (Row) -> String
+    let title: String
+    let columns: [String]
+    var identityWidth: CGFloat = 270
+    var metricWidth: CGFloat = 82
+    var actionWidth: CGFloat = 190
+    let metrics: (Row) -> [CCMetric]
+    @ViewBuilder let identity: (Row) -> Identity
+    @ViewBuilder let actions: (Row) -> Actions
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            table
+            stack
+        }
+    }
+
+    private func identityFrame<V: View>(_ view: V) -> some View {
+        view.frame(
+            minWidth: identityWidth, idealWidth: identityWidth, maxWidth: .infinity,
+            alignment: .leading)
+    }
+
+    private var table: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                identityFrame(CCHead(text: title))
+                ForEach(columns, id: \.self) {
+                    CCHead(text: $0).frame(width: metricWidth, alignment: .trailing)
+                }
+                Color.clear.frame(width: actionWidth, height: 1)
+            }
+            .accessibilityHidden(true)
+            ForEach(rows, id: id) { row in
+                CCRule()
+                HStack(alignment: .top, spacing: 12) {
+                    identityFrame(identity(row))
+                    ForEach(metrics(row), id: \.name) {
+                        CCNumber(column: $0.name, value: $0.value, tone: $0.tone)
+                            .frame(width: metricWidth, alignment: .trailing)
+                            .padding(.top, 5)
+                    }
+                    actions(row).frame(width: actionWidth, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private var stack: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(rows, id: id) { row in
+                // The section already has a rule above the first record.
+                if rows.first.map(id) != id(row) { CCRule() }
+                identity(row)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .bottom, spacing: 20) {
+                        labelled(metrics(row))
+                        Spacer(minLength: 0)
+                        actions(row)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        labelled(metrics(row))
+                        actions(row)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func labelled(_ values: [CCMetric]) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 6) {
+            ForEach(Array(stride(from: 0, to: values.count, by: 3)), id: \.self) { start in
+                GridRow {
+                    ForEach(values[start..<min(start + 3, values.count)], id: \.name) { metric in
+                        VStack(alignment: .leading, spacing: 1) {
+                            CCHead(text: metric.name).accessibilityHidden(true)
+                            CCNumber(column: metric.name, value: metric.value, tone: metric.tone)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private extension ForEach where Content: View {
+    /// Identify rows by a function, so that a wire model needs no `Identifiable` conformance.
+    init<Row>(_ rows: [Row], id: @escaping (Row) -> String, @ViewBuilder content: @escaping (Row) -> Content)
+    where Data == [CCIdentified<Row>], ID == String {
+        self.init(rows.map { CCIdentified(id: id($0), row: $0) }, id: \.id) { content($0.row) }
+    }
+}
+
+struct CCIdentified<Row> {
+    let id: String
+    let row: Row
+}
+
+/// Use the native disclosure control for optional details and settled records.
+struct CCDisclosure<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        DisclosureGroup {
+            content().padding(.top, 6)
+        } label: {
+            Text(title).font(CC.body).foregroundStyle(HudInk.secondary(scheme))
+        }
+        .tint(HudInk.accent(scheme))
+        .padding(.vertical, 3)
+    }
+}
+
+/// States which rows the account selection hides, and shows them again.
+struct CCOtherAccounts: View {
+    let text: String
+    let store: CockpitStore
+
+    var body: some View {
+        HStack(spacing: 10) {
+            CCNote(text)
+            Button("Show all accounts") { store.selectedAccountId = nil }
+                .buttonStyle(CCButtonStyle())
+        }
+    }
+}
+
+extension CockpitStore {
+    /// The account whose rows the Control Centre shows, or all accounts.
+    var scopeName: String { selectedAccount?.profile.alias ?? "All accounts" }
+
+    func isInScope(_ profileId: String) -> Bool {
+        guard let selected = selectedAccount else { return true }
+        return selected.profile.profileId == profileId
+    }
+
+    func accountName(_ profileId: String) -> String {
+        snapshot?.accounts.first { $0.profile.profileId == profileId }?.profile.alias ?? profileId
     }
 }

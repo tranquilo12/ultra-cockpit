@@ -4,46 +4,31 @@ import UltraCockpitCore
 
 // MARK: - Ink and Surface Tokens
 // Type scale of the HUD: 13 pt titles, 12 pt rows and controls, 11 pt notes.
-// Red ink marks only a stop. In the HUD, cobalt marks only the dot of a live runtime.
-// Other risks are amber.
+// Plum or ivory ink carries the text. Pine marks an action or a live runtime, amber marks a
+// risk and red marks a stop. The values follow the tokens of the shriramsunder.com site.
 
 enum HudInk {
-    static func primary(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white : Color(white: 0.08)
+    private static func pick(_ scheme: ColorScheme, light: UInt32, dark: UInt32) -> Color {
+        let hex = scheme == .dark ? dark : light
+        return Color(
+            .sRGB, red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255)
     }
 
-    static func secondary(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.80) : Color.black.opacity(0.74)
-    }
-
-    static func muted(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.64) : Color.black.opacity(0.58)
-    }
-
-    static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.55, green: 0.71, blue: 0.93)
-            : Color(red: 0.17, green: 0.37, blue: 0.67)
-    }
-
-    static func warning(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 1.0, green: 0.72, blue: 0.25)
-            : Color(red: 0.59, green: 0.30, blue: 0.0)
-    }
-
-    static func critical(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 1.0, green: 0.42, blue: 0.42)
-            : Color(red: 0.78, green: 0.12, blue: 0.14)
-    }
+    static func paper(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0xF8F4E9, dark: 0x171422) }
+    static func primary(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0x352541, dark: 0xEFE9DA) }
+    static func secondary(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0x4D3F58, dark: 0xC5BDD0) }
+    static func muted(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0x685B70, dark: 0xA79FB4) }
+    static func accent(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0x245A48, dark: 0x79BCA0) }
+    static func warning(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0x8A4614, dark: 0xE8A074) }
+    static func critical(_ scheme: ColorScheme) -> Color { pick(scheme, light: 0xA3212E, dark: 0xFF7F8A) }
 
     static func barTrack(_ scheme: ColorScheme) -> Color {
-        Color.primary.opacity(scheme == .dark ? 0.22 : 0.16)
+        primary(scheme).opacity(scheme == .dark ? 0.20 : 0.15)
     }
 
     static func divider(_ scheme: ColorScheme) -> Color {
-        Color.primary.opacity(scheme == .dark ? 0.18 : 0.14)
+        primary(scheme).opacity(scheme == .dark ? 0.18 : 0.16)
     }
 }
 
@@ -68,24 +53,32 @@ struct QuietPressButtonStyle: ButtonStyle {
     }
 }
 
-/// The one translucent surface of the HUD: a frosted fill and a 1 pt rim, with no shadow.
+/// The one translucent surface of the panel: system material under a paper tint, and a 1 pt rim.
+/// The tint keeps the ink readable on any desktop. Reduce Transparency makes it solid paper.
 struct HudSurface: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
         content
+            .tint(HudInk.accent(colorScheme))
             .clipShape(shape)
             .background {
-                ZStack {
-                    shape.fill(.regularMaterial)
-                    shape.fill(
-                        Color(nsColor: .windowBackgroundColor)
-                            .opacity(colorScheme == .dark ? 0.90 : 0.92))
+                if reduceTransparency || contrast == .increased {
+                    shape.fill(HudInk.paper(colorScheme))
+                } else {
+                    ZStack {
+                        shape.fill(.regularMaterial)
+                        shape.fill(HudInk.paper(colorScheme).opacity(colorScheme == .dark ? 0.67 : 0.62))
+                    }
                 }
             }
             .overlay {
-                shape.strokeBorder(HudInk.divider(colorScheme), lineWidth: 1)
+                shape.strokeBorder(
+                    contrast == .increased ? HudInk.primary(colorScheme) : HudInk.divider(colorScheme),
+                    lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }
@@ -188,74 +181,13 @@ struct QuietProgressBar: View {
     }
 
     private func barCore(fillTint: Color) -> some View {
-        ZStack(alignment: .leading) {
-            Rectangle()
-                .fill(HudInk.barTrack(colorScheme))
-            Rectangle()
-                .fill(fillTint)
-                .scaleEffect(x: clamped > 0.005 ? clamped : 0.0, y: 1.0, anchor: .leading)
-        }
-    }
-}
-
-// MARK: - Underlined Segment (HUD tabs and account scope)
-
-/// Text above a 2 pt rule that marks the selection, as the Control Centre tabs do.
-private struct HudSegment: View {
-    let title: String
-    var dot: (color: Color, outlined: Bool)? = nil
-    let selected: Bool
-    let action: () -> Void
-
-    @State private var hovered = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                HStack(spacing: 5) {
-                    if let dot {
-                        QuietStatusDot(color: dot.color, size: 5.5, outlined: dot.outlined)
-                    }
-                    Text(title)
-                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(
-                            selected || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme))
-                        .lineLimit(1)
+        Capsule()
+            .fill(HudInk.barTrack(colorScheme))
+            .overlay(alignment: .leading) {
+                GeometryReader { geo in
+                    Capsule().fill(fillTint).frame(width: geo.size.width * clamped)
                 }
-                Rectangle()
-                    .fill(selected ? HudInk.primary(colorScheme) : .clear)
-                    .frame(height: 2)
             }
-            .fixedSize()
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.98))
-        .onHover { isOver in
-            withAnimation(HudMotion.hover) {
-                hovered = isOver
-            }
-        }
-        .accessibilityValue(selected ? "Selected" : "Not selected")
-    }
-}
-
-struct HudTabSwitch: View {
-    @Binding var selection: HudTab
-
-    var body: some View {
-        HStack(spacing: 14) {
-            ForEach(HudTab.allCases, id: \.self) { tab in
-                HudSegment(title: tab.label, selected: selection == tab) {
-                    guard selection != tab else { return }
-                    withAnimation(HudMotion.tabSwitch) {
-                        selection = tab
-                    }
-                }
-                .accessibilityLabel("\(tab.label) tab")
-                .accessibilityHint("Show \(tab.label).")
-            }
-        }
     }
 }
 
@@ -272,34 +204,29 @@ struct AccountScopeOption: Identifiable, Equatable {
 struct AccountScopeSwitch: View {
     let options: [AccountScopeOption]
     @Binding var selection: String?
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        HStack(spacing: 18) {
-            ForEach(options) { opt in
-                HudSegment(
-                    title: opt.label,
-                    dot: opt.dotTone.map { (dotColor($0), opt.outlinedDot) },
-                    selected: selection == opt.profileId
-                ) {
-                    guard selection != opt.profileId else { return }
-                    withAnimation(HudMotion.tabSwitch) {
-                        selection = opt.profileId
-                    }
-                }
-                .accessibilityLabel("Account scope: \(opt.label)")
-                .accessibilityHint("Show this account scope.")
+        ViewThatFits(in: .horizontal) {
+            if options.count <= 5 {
+                picker.pickerStyle(.segmented).fixedSize()
             }
-            Spacer(minLength: 0)
+            picker.pickerStyle(.menu).lineLimit(1)
         }
+        .accessibilityHint("Selects the profile to display. The active CLI login stays the same.")
     }
 
-    private func dotColor(_ tone: SemanticTone) -> Color {
-        switch tone {
-        case .neutral, .active: return HudInk.primary(colorScheme)
-        case .muted: return HudInk.muted(colorScheme)
-        case .warning, .critical: return HudInk.warning(colorScheme)
+    private var picker: some View {
+        Picker("Account", selection: $selection) {
+            ForEach(options) { option in
+                let attention = option.dotTone == .warning || option.dotTone == .critical
+                let mark = attention ? "⚠︎ " : (option.outlinedDot ? "○ " : "")
+                Text(mark + option.label)
+                    .tag(option.profileId)
+                    .accessibilityLabel(option.label)
+                    .accessibilityValue(attention ? "Needs attention" : (option.outlinedDot ? "No current reading" : ""))
+            }
         }
+        .font(.system(size: 12))
+        .labelsHidden()
     }
 }
 
@@ -398,43 +325,6 @@ struct HairlineButton: View {
     private var ink: Color {
         if isDisabled { return HudInk.muted(colorScheme) }
         return tint ?? HudInk.primary(colorScheme)
-    }
-}
-
-struct FooterTextButton: View {
-    let title: String
-    var isActive: Bool = false
-    let help: String
-    let action: () -> Void
-
-    @State private var hovered = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if isActive {
-                    Circle()
-                        .fill(HudInk.primary(colorScheme))
-                        .frame(width: 5, height: 5)
-                        .accessibilityHidden(true)
-                }
-                Text(title)
-                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive || hovered ? HudInk.primary(colorScheme) : HudInk.secondary(colorScheme))
-            }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(QuietPressButtonStyle(pressedScale: 0.96))
-        .onHover { isOver in
-            withAnimation(HudMotion.hover) {
-                hovered = isOver
-            }
-        }
-        .help(help)
-        .accessibilityValue(isActive ? "On" : "")
     }
 }
 

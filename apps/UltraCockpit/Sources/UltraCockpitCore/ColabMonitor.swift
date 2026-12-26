@@ -1,5 +1,35 @@
 import Foundation
 
+public extension AccountSnapshotView {
+    /// Legacy ledgers can report a local record time before the first account check.
+    var lastLedgerObservation: Int64? {
+        if let source = monitor ?? colabApi?.monitor,
+           source.check == nil && profile.verifiedSubjectId == nil {
+            return source.history.first?.observedWallS
+        }
+        return scopedMonitor?.history.first?.observedWallS
+    }
+
+    /// A failed identity check can leave the previous login's history in the ledger.
+    /// Keep the sign-in error, but never display that history or use it in a forecast.
+    var scopedMonitor: ColabMonitor? {
+        guard let source = monitor ?? colabApi?.monitor else { return nil }
+        let checked = source.check?.accountId
+        // Older profiles do not carry a subject. Their check must identify the history.
+        let subject = profile.verifiedSubjectId ?? checked
+        let matches = subject?.isEmpty == false && checked == subject
+        if matches && source.check?.issue != "identity" && source.historyAccountId == subject {
+            return source
+        }
+        if checked == nil && source.history.isEmpty && source.historyAccountId == nil { return source }
+        return ColabMonitor(
+            check: checked == nil ? source.check : nil,
+            historyAccountId: nil, history: [], manual: source.manual, stale: true,
+            storageError: source.storageError, maxAgeS: source.maxAgeS, estimatedMinutes: nil,
+            localReservedMcu: source.localReservedMcu, pendingMcu: source.pendingMcu)
+    }
+}
+
 public struct AccountReading: Codable, Equatable, Sendable {
     public let observedWallS: Int64
     public let balanceMcu: Int64

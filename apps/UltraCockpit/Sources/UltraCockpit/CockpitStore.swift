@@ -13,7 +13,7 @@ struct AgyQuotaRow: Equatable, Identifiable {
 }
 
 /// The answer to one operator action, with the daemon's words.
-struct ActionResult: Equatable {
+struct ActionResult: Equatable, Error {
     let ok: Bool
     let message: String
 }
@@ -29,6 +29,21 @@ struct AdmissionOutcome: Equatable {
 
 /// Asks the person for one proof. The app uses `HumanAuthBridge`.
 typealias HumanAuthorizer = @Sendable (PublicIpcRequest) async throws -> HumanAuthProof
+
+private extension PublicIpcRequest {
+    /// Stop, recovery and account administration deliberately work across the whole fleet.
+    var launchProfileID: String? {
+        switch self {
+        case .approveRuntime(let request): request.profile_id
+        case .requestRuntime(let request): request.profile_id
+        case .approveCalibration(let request): request.profile_id
+        case .startCalibration(let request): request.profile_id
+        case .approveGceBuild(let request): request.spec.profile_id
+        case .requestGceBuild(let request): request.spec.profile_id
+        default: nil
+        }
+    }
+}
 
 /// The height limit of the HUD, with its outer gutter.
 enum HudMetrics {
@@ -124,11 +139,13 @@ final class CockpitStore {
     var isBusyAction: Bool = false
     /// The HUD body scrolls inside this height.
     var hudMaxHeight: CGFloat = HudMetrics.maxHeight
+    @ObservationIgnored private var selectionRevision: UInt64 = 0
     var selectedAccountId: String? {
         didSet {
             if oldValue != selectedAccountId {
+                selectionRevision &+= 1
                 UserDefaults.standard.set(selectedAccountId ?? "", forKey: "ultraCockpit.selectedAccountId")
-                if hasVisibleSurface {
+                if isPanelVisible {
                     syncHudPropertiesFromLatest()
                 }
             }
@@ -148,37 +165,30 @@ final class CockpitStore {
             }
         }
     }
-    var isPopoverOpen: Bool = false {
+    /// Both layouts share the same window. Changing layout must not restart the ticker or IPC.
+    var isPanelVisible = false {
         didSet {
+            guard oldValue != isPanelVisible else { return }
             currentWallS = Int64(Date().timeIntervalSince1970)
-            if isPopoverOpen {
+            if isPanelVisible {
                 syncHudPropertiesFromLatest()
                 Task { _ = await self.refreshGceStatus() }
+            } else {
+                invalidateGceStatus()
             }
             updateTickTimer()
             emitMenuBarIfChanged()
         }
     }
 
-    var isControlCentreOpen: Bool = false {
-        didSet {
-            currentWallS = Int64(Date().timeIntervalSince1970)
-            if isControlCentreOpen {
-                syncHudPropertiesFromLatest()
-                Task { _ = await self.refreshGceStatus() }
-            }
-            updateTickTimer()
-            emitMenuBarIfChanged()
-        }
-    }
-    var hasVisibleSurface: Bool { SurfaceTickerState.hasVisibleSurface(popover: isPopoverOpen, controlCentre: isControlCentreOpen) }
+    private(set) var isAuthenticating = false
 
     // MARK: - Background Push State (Ignored by SwiftUI while HUD is closed)
 
     @ObservationIgnored private var inFlightGceRefresh: Task<GceStatusView?, Never>?
     @ObservationIgnored private var gceConnectionEpoch: UInt64 = 0
-    @ObservationIgnored private var gceStatusFreshForAlerts: Bool = false
     @ObservationIgnored private var lastDaemonInstanceId: UInt64?
+    @ObservationIgnored private var connectionGeneration: UInt64 = 0
     @ObservationIgnored private var latestSnapshot: CockpitSnapshot?
     @ObservationIgnored private var latestShmFallback: ShmStatus?
     @ObservationIgnored private var latestDaemonConnected: Bool = false
@@ -215,7 +225,11 @@ final class CockpitStore {
     var selectedAccount: AccountSnapshotView? {
         guard let id = selectedAccountId else { return nil }
         return enabledAccounts.first { $0.profile.profileId == id }
-            ?? snapshot?.accounts.first { $0.profile.profileId == id }
+    }
+
+    /// A single enabled profile has no picker. Never substitute another profile for a saved ID.
+    var displayedAccount: AccountSnapshotView? {
+        selectedAccountId == nil && enabledAccounts.count == 1 ? enabledAccounts.first : selectedAccount
     }
 
     var liveWallS: Int64 {
@@ -267,7 +281,7 @@ final class CockpitStore {
             shmFallback: latestShmFallback,
             daemonConnected: latestDaemonConnected,
             nowWallS: currentWallS,
-            showsCountdown: hasVisibleSurface
+            showsCountdown: isPanelVisible
         )
     }
 
@@ -277,6 +291,7 @@ final class CockpitStore {
         latestShmFallback = shmClient.readConsistent()
         if let id = latestShmFallback?.daemonInstanceId, id != 0 {
             if DaemonInstanceTracker.changed(previous: lastDaemonInstanceId, current: id) {
+                connectionGeneration &+= 1
                 latestSnapshot = nil
                 snapshot = nil
                 // The proxies and the approval details belong to the old daemon.
@@ -284,8 +299,7 @@ final class CockpitStore {
                 issuedRuntimeApprovals = [:]
                 issuedRuntimeJobLabels = [:]
                 lastAdmission = nil
-                invalidateGceStatusForStopFailure()
-                gceStatus = nil
+                invalidateGceStatus()
                 gceStatusUnavailable = true
             }
             lastDaemonInstanceId = id
@@ -307,14 +321,14 @@ final class CockpitStore {
         currentWallS = Int64(Date().timeIntervalSince1970)
 
         // Also with no visible surface: a stop alert must be there when the person opens one.
-        stopAlerts.ingest(snap, gceLeases: gceStatusFreshForAlerts ? gceStatus?.gce_leases : nil)
+        stopAlerts.ingest(snap, gceLeases: gceStatus?.gce_leases)
         publishStopAlert()
         let live = SafetyEngine.liveConnections(activeConnectionsByLeaseId, snapshot: snap)
         if live != activeConnectionsByLeaseId {
             activeConnectionsByLeaseId = live
         }
 
-        if hasVisibleSurface {
+        if isPanelVisible {
             syncHudPropertiesFromLatest()
             Task { _ = await self.refreshGceStatus() }
         }
@@ -333,25 +347,24 @@ final class CockpitStore {
         publishStopAlert()
     }
 
-    private func invalidateGceStatusForStopFailure() {
+    private func invalidateGceStatus() {
         gceConnectionEpoch &+= 1
         inFlightGceRefresh?.cancel()
         inFlightGceRefresh = nil
-        gceStatusFreshForAlerts = false
+        gceStatus = nil
     }
 
     private func handleDisconnected(reason: String?) {
+        connectionGeneration &+= 1
         latestDaemonConnected = false
         latestDisconnectReason = reason
-        invalidateGceStatusForStopFailure()
-        gceStatus = nil
+        invalidateGceStatus()
         gceStatusUnavailable = true
         currentWallS = Int64(Date().timeIntervalSince1970)
         refreshShm()
 
-        if hasVisibleSurface {
+        if isPanelVisible {
             syncHudPropertiesFromLatest()
-            Task { _ = await self.refreshGceStatus() }
         }
         updateTickTimer()
         emitMenuBarIfChanged()
@@ -371,21 +384,17 @@ final class CockpitStore {
             lastDisconnectReason = latestDisconnectReason
         }
 
-        let nextAccounts = (latestSnapshot?.accounts ?? [])
-            .filter { $0.profile.enabled }
-            .sorted { $0.profile.displayOrder < $1.profile.displayOrder }
+        let nextAccounts = latestSnapshot.map(LaunchScope.enabledAccounts(in:)) ?? []
         if enabledAccounts != nextAccounts {
             enabledAccounts = nextAccounts
         }
         if let selId = selectedAccountId,
-           !nextAccounts.isEmpty,
+           latestSnapshot != nil,
            !nextAccounts.contains(where: { $0.profile.profileId == selId })
         {
             selectedAccountId = nil
         }
-        let activeAcct = selectedAccountId.flatMap { id in
-            nextAccounts.first { $0.profile.profileId == id }
-        }
+        let activeAcct = displayedAccount
 
         // Scope Agy quota (Decision 3A: live for active CLI account, timestamped cached snapshot for inactive)
         let resolvedAgy: AgyQuotaView?
@@ -492,7 +501,7 @@ final class CockpitStore {
                 )
             )
             for acct in enabledAccounts {
-                let mon = acct.monitor ?? acct.colabApi?.monitor
+                let mon = acct.scopedMonitor
                 let cur = mon?.current(at: currentWallS, connected: connected)
                 let dotTone: SemanticTone
                 let outlined: Bool
@@ -528,9 +537,7 @@ final class CockpitStore {
         }
 
         // Compute Agy scope tags & inactive snapshot summary (Decision 3A)
-        let activeAcct = selectedAccountId.flatMap { id in
-            enabledAccounts.first { $0.profile.profileId == id }
-        }
+        let activeAcct = displayedAccount
         let nextAgyTag: String
         let nextInactiveSummary: String?
         if let acct = activeAcct {
@@ -659,16 +666,16 @@ final class CockpitStore {
 
     private func updateTickTimer() {
         // Run the ticker only while a surface is visible.
-        let shouldRun = hasVisibleSurface
+        let shouldRun = isPanelVisible
         if shouldRun && tickTimer == nil {
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.currentWallS = Int64(Date().timeIntervalSince1970)
-                    if self.hasVisibleSurface {
+                    if self.isPanelVisible {
                         self.syncTimeDerivedHudProperties()
                     }
-                    if !self.hasVisibleSurface {
+                    if !self.isPanelVisible {
                         self.updateTickTimer()
                     }
                     self.emitMenuBarIfChanged()
@@ -708,6 +715,7 @@ final class CockpitStore {
     ) {
         guard !isBusyAction else { return }
         isBusyAction = true
+        let generation = connectionGeneration
         let client = ipcClient
         Task {
             do {
@@ -715,6 +723,11 @@ final class CockpitStore {
                     try client.sendCommandV4(request, timeoutSec: timeout)
                 }
                 isBusyAction = false
+                refreshShm()
+                guard generation == connectionGeneration else {
+                    showBanner("The connection changed. Refresh the current account.")
+                    return
+                }
                 switch response.payload {
                 case .snapshot(let snap) where response.ok:
                     applyPushSnapshot(snap)
@@ -735,7 +748,7 @@ final class CockpitStore {
 
     func syncTelemetry(colabOnly: Bool = false) {
         guard !isBusyAction else { return }
-        let scopedAccount = colabOnly ? selectedAccount : nil
+        let scopedAccount = colabOnly ? displayedAccount : nil
         let request: PublicIpcRequest
         if let acct = scopedAccount {
             showBanner("Checking \(acct.profile.alias) Colab…")
@@ -752,14 +765,14 @@ final class CockpitStore {
             }
             if let acct = scopedAccount,
                let updated = snap.accounts.first(where: { $0.profile.profileId == acct.profile.profileId }),
-               let mon = updated.monitor ?? updated.colabApi?.monitor
+               let mon = updated.scopedMonitor
             {
                 showBanner("\(acct.profile.shortCode) · \(mon.connection(at: currentWallS, connected: latestDaemonConnected))")
             } else if snap.accounts.filter({ $0.profile.enabled }).count > 1 {
                 let fresh = snap.accounts.filter {
                     $0.profile.enabled
                         && $0.duplicateOfProfileId == nil
-                        && ($0.monitor ?? $0.colabApi?.monitor)?.current(at: currentWallS, connected: latestDaemonConnected) != nil
+                        && $0.scopedMonitor?.current(at: currentWallS, connected: latestDaemonConnected) != nil
                 }.count
                 showBanner("Synced \(fresh)/\(snap.accounts.filter(\.profile.enabled).count) accounts")
             } else {
@@ -822,12 +835,27 @@ final class CockpitStore {
         sendStop(request, leaseIds: ids, stopsAll: false)
     }
 
+    var canConfirmStopAll: Bool {
+        daemonConnected && snapshot?.daemonConnected == true && gceStatus != nil
+    }
+
     /// `expectedLeaseIds` is the set that the person saw. The daemon refuses a different set.
     func stopAllConfirmed(expectedLeaseIds: [String], reason: String) {
         guard !expectedLeaseIds.isEmpty else { return }
+        // A push can arrive after SwiftUI draws the confirmation but before the click.
+        // The independent single-runtime stop remains available with last-known data.
+        guard canConfirmStopAll, latestDaemonConnected, let snapshot = latestSnapshot, let gceStatus else {
+            showBanner("Refresh runtime status before Stop All.")
+            return
+        }
+        let openIDs = SafetyEngine.openLeaseIds(snapshot, gceLeases: gceStatus.gce_leases)
+        guard expectedLeaseIds.sorted() == openIDs else {
+            showBanner("The open runtimes changed. Review all accounts again.")
+            return
+        }
         let request = PublicIpcRequest.stopAllConfirmed(
-            StopAllConfirmedRequest(expected_lease_ids: expectedLeaseIds, reason: reason))
-        sendStop(request, leaseIds: expectedLeaseIds, stopsAll: true)
+            StopAllConfirmedRequest(expected_lease_ids: openIDs, reason: reason))
+        sendStop(request, leaseIds: openIDs, stopsAll: true)
     }
 
     private func sendStop(_ request: PublicIpcRequest, leaseIds: [String], stopsAll: Bool) {
@@ -853,23 +881,24 @@ final class CockpitStore {
                     leaseIds.forEach { activeConnectionsByLeaseId[$0] = nil }
                     showBanner("\(outcome.label) · \(affected.count) lease(s)")
                     if stopsAll {
+                        invalidateGceStatus()
                         Task { _ = await self.refreshGceStatus() }
                     }
                 case .error(let code, let message):
-                    invalidateGceStatusForStopFailure()
+                    invalidateGceStatus()
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop refused for \(leaseIds.joined(separator: ", ")). \(code): \(message)")
                     Task { _ = await self.refreshGceStatus() }
                 default:
-                    invalidateGceStatusForStopFailure()
+                    invalidateGceStatus()
                     stopAlerts.recordFailure(
                         leaseIds: leaseIds, stopsAll: stopsAll,
                         message: "Stop result unknown for \(leaseIds.joined(separator: ", ")): unexpected reply.")
                     Task { _ = await self.refreshGceStatus() }
                 }
             } catch {
-                invalidateGceStatusForStopFailure()
+                invalidateGceStatus()
                 stopAlerts.recordFailure(
                     leaseIds: leaseIds, stopsAll: stopsAll,
                     message: "Stop result unknown for \(leaseIds.joined(separator: ", ")). "
@@ -906,6 +935,16 @@ final class CockpitStore {
 
     // MARK: - Tier 2 (Touch ID) and Tier 3 (signed app)
 
+    /// Check the latest profile, including the verified identity, at the point of use.
+    private func launchProfile(_ id: String) -> AccountProfileView? {
+        guard isPanelVisible, latestDaemonConnected,
+              selectedAccountId == nil || selectedAccountId == id,
+              let latestSnapshot,
+              let account = latestSnapshot.accounts.first(where: { $0.profile.profileId == id }),
+              LaunchScope.profileIssue(account, in: latestSnapshot) == nil else { return nil }
+        return account.profile
+    }
+
     /// Run one control request. `read` takes the successful payload, or returns `nil` if the
     /// payload is not the expected one.
     private func control(
@@ -913,22 +952,47 @@ final class CockpitStore {
         needsApproval: Bool,
         timeout: Double,
         keepKeyOnUnknownResult: Bool = false,
+        validate: () -> String? = { nil },
         read: (PublicIpcPayload) -> ActionResult?
     ) async -> ActionResult {
         guard !isControlBusy else {
             return ActionResult(ok: false, message: "Another approval or launch is in progress.")
         }
+        if let issue = validate() { return finish(ActionResult(ok: false, message: issue)) }
+        let selection = selectionRevision
+        let profile = request.launchProfileID.flatMap(launchProfile)
+        if request.launchProfileID != nil && profile == nil {
+            return finish(ActionResult(ok: false, message: "Select a connected, verified account before launch."))
+        }
+        guard latestDaemonConnected else {
+            return finish(ActionResult(ok: false, message: "Wait for a connection to the daemon."))
+        }
+        let generation = connectionGeneration
         isControlBusy = true
         defer { isControlBusy = false }
 
         var proof: HumanAuthProof?
         if needsApproval {
-            defer { onHumanAuthFinished?() }
+            isAuthenticating = true
+            defer {
+                isAuthenticating = false
+                onHumanAuthFinished?()
+            }
             do {
                 proof = try await authorize(request)
             } catch {
                 return finish(ActionResult(
                     ok: false, message: "No approval: \(error.localizedDescription)"))
+            }
+            // The identity or connection can change while the system prompt is open.
+            guard generation == connectionGeneration, latestDaemonConnected else {
+                return finish(ActionResult(ok: false, message: "The connection changed. Review the request again."))
+            }
+            if let issue = validate() { return finish(ActionResult(ok: false, message: issue)) }
+            if let profile {
+                guard selection == selectionRevision, launchProfile(profile.profileId) == profile else {
+                    return finish(ActionResult(ok: false, message: "The account or connection changed. Review the request again."))
+                }
             }
         }
 
@@ -941,6 +1005,9 @@ final class CockpitStore {
             let response = try await callDaemon {
                 try client.sendCommandV4(
                     request, idempotencyKey: key, humanAuth: humanAuth, timeoutSec: timeout)
+            }
+            guard generation == connectionGeneration, latestDaemonConnected else {
+                return finish(ActionResult(ok: false, message: "The connection changed. Check the result before you retry."))
             }
             retryKeys.settle(request)
             if case .error(let code, let message) = response.payload {
@@ -1058,9 +1125,34 @@ final class CockpitStore {
         }
     }
 
+    static func accountProblems(
+        _ request: AccountUpsertRequest, replacing original: AccountProfileView?, in snapshot: CockpitSnapshot?
+    ) -> [String] {
+        guard let snapshot, snapshot.daemonConnected else { return ["Reconnect to the daemon before you save."] }
+        let accounts = snapshot.accounts
+        let existing = accounts.first { $0.id == request.profile_id }?.profile
+        if let original {
+            guard existing == original else { return ["The profile changed. Reopen the account editor."] }
+        } else if existing != nil {
+            return ["This profile ID already exists. Select Edit to change the account."]
+        }
+        if accounts.contains(where: {
+            $0.id != request.profile_id && $0.profile.shortCode.caseInsensitiveCompare(request.short_code) == .orderedSame
+        }) {
+            return ["Another profile uses this short code."]
+        }
+        return SafetyEngine.accountFormProblems(request)
+    }
+
     @discardableResult
-    func upsertAccount(_ request: AccountUpsertRequest) async -> ActionResult {
-        await control(.upsertAccount(request), needsApproval: true, timeout: 10.0) { payload in
+    func upsertAccount(
+        _ request: AccountUpsertRequest, replacing original: AccountProfileView? = nil
+    ) async -> ActionResult {
+        await control(.upsertAccount(request), needsApproval: true, timeout: 10.0, validate: {
+            // The hidden panel stops taking snapshots. Never authorize an edit from its copy.
+            guard self.isPanelVisible else { return "Reopen the panel and review the account." }
+            return Self.accountProblems(request, replacing: original, in: self.latestSnapshot).first
+        }) { payload in
             if case .snapshot(let snap) = payload {
                 applyPushSnapshot(snap)
                 return ActionResult(ok: true, message: "Saved account \(request.profile_id)")
@@ -1092,46 +1184,34 @@ final class CockpitStore {
 
     @discardableResult
     func refreshGceStatus() async -> GceStatusView? {
-        if let existing = inFlightGceRefresh {
-            let epoch = gceConnectionEpoch
-            let val = await existing.value
-            return epoch == gceConnectionEpoch ? val : nil
-        }
-        let requestEpoch = gceConnectionEpoch
-        let client = ipcClient
-        let task = Task<GceStatusView?, Never> {
-            let key = "gce-status-\(UUID().uuidString.lowercased())"
-            guard !Task.isCancelled,
-                  let resp = try? await callDaemon({
-                      try client.sendCommandV4(.getGceStatus, idempotencyKey: key, timeoutSec: 5.0)
-                  }),
-                  !Task.isCancelled,
-                  resp.ok,
-                  case .gceStatus(let status) = resp.payload else {
-                return nil
+        guard isPanelVisible, latestDaemonConnected else { return nil }
+        let epoch = gceConnectionEpoch
+        if inFlightGceRefresh == nil {
+            // Publish inside the shared task so each caller sees the same committed status.
+            inFlightGceRefresh = Task { [weak self, client = ipcClient] in
+                guard !Task.isCancelled else { return nil }
+                let key = "gce-status-\(UUID().uuidString.lowercased())"
+                let response = try? await callDaemon {
+                    try client.sendCommandV4(.getGceStatus, idempotencyKey: key, timeoutSec: 5.0)
+                }
+                guard let self, epoch == gceConnectionEpoch, !Task.isCancelled else { return nil }
+                inFlightGceRefresh = nil
+                guard let response, response.ok, case .gceStatus(let status) = response.payload else {
+                    gceStatus = nil
+                    gceStatusUnavailable = true
+                    return nil
+                }
+                gceStatus = status
+                gceStatusUnavailable = false
+                if let snap = latestSnapshot {
+                    stopAlerts.ingest(snap, gceLeases: status.gce_leases)
+                    publishStopAlert()
+                }
+                return status
             }
-            return status
         }
-        inFlightGceRefresh = task
-        let result = await task.value
-        guard requestEpoch == gceConnectionEpoch else {
-            return nil
-        }
-        inFlightGceRefresh = nil
-        if let status = result {
-            gceStatus = status
-            gceStatusUnavailable = false
-            gceStatusFreshForAlerts = true
-            if let snap = latestSnapshot {
-                stopAlerts.ingest(snap, gceLeases: status.gce_leases)
-                publishStopAlert()
-            }
-        } else {
-            gceStatus = nil
-            gceStatusUnavailable = true
-            gceStatusFreshForAlerts = false
-        }
-        return result
+        let result = await inFlightGceRefresh?.value
+        return epoch == gceConnectionEpoch ? result : nil
     }
 
     @discardableResult
@@ -1140,6 +1220,7 @@ final class CockpitStore {
             guard case .gceApprovalIssued(let approval) = payload else { return nil }
             return ActionResult(ok: true, message: "Approved GCE build \(approval.approval_id)")
         }
+        invalidateGceStatus()
         _ = await refreshGceStatus()
         return res
     }
@@ -1158,6 +1239,7 @@ final class CockpitStore {
                 return nil
             }
         }
+        invalidateGceStatus()
         _ = await refreshGceStatus()
         return res
     }
@@ -1179,16 +1261,17 @@ final class CockpitStore {
             let result: ActionResult
             switch resp.payload {
             case .stopAccepted(let outcome, let affected, _) where resp.ok:
+                invalidateGceStatus()
                 stopAlerts.recordAccepted(leaseIds: ids, stopsAll: false)
                 result = ActionResult(ok: true, message: "\(outcome.label): \(affected.count) GCE lease(s)")
             case .error(let code, let message):
-                invalidateGceStatusForStopFailure()
+                invalidateGceStatus()
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop refused for \(ids.joined(separator: ", ")). \(code): \(message)")
                 result = ActionResult(ok: false, message: Self.describe(code: code, message: message))
             default:
-                invalidateGceStatusForStopFailure()
+                invalidateGceStatus()
                 stopAlerts.recordFailure(
                     leaseIds: ids, stopsAll: false,
                     message: "GCE stop result unknown for \(ids.joined(separator: ", ")): unexpected reply.")
@@ -1199,9 +1282,10 @@ final class CockpitStore {
             return finish(result)
         } catch {
             let msg = "GCE stop result unknown for \(ids.joined(separator: ", ")): \(error.localizedDescription). Check GCE status before retrying."
-            invalidateGceStatusForStopFailure()
+            invalidateGceStatus()
             stopAlerts.recordFailure(leaseIds: ids, stopsAll: false, message: msg)
             publishStopAlert()
+            await refreshGceStatus()
             return finish(ActionResult(ok: false, message: msg))
         }
     }

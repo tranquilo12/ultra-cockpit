@@ -5,11 +5,11 @@ import XCTest
 @testable import UltraCockpit
 @testable import UltraCockpitCore
 
-/// The Release 2.0 visual matrix: 8 states in light and dark, drawn from the real `PopoverView`
+/// The Release 2.0 visual matrix: 11 states in light and dark, drawn from the real `PopoverView`
 /// and `ControlCentreView`.
 ///
 /// A plain `swift test` drives each state through the real store and draws nothing. To write the
-/// 16 PNG files, set `ULTRA_RENDER_MATRIX_DIR`:
+/// 22 PNG files, set `ULTRA_RENDER_MATRIX_DIR`:
 ///
 ///     ULTRA_RENDER_MATRIX_DIR=/tmp/ultra-r2-visual-matrix \
 ///         swift test --package-path apps/UltraCockpit --filter VisualMatrixTests
@@ -18,7 +18,7 @@ final class VisualMatrixTests: XCTestCase {
     private enum Surface {
         case hud
         case controlCentre(
-            ControlCentreTab, sleep: SleepPolicy = .stopOnSleep, scrolledToEnd: Bool = false)
+            ControlCentreTab, sleep: SleepPolicy = .stopOnSleep, account: String? = nil)
     }
 
     private struct Scene {
@@ -46,7 +46,8 @@ final class VisualMatrixTests: XCTestCase {
         }
         let builders: [() async throws -> Scene] = [
             hudIdle, hudActiveRisk, hudDisconnected, runtimesAndStop, launchRefusal,
-            calibration, budgetsAndSettlements, accountsAndGates,
+            calibration, budgetsAndSettlements, accountsAndGates, narrowDisconnected, newLaunch,
+            narrowLaunch,
         ]
         for build in builders {
             let scene = try await build()
@@ -83,6 +84,10 @@ final class VisualMatrixTests: XCTestCase {
                 + "Check it in Google Colab.")
         let scene = try await scene("02-hud-active-risk", .hud, snapshot)
         XCTAssertNotNil(scene.store.persistentStopAlert)
+        let retry = RuntimeStopStatus(stopping, store: scene.store)
+        XCTAssertEqual(retry.buttonTitle, "Retry Stop")
+        XCTAssertEqual(retry.warning, "Stop not confirmed · 3 attempts")
+        XCTAssertEqual(RuntimeStopStatus(active, store: scene.store).buttonTitle, "Stop")
         // No account has a current reading, so the count is unknown and not zero.
         XCTAssertEqual(scene.store.hudHeader.headlineMeta, "0/2 accts · assignments unknown")
         return scene
@@ -171,7 +176,10 @@ final class VisualMatrixTests: XCTestCase {
                 workload: .interactiveCompute, sleep_policy: .keepRunning, ttl_s: 3_600,
                 tail_s: nil, job_label: "interactive", approval_id: approval.approval_id,
                 replacing_lease_id: nil))
-        XCTAssertNil(try XCTUnwrap(scene.store.lastAdmission).leaseId)
+        let admission = try XCTUnwrap(scene.store.lastAdmission)
+        XCTAssertNil(admission.leaseId)
+        let balance = try XCTUnwrap(scene.store.selectedAccount?.scopedMonitor?.check?.reading?.balanceMcu)
+        XCTAssertEqual(admission.decision.projected_post_admission_mcu, balance - active.reserved_mcu - admission.decision.proposed_reserved_mcu)
         scene.store.statusBanner = nil
         return scene
     }
@@ -182,12 +190,14 @@ final class VisualMatrixTests: XCTestCase {
             "appr-c1-4f8a2d61b9e07c35", kind: .calibration, owner: "ultra-cockpit", ttl: 1_200,
             ceiling: 33_000, profile: "lsc")
         let scene = try await scene(
-            "06-cc-calibration-c1", .controlCentre(.launch, scrolledToEnd: true),
+            "06-cc-calibration-c1", .controlCentre(.launch, account: "lsc"),
             fixtures.snapshot(
                 accounts: fixtures.accounts(leases: 1), leases: [active], approvals: [approval],
                 gates: fixtures.gates(Self.beforeSupervisedGates)))
         let decision = try JSONDecoder().decode(
             RuntimeAdmissionDecision.self, from: Data(Refusals.calibration.utf8))
+        let lscBalance = try XCTUnwrap(scene.store.selectedAccount?.scopedMonitor?.check?.reading?.balanceMcu)
+        XCTAssertEqual(decision.projected_post_admission_mcu, lscBalance - decision.proposed_reserved_mcu)
         scene.store.showAdmissionForRendering(
             AdmissionOutcome(
                 isCalibration: true, approvalId: approval.approval_id, profileId: "lsc",
@@ -209,6 +219,22 @@ final class VisualMatrixTests: XCTestCase {
         return try await scene("08-cc-accounts-gates", .controlCentre(.accounts), snapshot)
     }
 
+    private func narrowDisconnected() async throws -> Scene {
+        let scene = try await scene("09-cc-offline-small", .controlCentre(.runtimes),
+                                    fixtures.snapshot(), statusPage: true)
+        scene.daemon.stop()
+        try await wait("the panel goes offline") { !scene.store.daemonConnected }
+        return scene
+    }
+
+    private func newLaunch() async throws -> Scene {
+        try await scene("10-cc-new-runtime", .controlCentre(.launch), fixtures.snapshot())
+    }
+
+    private func narrowLaunch() async throws -> Scene {
+        try await scene("11-cc-launch-small", .controlCentre(.launch), fixtures.snapshot())
+    }
+
     // MARK: - Store
 
     private func scene(
@@ -217,6 +243,7 @@ final class VisualMatrixTests: XCTestCase {
     ) async throws -> Scene {
         let daemon = try StandInDaemon()
         try daemon.snapshot(snapshot)
+        daemon.reply("GetGceStatus", payload: #"{"GceStatus":{"gce_leases":[],"pending_gce_approvals":[],"open_count":0}}"#)
         for (request, payload) in replies { daemon.reply(request, payload: payload) }
         if statusPage {
             try daemon.writeStatusPage(
@@ -226,12 +253,11 @@ final class VisualMatrixTests: XCTestCase {
         // Explicit paths: the defaults name the installed daemon.
         let store = CockpitStore(socketPath: daemon.socketPath, shmPath: daemon.shmPath)
         store.selectedAccountId = nil
-        store.activeTab = .overview
-        if case .hud = surface {
-            store.isPopoverOpen = true
-        } else {
-            store.isControlCentreOpen = true
+        if case .controlCentre(.launch, _, let account) = surface {
+            store.selectedAccountId = account ?? "per"
         }
+        store.activeTab = .overview
+        store.isPanelVisible = true
         store.start()
         try await wait("\(name) receives its snapshot") { store.snapshot != nil }
         return Scene(name: name, surface: surface, store: store, daemon: daemon)
@@ -252,24 +278,37 @@ final class VisualMatrixTests: XCTestCase {
         switch scene.surface {
         case .hud:
             try await drawHUD(scene, dark: dark, to: url)
-        case .controlCentre(let tab, let sleep, let scrolledToEnd):
+        case .controlCentre(let tab, let sleep, _):
             let view = ControlCentreView(
                 store: scene.store, initialTab: tab, initialSleepPolicy: sleep)
-            let window = CGSize(width: 1040, height: 720)
-            try await host(view, size: window, dark: dark) { window, host in
+                .padding(PanelLayout.gutter)
+                .background(Color(white: dark ? 0.06 : 0.80))
+            // Keep the actual viewport. Enlarging a test window to the document height hides clipping.
+            let size = scene.name.hasSuffix("-small") ? CGSize(width: 732, height: 558) : PanelLayout.expandedSize
+            try await host(view, size: size, dark: dark) { window, host in
                 try await self.settle()
                 guard let scroll = Self.scrollView(in: host), let document = scroll.documentView
                 else { return XCTFail("\(scene.name) has no scroll view") }
-                let overflow = max(0, document.frame.height - scroll.contentView.bounds.height)
-                if scrolledToEnd {
-                    // The window of the app, scrolled to its last section.
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: overflow))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                } else {
-                    // Show all rows, so that nothing below the fold escapes inspection.
-                    window.setContentSize(CGSize(width: 1040, height: 720 + overflow))
+                XCTAssertEqual(host.bounds.size, size)
+                XCTAssertLessThanOrEqual(document.frame.width, scroll.contentView.bounds.width + 1, scene.name)
+                XCTAssertGreaterThan(scroll.contentView.bounds.height, 200)
+                if tab == .launch && scene.store.lastAdmission?.isCalibration != true {
+                    // The first selectable figure below the approval button must start inside
+                    // the viewport. SwiftUI draws the button itself without an NSButton.
+                    var balance: CGRect?
+                    let texts = LaunchScopeTests.collectRenderedTexts(in: document) { value, frame in
+                        if value == "742.300" { balance = frame }
+                    }.joined(separator: "\n")
+                    if scene.store.lastAdmission != nil {
+                        XCTAssertTrue(texts.contains("LaneOccupied"))
+                        XCTAssertTrue(texts.contains("appr-9d41c6b0e2f84a17"))
+                        XCTAssertTrue(texts.contains("Retry"))
+                    } else {
+                        let frame = try XCTUnwrap(balance)
+                        let viewport = window.convertToScreen(scroll.contentView.convert(scroll.contentView.bounds, to: nil))
+                        XCTAssertTrue(viewport.intersects(frame), "\(scene.name): \(frame) outside \(viewport)")
+                    }
                 }
-                try await self.settle()
                 try self.write(host, to: url, dark: dark)
             }
         }
@@ -342,6 +381,8 @@ final class VisualMatrixTests: XCTestCase {
         // A wrong appearance would give a light picture with a dark name.
         let corner = try XCTUnwrap(representation.colorAt(x: 2, y: 2))
         XCTAssertEqual(corner.brightnessComponent < 0.5, dark, url.lastPathComponent)
+        let interior = try XCTUnwrap(representation.colorAt(x: 70, y: 70))
+        XCTAssertGreaterThan(interior.alphaComponent, 0.95, url.lastPathComponent)
         let png = try XCTUnwrap(representation.representation(using: .png, properties: [:]))
         try png.write(to: url)
     }
@@ -353,14 +394,13 @@ private final class MeasuredSize {
     var size: CGSize = .zero
 }
 
-/// Decisions that the daemon printed in `r2_journeys.rs`, journey F, with the lease ID of the
-/// fixtures.
+/// Synthetic refusals based on journey F in `r2_journeys.rs`. The amounts use the fixture profiles.
 private enum Refusals {
     /// A second production launch while one GPU lease is open.
     static let launch = """
         {"allowed":false,"effective_tail_s":5400,"proposed_reserved_mcu":7443,
         "combined_rate_mcu_h":5954,"remaining_rate_capacity_mcu_h":12046,"overrun_exposure_mcu":0,
-        "required_floor_mcu":80000,"projected_post_admission_mcu":727614,
+        "required_floor_mcu":80000,"projected_post_admission_mcu":731086,
         "projected_worst_case_after_overrun_mcu":728507,"reasons":[{"LaneOccupied":
         {"lane":"Gpu","existing_lease_id":"lease-7f3a91c2e4b1"}}]}
         """
@@ -368,8 +408,8 @@ private enum Refusals {
     static let calibration = """
         {"allowed":false,"effective_tail_s":5400,"proposed_reserved_mcu":33000,
         "combined_rate_mcu_h":20977,"remaining_rate_capacity_mcu_h":0,"overrun_exposure_mcu":0,
-        "required_floor_mcu":80000,"projected_post_admission_mcu":709500,
-        "projected_worst_case_after_overrun_mcu":723913,"reasons":[{"RuntimesPresent":
+        "required_floor_mcu":80000,"projected_post_admission_mcu":285600,
+        "projected_worst_case_after_overrun_mcu":300013,"reasons":[{"RuntimesPresent":
         {"listed":1,"assignments":0}},{"LaneOccupied":{"lane":"Gpu",
         "existing_lease_id":"lease-7f3a91c2e4b1"}},{"CombinedRateExceeded":
         {"combined_mcu_h":20977,"cap_mcu_h":18000}}]}

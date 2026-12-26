@@ -314,6 +314,8 @@ final class ControlPlaneTests: XCTestCase {
             SafetyEngine.freezeStopAll(snap, gceLeases: gceInitial, id: "freeze-gce")
         )
         XCTAssertEqual(frozen.leaseIds, ["colab-a", "gce-run", "gce-unk"])
+        XCTAssertTrue(frozen.lines.contains { $0.contains("gce-run · GCE · per · RedOrca") &&
+            $0.contains("my-ai-searcher-1681174227601") })
         XCTAssertEqual(frozen.lines.count, 3)
         XCTAssertTrue(SafetyEngine.stopAllDrift(frozen, snap, gceLeases: gceInitial).isEmpty)
 

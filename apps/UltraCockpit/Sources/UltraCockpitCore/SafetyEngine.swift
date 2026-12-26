@@ -361,12 +361,13 @@ public enum SafetyEngine {
         let burning = scopedLeases.filter { $0.state.potentiallyBurning }
         let cooldown = remainingCooldownS(snapshot: snap, nowWallS: nowWallS) ?? 0
         let admission = evaluateAdmission(snapshot: snap, daemonConnected: true, nowWallS: nowWallS)
-        let monitor = selectedAccount.map { $0.monitor ?? $0.colabApi?.monitor } ?? snap.colabApi?.monitor
+        let displayed = selectedAccount ?? (enabledAccounts.count == 1 ? enabledAccounts.first : nil)
+        let monitor = snap.accounts.isEmpty ? snap.colabApi?.monitor : displayed?.scopedMonitor
         let current = monitor?.current(at: nowWallS, connected: true)
 
         let laneMeta: String
         if let acct = selectedAccount {
-            if let acctMonitor = acct.monitor ?? acct.colabApi?.monitor {
+            if let acctMonitor = acct.scopedMonitor {
                 let acctCur = acctMonitor.current(at: nowWallS, connected: true)
                 laneMeta = "\(acct.profile.shortCode) · \(acctCur?.assignmentLabel ?? "Assignments unknown")"
             } else if burning.isEmpty {
@@ -375,10 +376,10 @@ public enum SafetyEngine {
                 let unit = burning.count == 1 ? "lane" : "lanes"
                 laneMeta = "\(acct.profile.shortCode) · \(burning.count) \(unit) · \(CockpitFormatters.cuRateExact(acct.combinedRateMcuH))"
             }
-        } else if enabledAccounts.count >= 2 && enabledAccounts.contains(where: { ($0.monitor ?? $0.colabApi?.monitor) != nil }) {
+        } else if enabledAccounts.count >= 2 && enabledAccounts.contains(where: { $0.scopedMonitor != nil }) {
             let readings = enabledAccounts.compactMap { acct -> AccountReading? in
                 guard acct.duplicateOfProfileId == nil else { return nil }
-                return (acct.monitor ?? acct.colabApi?.monitor)?.current(at: nowWallS, connected: true)
+                return acct.scopedMonitor?.current(at: nowWallS, connected: true)
             }
             let totalAssign = readings.reduce(UInt32(0)) { $0 + $1.activeAssignments }
             // With no current reading the count is unknown. It is not zero.
@@ -430,7 +431,7 @@ public enum SafetyEngine {
         let accountsToCheckFloor = selectedAccount.map { [$0] } ?? enabledAccounts
         if let floorBreach = accountsToCheckFloor.first(where: { acct in
             guard acct.duplicateOfProfileId == nil else { return false }
-            if let cur = (acct.monitor ?? acct.colabApi?.monitor)?.current(at: nowWallS, connected: true) {
+            if let cur = acct.scopedMonitor?.current(at: nowWallS, connected: true) {
                 return cur.balanceMcu <= acct.colabFloorMcu
             }
             return acct.colabBalanceRecorded && acct.colabAvailableMcu <= acct.colabFloorMcu
@@ -541,7 +542,7 @@ public enum SafetyEngine {
             )
         }
 
-        if let acct = selectedAccount, let acctMonitor = acct.monitor ?? acct.colabApi?.monitor {
+        if let acct = selectedAccount, let acctMonitor = acct.scopedMonitor {
             let acctCur = acctMonitor.current(at: nowWallS, connected: true)
             let acctAge: String
             if let obs = acctCur?.observedWallS ?? acctMonitor.history.first?.observedWallS, nowWallS >= obs {
@@ -574,10 +575,10 @@ public enum SafetyEngine {
             )
         }
 
-        if enabledAccounts.count >= 2 && enabledAccounts.contains(where: { ($0.monitor ?? $0.colabApi?.monitor) != nil }) {
+        if enabledAccounts.count >= 2 && enabledAccounts.contains(where: { $0.scopedMonitor != nil }) {
             let freshReadings = enabledAccounts.compactMap { acct -> AccountReading? in
                 guard acct.duplicateOfProfileId == nil else { return nil }
-                return (acct.monitor ?? acct.colabApi?.monitor)?.current(at: nowWallS, connected: true)
+                return acct.scopedMonitor?.current(at: nowWallS, connected: true)
             }
             let anyFresh = !freshReadings.isEmpty
             let totalLiveRate = freshReadings.reduce(Int64(0)) { $0 + $1.rateMcuH }
@@ -703,7 +704,7 @@ public enum SafetyEngine {
             let hasFailedGate = snap.gates.contains { $0.status == .fail }
             let perAccountFloorBreach = enabledAccounts.contains { acct in
                 guard acct.duplicateOfProfileId == nil else { return false }
-                if let cur = (acct.monitor ?? acct.colabApi?.monitor)?.current(at: nowWallS, connected: true) {
+                if let cur = acct.scopedMonitor?.current(at: nowWallS, connected: true) {
                     return cur.balanceMcu <= acct.colabFloorMcu
                 }
                 return acct.colabBalanceRecorded && acct.colabAvailableMcu <= acct.colabFloorMcu
@@ -761,7 +762,7 @@ public enum SafetyEngine {
                 var anyHistory = false
 
                 for acct in ordered {
-                    let acctMonitor = acct.monitor ?? acct.colabApi?.monitor
+                    let acctMonitor = acct.scopedMonitor
                     if acctMonitor != nil {
                         anyMonitor = true
                     }
@@ -823,7 +824,8 @@ public enum SafetyEngine {
                 }
             }
 
-            if let monitor = snap.colabApi?.monitor {
+            let singleMonitor = snap.accounts.isEmpty ? snap.colabApi?.monitor : enabledAccounts.first?.scopedMonitor
+            if let monitor = singleMonitor {
                 if let reading = monitor.current(at: nowWallS, connected: true) {
                     let text = "\(ColabMonitor.units(reading.balanceMcu)) CU"
                     return MenuBarPresentation(text: text, tone: dotTone, outlinedDot: false, layoutSignature: "monitor|\(text)")
@@ -1082,12 +1084,8 @@ public extension SafetyEngine {
     ) -> UInt64? {
         let primary = snapshot.accounts.first { $0.profile.profileId == "per" }
             ?? snapshot.accounts.first
-        let account = accountId.flatMap { id in
-            snapshot.accounts.first { $0.profile.profileId == id }
-        } ?? primary
-        guard let account, let monitor = account.monitor ?? account.colabApi?.monitor,
-              let observed = monitor.history.first?.observedWallS
-        else { return nil }
+        let account = accountId == nil ? primary : snapshot.accounts.first { $0.profile.profileId == accountId }
+        guard let account, let observed = account.lastLedgerObservation else { return nil }
         let fromReading = nowWallS > observed ? UInt64(nowWallS - observed) : 0
         guard account.profile.profileId == primary?.profile.profileId else { return fromReading }
         return max(fromReading, effectiveLedgerAgeS(snapshot: snapshot, nowWallS: nowWallS))
@@ -1145,8 +1143,8 @@ public extension SafetyEngine {
             .map { lease in
                 (
                     id: lease.lease_id,
-                    line: "\(lease.lease_id) · GCE · \(lease.owner_id) · "
-                        + "\(lease.machine_type) · \(lease.state.shortLabel)"
+                    line: "\(lease.lease_id) · GCE · \(lease.profile_id) · \(lease.owner_id) · "
+                        + "\(lease.project_id) · \(lease.machine_type) · \(lease.state.shortLabel)"
                 )
             }
         let combined = (openColab + openGce).sorted { $0.id < $1.id }
@@ -1258,7 +1256,7 @@ public extension SafetyEngine {
         let ceiling = reservationMcu(rateMcuH: rateMcuH, ttlS: ttlS, tailS: preGateTailS)
         let openReserved = open.filter { $0.profile_id == profileId }
             .reduce(Int64(0)) { $0 + $1.reserved_mcu }
-        let monitor = account.flatMap { $0.monitor ?? $0.colabApi?.monitor }
+        let monitor = account?.scopedMonitor
         let balance = monitor?.current(at: nowWallS, connected: snapshot.daemonConnected)?.balanceMcu
         let ownerRemaining = snapshot.ownerMonthlyUsage.first { $0.owner_id == ownerId }?.colab_remaining_mcu
             ?? snapshot.owners.first { $0.ownerId == ownerId }?.colabRemainingMcu

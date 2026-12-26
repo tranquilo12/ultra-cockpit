@@ -5,7 +5,8 @@ import UltraCockpitCore
 /// from every stored value.
 private struct AccountDraft: Identifiable {
     let id = UUID()
-    var isNew = true
+    var original: AccountProfileView?
+    var isNew: Bool { original == nil }
     var profileId = ""
     var alias = ""
     var shortCode = ""
@@ -21,7 +22,7 @@ private struct AccountDraft: Identifiable {
     init() {}
 
     init(_ profile: AccountProfileView) {
-        isNew = false
+        original = profile
         profileId = profile.profileId
         alias = profile.alias
         shortCode = profile.shortCode
@@ -63,23 +64,26 @@ struct AccountsGatesView: View {
         .sheet(item: $draft) { AccountSheet(store: store, draft: $0) }
     }
 
+    /// Account management always shows each account. Only the marker follows the selection.
     private var accounts: some View {
-        CCSection(title: "Accounts") {
+        CCSection(title: "Accounts", note: "All accounts") {
             Button("Add account…") { draft = AccountDraft() }
                 .buttonStyle(CCButtonStyle())
         } content: {
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
-                GridRow {
-                    CCHead(text: "Account")
-                    CCHead(text: "Google subject")
-                    CCHead(text: "Colab check")
-                    CCHead(text: "agy CLI")
-                    CCHead(text: "")
+            VStack(alignment: .leading, spacing: 10) {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 9) {
+                    GridRow {
+                        CCHead(text: "Account")
+                        CCHead(text: "Colab check")
+                        CCHead(text: "agy CLI")
+                        CCHead(text: "")
+                    }
+                    ForEach(snapshot.accounts.sorted { $0.profile.displayOrder < $1.profile.displayOrder }) {
+                        CCRule().gridCellUnsizedAxes(.horizontal)
+                        accountRow($0)
+                    }
                 }
-                ForEach(snapshot.accounts.sorted { $0.profile.displayOrder < $1.profile.displayOrder }) {
-                    CCRule().gridCellUnsizedAxes(.horizontal)
-                    accountRow($0)
-                }
+                CCNote("Set active tells the cockpit which account the agy CLI uses. It does not sign in to the CLI, and it does not change the account selection.")
             }
         }
     }
@@ -87,33 +91,54 @@ struct AccountsGatesView: View {
     private func accountRow(_ account: AccountSnapshotView) -> some View {
         let profile = account.profile
         let connected = store.daemonConnected && snapshot.daemonConnected
-        let monitor = account.monitor ?? account.colabApi?.monitor
+        let monitor = account.scopedMonitor
         let now = store.clockWallS
         let checked = monitor?.check.map {
             "Checked \(CockpitFormatters.ageShort(UInt64(max(0, now - $0.checkedWallS)))) ago"
         } ?? "Never checked"
         let current = monitor?.current(at: now, connected: connected)
         let active = account.agy?.isActiveCliAccount == true
-        return GridRow(alignment: .center) {
-            CCPair(
-                top: profile.displayLabel,
-                bottom: (profile.alias.caseInsensitiveCompare(profile.profileId) == .orderedSame
-                    ? "" : "\(profile.profileId) · ")
-                    + "\(profile.colabAuth)\(profile.enabled ? "" : " · disabled")")
-                .ccFill()
-            CCPair(
-                top: profile.verifiedSubjectId ?? "not verified",
-                bottom: account.duplicateOfProfileId.map { "Duplicate of \($0)" } ?? "Unique",
-                bottomTone: account.duplicateOfProfileId == nil ? nil : HudInk.warning(scheme),
-                code: true)
-            CCPair(
-                top: monitor?.connection(at: now, connected: connected) ?? "No monitor",
-                bottom: checked,
-                bottomTone: current == nil ? HudInk.warning(scheme) : nil)
+        let selected = store.selectedAccountId == profile.profileId
+        let meta = [
+            profile.alias.caseInsensitiveCompare(profile.profileId) == .orderedSame ? "" : profile.profileId,
+            profile.colabAuth, profile.enabled ? "" : "disabled", selected ? "in view" : "",
+        ].filter { !$0.isEmpty }.joined(separator: " · ")
+        return GridRow(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(profile.displayLabel).font(CC.strong).foregroundStyle(HudInk.primary(scheme))
+                    Text(meta).font(CC.note).foregroundStyle(HudInk.muted(scheme))
+                }
+                Text(profile.verifiedSubjectId.map { "Google \($0)" } ?? "Google identity not verified")
+                    .font(CC.note.monospacedDigit())
+                    .foregroundStyle(
+                        profile.verifiedSubjectId == nil ? HudInk.warning(scheme) : HudInk.muted(scheme))
+                    .textSelection(.enabled)
+                    .help(profile.verifiedSubjectId ?? "")
+                if let first = account.duplicateOfProfileId {
+                    CCNote("Same Google account as \(store.accountName(first))", tone: HudInk.warning(scheme))
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .ccFill()
+            VStack(alignment: .leading, spacing: 2) {
+                Text(monitor?.connection(at: now, connected: connected) ?? "No monitor")
+                    .font(CC.body)
+                    .foregroundStyle(HudInk.primary(scheme))
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(checked)
+                    .font(CC.note)
+                    .foregroundStyle(current == nil ? HudInk.warning(scheme) : HudInk.muted(scheme))
+            }
+            .ccFill()
             if active {
                 Text("Active")
                     .font(CC.strong)
                     .foregroundStyle(HudInk.accent(scheme))
+                    .padding(.vertical, 5)
+                    .fixedSize()
                     .accessibilityLabel("\(profile.alias) is the active agy account")
             } else {
                 Button("Set active") { store.setActiveAgyAccount(profileId: profile.profileId) }
@@ -122,7 +147,7 @@ struct AccountsGatesView: View {
                     .accessibilityLabel("Set \(profile.alias) as the active agy account")
             }
             HStack(spacing: 6) {
-                Button("Refresh") { store.refreshAccount(profile.profileId) }
+                Button("Check") { store.refreshAccount(profile.profileId) }
                     .buttonStyle(CCButtonStyle())
                     .disabled(store.isBusyAction)
                     .accessibilityLabel("Check Colab for \(profile.alias)")
@@ -134,45 +159,68 @@ struct AccountsGatesView: View {
         }
     }
 
+    // MARK: - Gates
+
     private var gates: some View {
         let byId = Dictionary(snapshot.gates.map { ($0.gateId, $0) }, uniquingKeysWith: { first, _ in first })
-        return CCSection(title: "Safety gates", note: "G1 to G12") {
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                GridRow {
-                    CCHead(text: "Gate")
-                    CCHead(text: "Proves")
-                    CCHead(text: "Status")
-                    CCHead(text: "Verified", numeric: true)
+        let ids = (1...12).map { "G\($0)" }
+        let passing = ids.filter { byId[$0]?.status == .pass }
+        let attention = ids.filter { byId[$0]?.status != .pass }
+        return CCSection(title: "Safety gates", note: "All accounts · \(passing.count) of 12 pass") {
+            VStack(alignment: .leading, spacing: 10) {
+                if !attention.isEmpty { gateGrid(attention, byId) }
+                if !passing.isEmpty {
+                    CCDisclosure(
+                        title: "\(passing.count) passing gate\(passing.count == 1 ? "" : "s")"
+                    ) { gateGrid(passing, byId) }
                 }
-                CCRule().gridCellUnsizedAxes(.horizontal)
-                ForEach((1...12).map { "G\($0)" }, id: \.self) { id in
-                    let gate = byId[id]
-                    let info = CockpitFormatters.gatePlainInfo(id)
-                    let failed = gate?.status == .fail
-                    GridRow {
-                        Text("\(id) · \(info.title)").font(CC.body).lineLimit(1)
-                        Text(info.purpose)
-                            .font(CC.note)
-                            .foregroundStyle(HudInk.muted(scheme))
-                            .lineLimit(1)
-                            .help(gate.map { "\($0.evidenceSummary)\n\($0.detail)" } ?? info.purpose)
-                            .ccFill()
-                        Text(gate?.status.rawValue.uppercased() ?? "NO RECORD")
-                            .font(CC.strong)
-                            .foregroundStyle(
-                                failed ? HudInk.critical(scheme)
-                                    : (gate?.status == .pass ? HudInk.primary(scheme) : HudInk.muted(scheme)))
-                            .accessibilityLabel("\(id) status")
-                            .accessibilityValue(gate?.status.rawValue ?? "No record")
-                        CCNumber(column: "\(id) verified", value: CC.time(gate?.verifiedWallS))
-                    }
+                ForEach(store.enabledAccounts.filter { store.isInScope($0.profile.profileId) }) { account in
+                    CCNote(
+                        "For \(account.profile.alias): G1 \(account.g1Passed ? "passes" : "does not pass"), G11 \(account.g11Passed ? "passes" : "does not pass").",
+                        tone: account.g1Passed && account.g11Passed ? nil : HudInk.warning(scheme))
                 }
             }
         }
     }
 
+    private func gateGrid(_ ids: [String], _ byId: [String: GateRecordView]) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+            ForEach(ids, id: \.self) { id in
+                let gate = byId[id]
+                let info = CockpitFormatters.gatePlainInfo(id)
+                let status = gate?.status
+                GridRow(alignment: .top) {
+                    Text(id).font(CC.strong.monospacedDigit()).foregroundStyle(HudInk.primary(scheme))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(info.title).font(CC.body).foregroundStyle(HudInk.primary(scheme))
+                        CCNote(
+                            info.purpose
+                                + (status == .pass ? "" : gate.map { " \($0.evidenceSummary)." } ?? ""))
+                    }
+                    .help(gate.map { "\($0.evidenceSummary)\n\($0.detail)" } ?? info.purpose)
+                    .ccFill()
+                    Text(status?.rawValue.capitalized ?? "No record")
+                        .font(CC.strong)
+                        .foregroundStyle(
+                            status == .fail ? HudInk.critical(scheme)
+                                : (status == .pass ? HudInk.primary(scheme) : HudInk.warning(scheme)))
+                        .fixedSize()
+                        .accessibilityLabel("\(id) status")
+                        .accessibilityValue(status?.rawValue ?? "No record")
+                    CCNumber(column: "\(id) verified", value: CC.time(gate?.verifiedWallS))
+                        .gridColumnAlignment(.trailing)
+                }
+            }
+        }
+    }
+
+    // MARK: - Host doctor
+
     private var doctor: some View {
-        CCSection(title: "Host doctor", note: "Checked \(CC.time(snapshot.doctor.checkedWallS))") {
+        let checks = snapshot.doctor.checks
+        let failing = checks.filter { !$0.ok }
+        let passing = checks.filter(\.ok)
+        return CCSection(title: "Host doctor", note: "This Mac · checked \(CC.time(snapshot.doctor.checkedWallS))") {
             HStack(spacing: 6) {
                 Button("Run probes") { store.runProbes() }
                 Button("Run doctor") { store.runDoctor() }
@@ -180,31 +228,36 @@ struct AccountsGatesView: View {
             .buttonStyle(CCButtonStyle())
             .disabled(store.isBusyAction || !store.daemonConnected)
         } content: {
-            if snapshot.doctor.checks.isEmpty {
-                CCNote("No doctor result yet.")
-            } else {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                    GridRow {
-                        CCHead(text: "Category")
-                        CCHead(text: "Check")
-                        CCHead(text: "Result", numeric: true)
-                    }
-                    CCRule().gridCellUnsizedAxes(.horizontal)
-                    ForEach(snapshot.doctor.checks) { check in
-                        GridRow {
-                            Text(check.category).font(CC.body).lineLimit(1)
-                            Text(check.summary)
-                                .font(CC.body)
-                                .lineLimit(2)
-                                .help(check.detail)
-                                .ccFill()
-                            Text(check.ok ? "OK" : "ATTENTION")
-                                .font(CC.strong)
-                                .foregroundStyle(check.ok ? HudInk.primary(scheme) : HudInk.warning(scheme))
-                                .accessibilityLabel("\(check.summary) result")
-                                .accessibilityValue(check.ok ? "OK" : "Needs attention")
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 10) {
+                if checks.isEmpty { CCNote("No doctor result yet.") }
+                if !failing.isEmpty { doctorGrid(failing) }
+                if !passing.isEmpty {
+                    CCDisclosure(
+                        title: "\(passing.count) passing check\(passing.count == 1 ? "" : "s")"
+                    ) { doctorGrid(passing) }
+                }
+            }
+        }
+    }
+
+    private func doctorGrid(_ checks: [DoctorCheckView]) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+            ForEach(checks) { check in
+                GridRow(alignment: .top) {
+                    CCNote(check.category.capitalized).fixedSize()
+                    Text(check.summary)
+                        .font(CC.body)
+                        .foregroundStyle(HudInk.primary(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(check.detail)
+                        .ccFill()
+                    Text(check.ok ? "OK" : "Needs attention")
+                        .font(CC.strong)
+                        .foregroundStyle(check.ok ? HudInk.primary(scheme) : HudInk.warning(scheme))
+                        .fixedSize()
+                        .gridColumnAlignment(.trailing)
+                        .accessibilityLabel("\(check.summary) result")
+                        .accessibilityValue(check.ok ? "OK" : "Needs attention")
                 }
             }
         }
@@ -222,7 +275,8 @@ private struct AccountSheet: View {
     @FocusState private var firstFocused: Bool
 
     var body: some View {
-        let problems = SafetyEngine.accountFormProblems(draft.request)
+        let problems = CockpitStore.accountProblems(
+            draft.request, replacing: draft.original, in: store.daemonConnected ? store.snapshot : nil)
         VStack(alignment: .leading, spacing: 10) {
             Text(draft.isNew ? "Add account" : "Edit account \(draft.profileId)")
                 .font(CC.heading)
@@ -272,7 +326,7 @@ private struct AccountSheet: View {
                     failure = nil
                     let request = draft.request
                     Task {
-                        let result = await store.upsertAccount(request)
+                        let result = await store.upsertAccount(request, replacing: draft.original)
                         working = false
                         if result.ok {
                             dismiss()

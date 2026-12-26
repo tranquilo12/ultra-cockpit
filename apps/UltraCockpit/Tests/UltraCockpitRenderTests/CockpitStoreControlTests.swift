@@ -84,6 +84,19 @@ final class CockpitStoreControlTests: XCTestCase {
             ])
     }
 
+    func testGceApprovalShowsTheAccountAndProject() throws {
+        let spec = GceBuildSpec(
+            profile_id: "lsc", owner_id: "build", project_id: "fixture-project", zone: "zone-a",
+            machine_type: "e2-standard-8", provisioning_model: .standard, disk_size_gb: 60,
+            vm_image: "image", service_account: "fixture", network: "network", bootstrap_sha256: sha,
+            bundle_gcs_uri: "gs://fixture/test", bundle_generation: "1", bundle_sha256: sha,
+            output_gcs_prefix: "gs://fixture/out", sleep_policy: .stopOnSleep)
+        let prompt = try HumanAuthBridge.reason(for: .approveGceBuild(
+            GceApprovalRequest(spec: spec, max_ttl_s: 600, max_reservation_uusd: 500_000, expires_wall_s: 100)))
+        XCTAssertTrue(prompt.contains("account lsc"))
+        XCTAssertTrue(prompt.contains("project fixture-project"))
+    }
+
     func testStopsDisconnectAndUngatedRequestsNeverAskForTouchId() {
         let ungated: [PublicIpcRequest] = [
             // Tier 1: a stop must never wait for a prompt.
@@ -187,7 +200,245 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertNil(store.lastAdmission)
     }
 
+    func testOldApprovalReplyCannotRestoreStateAfterADaemonRestart() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 20))
+        defer { close(daemon, store) }
+        let approval = fixtures.approval(
+            "old", kind: .runtime, owner: "ultra-cockpit", ttl: 600, ceiling: 7_443)
+        let summary = String(decoding: try JSONEncoder().encode(approval), as: UTF8.self)
+        let gate = daemon.enqueueHeldReply("ApproveRuntime", payload: "{\"ApprovalIssued\":\(summary)}")
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            HumanAuthProof(policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                           authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+        let request = runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 600)
+        let task = Task { await store.approveRuntime(request) }
+        try await wait("approval reaches original daemon") { !daemon.received("ApproveRuntime").isEmpty }
+        try daemon.writeStatusPage(snapshotSeq: 1, capturedWallS: fixtures.now, instanceId: 0xAAA)
+        try daemon.push(oneLeaseSnapshot(sequence: 1))
+        try await wait("new daemon responds") { store.snapshot?.snapshotSeq == 1 }
+        gate.signal()
+        let result = await task.value
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(store.issuedRuntimeApprovals.isEmpty)
+    }
+
+    func testAProfileCannotBorrowAnotherAccountsBalanceOrReadingAge() throws {
+        let profiles = fixtures.accounts()
+        let other = try XCTUnwrap(profiles.last?.monitor)
+        let mixed = AccountSnapshotView(profile: profiles[0].profile, monitor: other)
+        let snapshot = fixtures.snapshot(accounts: [mixed])
+        let estimate = SafetyEngine.estimateLaunch(
+            snapshot: snapshot, profileId: "per", ownerId: "ultra-cockpit",
+            rateMcuH: 2_977, ttlS: 600, nowWallS: fixtures.now)
+        XCTAssertNil(estimate.balanceMcu)
+        XCTAssertNil(estimate.postAdmissionMcu)
+        XCTAssertNil(SafetyEngine.knownLedgerAgeS(snapshot: snapshot, accountId: "per", nowWallS: fixtures.now))
+        XCTAssertNil(SafetyEngine.knownLedgerAgeS(
+            snapshot: fixtures.snapshot(), accountId: "removed", nowWallS: fixtures.now))
+    }
+
+    func testOnlyEnabledProfileUsesItsOwnCachedQuotaAndSpend() async throws {
+        let lsc = try XCTUnwrap(fixtures.accounts().last)
+        let (daemon, store) = try await connected(fixtures.snapshot(accounts: [lsc]))
+        defer { close(daemon, store) }
+        XCTAssertTrue(store.accountScopeOptions.isEmpty)
+        XCTAssertEqual(store.displayedAccount?.profile.profileId, "lsc")
+        XCTAssertEqual(store.scopedAgyQuota, lsc.agy?.quota)
+        XCTAssertFalse(store.agyIsLiveForScope)
+        XCTAssertTrue(store.agyScopeTag.hasPrefix("Inactive"))
+        XCTAssertEqual(store.scopedGcpSpentUusd, lsc.gcpSpentUusd)
+        XCTAssertNil(store.scopedGcpBilling)
+    }
+
+    func testLastProfileRemovalClearsTheSavedChoice() async throws {
+        let (daemon, store) = try await connected(fixtures.snapshot(sequence: 1))
+        defer { close(daemon, store) }
+        store.selectedAccountId = "lsc"
+        try daemon.push(fixtures.snapshot(sequence: 2, accounts: []))
+        try await wait("no profiles") { store.snapshot?.snapshotSeq == 2 }
+        XCTAssertNil(store.selectedAccountId)
+        XCTAssertNil(store.selectedAccount)
+    }
+
+    func testLateRefreshDoesNotRestoreAnotherDaemonsProfiles() async throws {
+        let old = fixtures.snapshot(sequence: 100)
+        let (daemon, store) = try await connected(old)
+        defer { close(daemon, store) }
+        store.selectedAccountId = "lsc"
+        let gate = daemon.enqueueHeldReply(
+            "RefreshColabAccount", payload: try StandInDaemon.snapshotPayload(old))
+        store.syncTelemetry(colabOnly: true)
+        try await wait("refresh reaches the old daemon") { !daemon.received("RefreshColabAccount").isEmpty }
+        try daemon.writeStatusPage(snapshotSeq: 1, capturedWallS: fixtures.now, instanceId: 0xB0B)
+        try daemon.push(fixtures.snapshot(sequence: 1, accounts: [fixtures.accounts()[0]]))
+        try await wait("new profiles arrive") { store.snapshot?.snapshotSeq == 1 }
+        gate.signal()
+        try await wait("late refresh ends") { !store.isBusyAction }
+        XCTAssertEqual(store.snapshot?.snapshotSeq, 1)
+        XCTAssertEqual(store.enabledAccounts.map(\.id), ["per"])
+    }
+
+    func testAccountSwitchAndReturnDuringApprovalRequiresNewReview() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        store.selectedAccountId = "per"
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            await MainActor.run {
+                store.selectedAccountId = "lsc"
+                store.selectedAccountId = "per"
+            }
+            return HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+        defer { store.authorizerForTesting = nil }
+        let result = await store.approveRuntime(runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 600))
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(daemon.received("ApproveRuntime").isEmpty)
+    }
+
+    func testIdentityMismatchDuringApprovalStopsBeforeDispatch() async throws {
+        let (daemon, store) = try await connected(fixtures.snapshot(sequence: 1))
+        defer { close(daemon, store) }
+        let accounts = fixtures.accounts()
+        let mixed = AccountSnapshotView(profile: accounts[0].profile, monitor: accounts[1].monitor)
+        let changed = fixtures.snapshot(sequence: 2, accounts: [mixed, accounts[1]])
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            try daemon.push(changed)
+            try await self.wait("changed identity arrives") { store.snapshot?.snapshotSeq == 2 }
+            return HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+        defer { store.authorizerForTesting = nil }
+        let result = await store.approveRuntime(runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 600))
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(daemon.received("ApproveRuntime").isEmpty)
+    }
+
+    func testAddAccountCannotReplaceAProfileOrReuseItsShortCode() async throws {
+        let (daemon, store) = try await connected(fixtures.snapshot(sequence: 1))
+        defer { close(daemon, store) }
+        store.authorizerForTesting = { _ in
+            XCTFail("An existing ID or short code must fail before authentication")
+            throw HumanAuthError.notHumanGated
+        }
+        for (id, code) in [("per", "NEW"), ("new", "LSC")] {
+            let result = await store.upsertAccount(AccountUpsertRequest(
+                profile_id: id, alias: "New", short_code: code, colab_auth: "oauth",
+                keychain_service: "test", keychain_account: id, gcp_project_id: nil,
+                bq_billing_table: nil, gcloud_config: nil, adc_credentials_path: nil, enabled: true))
+            XCTAssertFalse(result.ok)
+        }
+        XCTAssertTrue(daemon.received("UpsertAccount").isEmpty)
+    }
+
+    func testHiddenPanelCannotOverwriteANewProfileDuringAuthorization() async throws {
+        let initial = fixtures.snapshot(sequence: 1, accounts: [fixtures.accounts()[0]])
+        let (daemon, store) = try await connected(initial)
+        defer { close(daemon, store) }
+        let newProfiles = fixtures.snapshot(sequence: 2, alert: "Second profile arrived")
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            await MainActor.run { store.isPanelVisible = false }
+            try daemon.push(newProfiles)
+            try await self.wait("hidden update") { store.persistentStopAlert == "Second profile arrived" }
+            return HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+        defer { store.authorizerForTesting = nil }
+        let result = await store.upsertAccount(AccountUpsertRequest(
+            profile_id: "lsc", alias: "New", short_code: "NEW", colab_auth: "oauth",
+            keychain_service: "test", keychain_account: "lsc", gcp_project_id: nil,
+            bq_billing_table: nil, gcloud_config: nil, adc_credentials_path: nil, enabled: true))
+        XCTAssertEqual(store.snapshot?.snapshotSeq, 1, "The hidden surface must keep its old data")
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(daemon.received("UpsertAccount").isEmpty)
+    }
+
+    func testBadGceStopReplyReloadsStatusBeforeReturning() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        daemon.reply("GetGceStatus", payload: Self.emptyGce)
+        await store.refreshGceStatus()
+        let count = daemon.received("GetGceStatus").count
+        daemon.reply("StopGceBuilds", payload: "{")
+        let result = await store.stopGceBuilds(leaseIds: ["gce-1"], reason: "test")
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(daemon.received("GetGceStatus").count, count + 1)
+        XCTAssertNotNil(store.gceStatus)
+        XCTAssertTrue(store.canConfirmStopAll)
+    }
+
+    func testJoinedGceStatusIsVisibleWhenEachCallerReturns() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        await store.refreshGceStatus()
+        let count = daemon.received("GetGceStatus").count
+        let gate = daemon.enqueueHeldReply("GetGceStatus", payload: Self.emptyGce)
+        let first = Task { await store.refreshGceStatus() }
+        try await wait("status request") { daemon.received("GetGceStatus").count > count }
+        // The main actor releases the reply only after this caller joins the first.
+        Task { @MainActor in gate.signal() }
+        let status = await store.refreshGceStatus()
+        XCTAssertNotNil(status)
+        XCTAssertEqual(store.gceStatus, status)
+        _ = await first.value
+        XCTAssertEqual(daemon.received("GetGceStatus").count, count + 1)
+    }
+
+    func testReopeningNeedsAFreshGceListBeforeStopAll() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        daemon.reply("GetGceStatus", payload: Self.emptyGce)
+        _ = await store.refreshGceStatus()
+        XCTAssertTrue(store.canConfirmStopAll)
+        store.isPanelVisible = false
+        let gate = daemon.enqueueHeldReply("GetGceStatus", payload: Self.emptyGce)
+        store.isPanelVisible = true
+        XCTAssertFalse(store.canConfirmStopAll)
+        gate.signal()
+        try await wait("new GCE list arrives") { store.canConfirmStopAll }
+    }
+
     // MARK: - Tier 1 never waits
+
+    func testStopAllChecksTheReviewedSetAtDispatchAcrossAccounts() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        let id = MatrixFixtures.activeLease
+        daemon.reply("StopAllConfirmed", payload: stopAccepted([id]))
+        XCTAssertNil(store.gceStatus)
+        store.stopAllConfirmed(expectedLeaseIds: [id], reason: "no GCE observation")
+        try await wait("first action settled") { !store.isStoppingAction }
+        XCTAssertTrue(daemon.received("StopAllConfirmed").isEmpty)
+
+        daemon.reply("GetGceStatus", payload: Self.emptyGce)
+        _ = await store.refreshGceStatus()
+        store.selectedAccountId = "per"
+        let second = MatrixFixtures.tpuLease
+        try daemon.push(fixtures.snapshot(sequence: 2, leases: [
+            fixtures.lease(id, state: .active),
+            fixtures.lease(second, state: .active, profile: "lsc")
+        ]))
+        try await wait("new lease arrives") { store.snapshot?.snapshotSeq == 2 }
+        store.stopAllConfirmed(expectedLeaseIds: [id], reason: "stale confirmation")
+        try await wait("second action settled") { !store.isStoppingAction }
+        XCTAssertTrue(daemon.received("StopAllConfirmed").isEmpty)
+        daemon.reply("StopAllConfirmed", payload: stopAccepted([id, second]))
+        store.stopAllConfirmed(expectedLeaseIds: [id, second], reason: "reviewed both accounts")
+        try await wait("stop reaches daemon") { !store.isStoppingAction }
+        XCTAssertEqual(daemon.received("StopAllConfirmed").count, 1)
+        XCTAssertEqual(daemon.received("StopAllConfirmed").first?["expected_lease_ids"] as? [String],
+                       [id, second].sorted())
+    }
+
+    private static let emptyGce = #"{"GceStatus":{"gce_leases":[],"pending_gce_approvals":[],"open_count":0}}"#
 
     func testStopsSucceedWhileASlowSyncIsStillInFlight() async throws {
         let lease = fixtures.lease(MatrixFixtures.activeLease, state: .active)
@@ -197,6 +448,8 @@ final class CockpitStoreControlTests: XCTestCase {
         await store.connectRuntime(leaseId: lease.lease_id)
         XCTAssertNotNil(store.activeConnectionsByLeaseId[lease.lease_id])
 
+        daemon.reply("GetGceStatus", payload: Self.emptyGce)
+        _ = await store.refreshGceStatus()
         daemon.hold("SyncTelemetryWait")
         daemon.reply("StopSelected", payload: stopAccepted([lease.lease_id]))
         daemon.reply("StopAllConfirmed", payload: stopAccepted([lease.lease_id]))
@@ -320,7 +573,7 @@ final class CockpitStoreControlTests: XCTestCase {
             alert: String(repeating: "Stop not confirmed. Check it in Google Colab. ", count: 12))
         let (daemon, store) = try await connected(snapshot)
         defer { close(daemon, store) }
-        store.isPopoverOpen = true
+        store.isPanelVisible = true
         store.statusBanner = String(repeating: "Sync failed: the daemon did not answer. ", count: 8)
 
         var measured = CGSize.zero
@@ -401,7 +654,7 @@ final class CockpitStoreControlTests: XCTestCase {
         // Both come from UserDefaults, so an earlier test could leave another value.
         store.selectedAccountId = nil
         store.activeTab = .overview
-        store.isControlCentreOpen = true
+        store.isPanelVisible = true
         store.start()
         try await wait("the first snapshot") { store.snapshot != nil }
         return (daemon, store)
@@ -439,6 +692,36 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertEqual(store.activeConnectionsByLeaseId.count, 1)
         XCTAssertEqual(store.issuedRuntimeApprovals.count, 1)
         XCTAssertNotNil(store.lastAdmission)
+    }
+
+    func testAnotherSelectedProfileBlocksTheLaunchBeforeIPC() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        store.selectedAccountId = "lsc"
+        let result = await store.requestRuntime(launch(approvalId: "per-only"))
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(daemon.received("RequestRuntime").isEmpty)
+    }
+
+    func testChangingScopeWhileAuthenticatingCancelsTheApproval() async throws {
+        let (daemon, store) = try await connected(oneLeaseSnapshot(sequence: 1))
+        defer { close(daemon, store) }
+        store.selectedAccountId = "per"
+        let proofTime = fixtures.now
+        store.authorizerForTesting = { request in
+            await MainActor.run {
+                XCTAssertTrue(store.isAuthenticating)
+                store.selectedAccountId = "lsc"
+            }
+            return HumanAuthProof(
+                policy_nonce: "nonce", canonical_request_sha256: try request.canonicalRequestHash(),
+                authenticated_wall_s: proofTime, biometry_or_passcode: "passcode")
+        }
+        defer { store.authorizerForTesting = nil }
+        let result = await store.approveRuntime(runtimeApproval(.interactiveCompute, .stopOnSleep, ttl: 600))
+        XCTAssertFalse(store.isAuthenticating)
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(daemon.received("ApproveRuntime").isEmpty)
     }
 
     func testHumanAuthFinishedCallbackFiresOnApprovalSuccessAndFailure() async throws {
@@ -591,7 +874,7 @@ final class CockpitStoreControlTests: XCTestCase {
         XCTAssertNil(store.persistentStopAlert)
     }
 
-    private func wait(_ what: String, until condition: () -> Bool) async throws {
+    private func wait(_ what: String, until condition: @MainActor () -> Bool) async throws {
         for _ in 0..<500 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(10))
