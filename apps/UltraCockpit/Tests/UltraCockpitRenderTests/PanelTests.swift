@@ -171,6 +171,64 @@ extension PanelTests {
         XCTAssertFalse(store.isPanelVisible)
     }
 
+    func testAccountPickerAndKeyboardTabsUseTheSameLaunchTarget() async throws {
+        _ = NSApplication.shared
+        let daemon = try StandInDaemon()
+        let store = CockpitStore(socketPath: daemon.socketPath, shmPath: daemon.shmPath)
+        let delegate = AppDelegate(store: store)
+        defer { delegate.closeHUD(); store.stop(); daemon.remove() }
+        try daemon.snapshot(MatrixFixtures().snapshot())
+        try daemon.start()
+        store.selectedAccountId = "per"
+        store.activeTab = .services
+        store.start()
+        delegate.openHUD()
+        store.isPinned = true
+        try await waitFor { store.snapshot != nil }
+        delegate.openControlCentre()
+        let panel = try XCTUnwrap(delegate.hudPanel)
+        let host = try XCTUnwrap(panel.contentView)
+        func picker(_ view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl, control.segmentCount == 3,
+               control.label(forSegment: 2) == "LSC" { return control }
+            for child in view.subviews {
+                if let found = picker(child) { return found }
+            }
+            return nil
+        }
+        func selectAccount(_ segment: Int) throws {
+            let control = try XCTUnwrap(picker(host))
+            control.selectedSegment = segment
+            XCTAssertTrue(control.sendAction(control.action, to: control.target))
+        }
+        func selectTab(_ number: String) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, characters: number, charactersIgnoringModifiers: number,
+                isARepeat: false, keyCode: 0))
+            XCTAssertTrue(panel.performKeyEquivalent(with: event))
+        }
+        func text() -> String { LaunchScopeTests.collectRenderedTexts(in: host).joined(separator: "\n") }
+        try await waitFor { text().contains("Personal (per)") && text().contains("742.300") }
+        try selectAccount(2)
+        try await waitFor { store.selectedAccountId == "lsc" && text().contains("318.600") }
+        XCTAssertFalse(text().contains("742.300"))
+        XCTAssertTrue(text().contains("Active agy CLI: Personal"))
+        try selectTab("1")
+        try await waitFor { !text().contains("LSC (lsc)") }
+        try selectTab("4")
+        try await waitFor { text().contains(MatrixFixtures.perSubject) }
+        try selectTab("2")
+        try await waitFor { text().contains("LSC (lsc)") && text().contains("318.600") }
+        XCTAssertFalse(text().contains("742.300"))
+        try selectAccount(0)
+        try await waitFor { store.selectedAccountId == nil && text().contains("Choose one target account") }
+        XCTAssertFalse(text().contains("318.600") || text().contains("742.300"))
+        XCTAssertTrue(panel.contentView === host)
+        XCTAssertTrue(daemon.received("ApproveRuntime").isEmpty)
+    }
+
     func testImmediateReversalDoesNotLeaveAWideSummary() async throws {
         _ = NSApplication.shared
         let daemon = try StandInDaemon()
