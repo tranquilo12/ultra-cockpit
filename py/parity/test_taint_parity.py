@@ -25,6 +25,8 @@ MIGRATIONS = (
     "0004_colab_monitor.sql",
     "0005_multi_account.sql",
     "0006_runtime_control.sql",
+    "0007_agy_account_identity.sql",
+    "0008_gce_compute.sql",
 )
 
 
