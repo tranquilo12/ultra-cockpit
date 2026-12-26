@@ -9,7 +9,7 @@ Strict hexagonal dependency boundaries enforcing single-writer ledger safety:
 | Component | Responsibility |
 |---|---|
 | `crates/ultra-domain` | Pure deterministic math: exact checked `u128` mCU ceiling, `MicroUsd`, `B-E-L-W-T` + overrun proof, 8-state lease FSM, two-axis taint lattice, 12-owner conservation, `bench_receipts.verdict`. Zero I/O/SQL/HTTP/clocks. |
-| `crates/ultra-contract` | Versioned IPC protocol (`v2`) with `"UC" + u32_le + postcard` binary framing & JSON lines, `Arc<CockpitSnapshot>`, `KillOutcome`, `DoctorReport`, `SearchHitView`, and 4 KiB zero-syscall `mmap` seqlock shared header (`status.shm`). |
+| `crates/ultra-contract` | Versioned IPC protocol (v3 snapshots and v4 control requests) with `"UC" + u32_le + postcard` binary framing & JSON lines, `Arc<CockpitSnapshot>`, `KillOutcome`, `DoctorReport`, `SearchHitView`, and 4 KiB zero-syscall `mmap` seqlock shared header (`status.shm`). |
 | `crates/ultra-store` | SQLite 3.54+ `STRICT` + `WAL` + checksummed migrations (v4 Colab history, v3 covering indexes, `prepare_cached`, 64 MiB mmap), single-writer `LedgerWriter` (`BEGIN IMMEDIATE`, `trusted_schema=OFF`, `recursive_triggers=ON`), short-transaction `mode=ro` `LedgerReader`, and read-only `rag.db` FTS search (`search_rag_db`). |
 | `crates/ultra-engine` | Admission coordinator, 1,200 s settlement enforcement, zero-fork macOS dual-clock (`mach_absolute_time` + `mach_continuous_time` + cached `kern.bootsessionuuid` + 50 ms wall anchor, `19.5 ns` p50) sleep-gap & reboot recovery. |
 | `crates/ultra-gates` | Read-only host diagnostics (`ultra doctor`) across five macOS credential dirs, `litellm-platform` loopback check, stat-inode L1/L2 cached host binaries (`<sdk_root>/VERSION` for `gcloud`), fail-safe non-blocking idle port pre-check, native macOS `libproc` listener inspection, and G9/G10/G12 probes. |
@@ -37,22 +37,34 @@ Build and install both `ultra-daemon` and the menu bar HUD via LaunchAgents (`lo
 ./apps/UltraCockpit/build_app.sh
 ```
 
-Release 1 monitors Colab. It cannot start, connect to, stop, or settle a runtime. All twelve admission checks remain in effect.
-The daemon and the menu bar application use IPC version 2. Update them together.
+The menu bar application uses IPC version 4 for control requests. Update the application and daemon together.
 
-- The Usage tab shows the account balance, rate, assignment count, and observation age. Select **Refresh** to check Colab only.
-- The **Manual** control saves a local note. A note cannot change the Google balance, verify a release, or authorize compute.
-- Expand **Runtimes, budgets and history** to see external runtimes, eligible hardware, local project limits, and recent account observations.
-- The time estimate uses the observed account rate and the 80 CU floor. It assumes a constant rate and no grant changes.
-- A failed check makes the previous reading stale. A new account has separate history. Local reservations remain in the ledger without an account assignment.
+- Select **Control Centre** or press **⌘O** to expand the menu bar panel.
+- Select **Collapse** or press **Escape** to return to the compact panel. An open sheet receives Escape first.
+- Select **Pin** to keep the panel on the desktop. Both sizes keep the same account selection.
+- Use **Usage** for quota and balances, **Services** for local services and costs, and **Checks** for diagnostics.
+
+The account selector controls the displayed data and the launch target. It does not change the active command-line interface (CLI) account.
+With multiple profiles and **All** selected, choose one target before launch.
+The panel opens the most urgent task first. New data does not change the open tab.
+
+| Tab | Shortcut | Task |
+|---|---|---|
+| Runtimes & Stop | ⌘1 | Check stop progress or stop one runtime. **Stop All** includes all profiles and GCE builds. |
+| Launch & Calibration | ⌘2 | Check the profile, cost and sleep policy. Approve the request before launch. |
+| Budgets & Settlements | ⌘3 | Compare project limits with charges. Check settlements for the selected account. |
+| Accounts & Gates | ⌘4 | Check the active CLI account, duplicate identities and failed checks. |
+
+After an app restart, **Form values** identifies entries from the current form. The daemon checks the approval before launch.
 
 The adapter requires the Python environment of `google-colab-cli` 0.8.1. The daemon reads an existing OAuth credential from the macOS Keychain.
 It does not initiate sign-in or save tokens. Set `ULTRA_COLAB_AUTH=adc` only for user ADC credentials. The daemon never changes the selected credential source.
-The account label shows the first ten characters of the Google subject digest. The CLI supplies consumption through its internal service.
+The account view shows the verified Google ID when available. The CLI supplies consumption through its internal service.
 The public Colab API supplies [runtime inventory](https://developers.google.com/colab/api/reference/rest/v1beta/runtimes/list), [hardware eligibility](https://developers.google.com/colab/api/reference/rest/v1beta/runtimespecs/list), and [subscription](https://developers.google.com/colab/api/reference/rest/v1beta/TopLevel/getSubscription).
 An inventory error does not invalidate a separate consumption reading. Eligibility does not guarantee capacity.
 
-For an offline build, use `./apps/UltraCockpit/build_app.sh --no-install`. This command puts the application in `apps/UltraCockpit/.build/staging` and the Rust binaries in `target/r1-offline/release`.
+For a local test build, use `./apps/UltraCockpit/build_app.sh --no-install --adhoc-sign`.
+This command stages the application and both Rust binaries in `apps/UltraCockpit/.build/staging`.
 It does not start the daemon, install a LaunchAgent, or replace the installed application.
 
 ## Headless CLI & Local Mode
@@ -99,8 +111,11 @@ cargo build --locked --release --bin ultra --bin ultra-daemon
 "$HOME/.local/share/uv/tools/google-colab-cli/bin/python" -I -B crates/ultra-control/src/test_colab_observe.py
 
 # Test Swift with an isolated daemon and a temporary ledger.
-./apps/UltraCockpit/build_app.sh --no-install
-ULTRA_TEST_DAEMON="$PWD/target/r1-offline/release/ultra-daemon" swift test --package-path apps/UltraCockpit
+./apps/UltraCockpit/build_app.sh --no-install --adhoc-sign
+ULTRA_TEST_DAEMON="$PWD/apps/UltraCockpit/.build/staging/current/ultra-daemon" swift test --package-path apps/UltraCockpit
+
+# Draw the menu panel and the Control Centre with synthetic data in both themes.
+ULTRA_RENDER_MATRIX_DIR="$PWD/apps/UltraCockpit/.build/panel-final" swift test --package-path apps/UltraCockpit --filter VisualMatrixTests
 
 # Standardized backend benchmark suite (isolated temp DB/UDS/SHM; add --live-cloud for live GCP/agy)
 cargo build --locked --release --bin ultra-bench

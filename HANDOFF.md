@@ -1,9 +1,94 @@
-# Ultra Cockpit · Release 1.1 verification · 16 December 2026
+# Ultra Cockpit · Control Centre · 26 December 2026
+
+The menu bar panel now expands in place and keeps the selected account.
+The local test build passed its checks. The installed app and ledger did not change.
+
+## Panel checks
+
+The owner cancelled the website wait. The Control Centre took priority. This work has no roadmap wave.
+
+| Operator task | Original behaviour at `7eb7681` | Local evidence |
+|---|---|---|
+| Open the panel and return to the menu | A separate window opened. | `PanelTests` checks the same window number, view, pin, screen bounds and Escape key. |
+| Stop a runtime | A failed stop still said “Stopping”. | Both sizes show the attempt count and **Retry Stop**. Only the reviewed set of leases reached the test daemon. |
+| Approve a launch | The form could select the first account. | The native picker test selects Personal, LSC and All. It checks the balance after ⌘1, ⌘4 and ⌘2. |
+| Review a charge | All 13 test owners came before settlements. | Image 07 shows five active owners first. The disclosure control lists the other eight. |
+| Check identity | One profile could show another account’s data. | Tests cover mismatched Google IDs and the sole enabled profile. Image 06 distinguishes LSC from the Personal CLI login. |
+
+## Design and safety checks
+
+Opus 5.6 worked on the design. Gemini Carbon worked on account safety. Astra 6.3 reviewed each stage.
+Local logs and images use the prefix `apps/UltraCockpit/.build/panel-`. The interactive comparison is `panel-progress.html`.
+
+| Pass | Design evidence | Account and stop tests | Expand / collapse |
+|---|---|---:|---:|
+| Original | `before/` has 16 images. Both screen edges failed in `red.log`. | — | — |
+| 1 | `opus-1/` shows the account picker and fixed footer. The stop history fell below the list. | 5 | 282 / 233 ms |
+| 2 | `opus-2/` shows glass controls and shorter rows. The offline view and launch form still had faults. | 12 | 285 / 238 ms |
+| Final | `final/` has 22 images. The stop history comes first. The Touch ID button fits at both sizes. | 16 | 362 / 262 ms |
+
+Each count includes only tests in `CockpitStoreControlTests` that first failed in a `panel-*-red.log` file and then passed.
+The respective logs are `opus-1.log`, `carbon-pass.log` and `final.log`. Each pass adds tests.
+The second log also shows six failed assertions in three other tests. The final run passed all three.
+Each time pair comes from one debug run with animation in `opus-1.log`, `opus-2.log` or `final.log`.
+The final run took longer. These samples cannot establish release performance.
+
+- Pass 1 blocked two wrong-account requests and two stale or incomplete Stop All requests. A late approval cannot restore an old daemon snapshot.
+- Pass 2 checked duplicate IDs, changed Google identities, old refresh replies and GCE data after the panel reopens.
+- The final pass corrected the sole profile’s quota and spend. It also changed account edits and GCE status recovery.
+- The last Astra review found no blocker in these fixes. Its evidence review identified a missing GCE label test in the first count. The table includes it.
+
+## Build and verification
+
+The local commits `f325d6c` and `b9064da` correct old expectations in `IpcV4ClientTests.swift` and `py/parity/test_taint_parity.py`.
+Commit `2a17ba6` changes the app, shared monitor checks and tests under `apps/UltraCockpit`. Commit `ef6ef96` adds the native picker test in `PanelTests.swift`.
+The staged app uses `2a17ba6`. The later changes affect tests and documentation only.
+
+- Swift passed 99 tests in `panel-final.log` and again with the staged daemon in `panel-signed-daemon.log`. All three Swift module imports passed.
+- Rust passed 503 tests, including 14 offline journeys. The Python adapter passed 17 tests. Pyright and 9,216 parity comparisons passed.
+- `build_app.sh --no-install --adhoc-sign` staged `20261226T131151Z-2a17ba6`. Signature checks passed for the app and both binaries.
+- The staged app used isolated socket and shared memory paths. It started as a menu bar app and exited with status 0.
+- The installed release remained `20261221T104330Z-d809611`. No test initiated a live provider operation.
+
+To repeat the panel checks from the repository root, run this command after the local build in the README.
+
+```sh
+ULTRA_TEST_DAEMON="$PWD/apps/UltraCockpit/.build/staging/current/ultra-daemon" \
+ULTRA_RENDER_MATRIX_DIR="$PWD/apps/UltraCockpit/.build/panel-final" \
+swift test --package-path apps/UltraCockpit
+```
+
+The images use synthetic accounts and a flat background. The tests substitute a local authorization response for Touch ID.
+Live glass over wallpaper, Reduce Transparency, Increase Contrast, VoiceOver and the physical sensor still need a desktop check.
+The daemon supplies a shared hardware catalogue. The profile checks and final admission decision remain separate.
+After restart, the approval summary omits the job label, workload and sleep policy. The panel labels entries from the form and the daemon checks them.
+The local release uses an ad hoc signature. A live installation requires the normal signing identity and a separate installation decision.
+
+Repository state before the documentation commit follows. This session did not change the linked audit worktree.
+
+```text
+repository: /Users/shriramsunder/Projects/ultra-cockpit
+branch: main; no upstream
+changed paths: 2
+  M HANDOFF.md
+   M README.md
+linked worktrees: 1
+  /Users/shriramsunder/.t3-voice/worktrees/ultra-cockpit/fix-audit-ultra-cockpit-7909683950e1aa44 b9064da [fix/audit-ultra-cockpit-1226-23]
+orch runs: 0
+drift check: clean
+ef6ef96 Test the account picker and keyboard shortcuts across Control Centre tabs
+2a17ba6 Keep the Control Centre in one menu panel and verify the account before each launch
+b9064da Test the ledger after the account identity and GCE migrations
+f325d6c Check the RedOrca budget in new daemon snapshots
+7eb7681 fix: compare exact trimmed operation name in get_zone_operation (P1-E)
+```
+
+## Historical record · Release 1.1 verification · 16 December 2026
 
 The installed Mac menu showed Colab Pro+, 1,400.00 compute units (CU) and 11 eligible configurations.
 The Colab refresh and the next automatic check returned the same values.
 
-## Resume here
+### Release 1.1 resume instructions
 
 Read [Release 1 acceptance tests](ULTRA_COCKPIT_ASSESSMENT.md#11-proposed-releases).
 V01, the live account check, now includes direct inspection of the installed menu.
