@@ -376,7 +376,7 @@ extension PanelTests {
             if let scroller = view as? NSScrollView { return scroller }
             return view.subviews.lazy.compactMap { scroll(in: $0) }.first
         }
-        func observe(_ name: String, _ action: () -> Void) async throws {
+        func observe(_ name: String, changesSize: Bool = false, _ action: () -> Void) async throws {
             let start = CACurrentMediaTime()
             var previous = start
             var largestGap = 0.0
@@ -395,8 +395,15 @@ extension PanelTests {
                 }
             } while previous - actionEnd < 0.4 || ((root as? PanelViewport)?.destination != nil && previous - start < 2)
             print("Panel \(name) · synchronous action \(Int((actionEnd - start) * 1000)) ms")
-            if !edgeWidths.isEmpty {
-                print("Panel \(name) · \(edgeWidths.count) distinct mask widths")
+            if changesSize, wide > PanelLayout.compactWidth, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                // A running animation is insufficient. Layout used to consume almost
+                // the whole expansion before the first draw of the wide controls.
+                let midpoint = Int((PanelLayout.compactWidth + wide) / 2 - PanelLayout.gutter * 2)
+                let lower = try XCTUnwrap(edgeWidths.min())
+                let upper = try XCTUnwrap(edgeWidths.max())
+                print("Panel \(name) · \(edgeWidths.count) mask widths from \(lower) to \(upper) pt")
+                XCTAssertLessThan(lower, midpoint)
+                XCTAssertGreaterThan(upper, midpoint)
             }
             XCTAssertNil((root as? PanelViewport)?.destination)
             print("Panel \(name) · \(widths.count) widths · longest main actor sample interval \(Int(largestGap * 1000)) ms")
@@ -404,7 +411,7 @@ extension PanelTests {
         }
 
         let compact = panel.frame
-        try await observe("expand") { delegate.openControlCentre() }
+        try await observe("expand", changesSize: true) { delegate.openControlCentre() }
         XCTAssertEqual(panel.frame.width, wide)
         let scroller = try XCTUnwrap(scroll(in: root))
         let shortcut = try XCTUnwrap(NSEvent.keyEvent(
@@ -415,7 +422,7 @@ extension PanelTests {
         try await observe("accounts") { XCTAssertTrue(panel.performKeyEquivalent(with: shortcut)) }
         XCTAssertTrue(scroll(in: root) === scroller)
         XCTAssertTrue(LaunchScopeTests.collectRenderedTexts(in: root).joined().contains(MatrixFixtures.perSubject))
-        try await observe("collapse") { delegate.collapseControlCentre() }
+        try await observe("collapse", changesSize: true) { delegate.collapseControlCentre() }
         XCTAssertEqual(panel.frame, compact)
         try await observe("services") { store.activeTab = .services }
         try await observe("checks") { store.activeTab = .gates }
@@ -426,6 +433,8 @@ extension PanelTests {
         try await waitFor { (root as? PanelViewport)?.destination == nil }
         XCTAssertEqual(panel.frame, compact)
         XCTAssertFalse(delegate.isExpanded)
+        XCTAssertEqual((root as? PanelViewport)?.host.alphaValue, 1)
+        XCTAssertNil(root.layer?.mask)
     }
 
     func testImmediateReversalDoesNotLeaveAWideSummary() async throws {

@@ -8,12 +8,14 @@ final class PanelViewport: NSView {
     let host: NSHostingView<CockpitPanel>
     private var aperture: CALayer?
     private var firstFrame = NSRect.zero
+    private var pendingReveal = false
     private(set) var destination: NSRect?
     private var closing: CAAnimationGroup?
     var isClosing: Bool { closing != nil }
     private static let opening = "panel.open"
     private static let dismissal = "panel.close"
     private static let reveal = "panel.reveal"
+    private static let initialOpacity: CGFloat = 0.25
 
     init(root: CockpitPanel) {
         host = NSHostingView(rootView: root)
@@ -115,6 +117,8 @@ final class PanelViewport: NSView {
     }
 
     private func clearReveal() {
+        if aperture != nil { host.alphaValue = 1 }
+        pendingReveal = false
         destination = nil
         aperture = nil
         layer?.mask = nil
@@ -146,20 +150,45 @@ final class PanelViewport: NSView {
         }
         let inset = PanelLayout.gutter
         let from = local(start).insetBy(dx: inset, dy: inset)
-        let to = local(target).insetBy(dx: inset, dy: inset)
         host.frame = local(target)
         destination = target
         let clip = CALayer()
         clip.backgroundColor = NSColor.black.cgColor
         clip.cornerCurve = .continuous
         clip.cornerRadius = HudSurface.radius
-        clip.frame = to
+        clip.frame = from
         layer.mask = clip
         firstFrame = from
         aperture = clip
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         layer.backgroundColor = NSColor(HudInk.paper(dark ? .dark : .light)).cgColor
 
+        host.alphaValue = Self.initialOpacity
+        pendingReveal = true
+        needsDisplay = true
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        // The new SwiftUI hierarchy can take longer to lay out than the first half
+        // of the transition. Start the reveal only once that hierarchy is ready.
+        guard pendingReveal, let clip = aperture, let panel = window as? NSPanel,
+              let target = destination else { return }
+        pendingReveal = false
+        DispatchQueue.main.async { [weak self, weak clip, weak panel] in
+            guard let self, let clip, let panel, self.aperture === clip else { return }
+            self.reveal(clip, in: panel, at: target)
+        }
+    }
+
+    private func reveal(_ clip: CALayer, in panel: NSPanel, at target: NSRect) {
+        let from = firstFrame
+        let to = host.frame.insetBy(dx: PanelLayout.gutter, dy: PanelLayout.gutter)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        host.alphaValue = 1
+        clip.frame = to
         CATransaction.setCompletionBlock { [weak self, weak panel, weak clip] in
             MainActor.assumeIsolated {
                 guard let self, let panel, let clip, self.aperture === clip else { return }
@@ -177,7 +206,7 @@ final class PanelViewport: NSView {
         }
         clip.add(animate("bounds.size", from: from.size, to: to.size), forKey: "size")
         clip.add(animate("position", from: CGPoint(x: from.midX, y: from.midY), to: clip.position), forKey: "position")
-        host.layer?.add(animate("opacity", from: 0.25, to: 1), forKey: Self.reveal)
+        host.layer?.add(animate("opacity", from: Self.initialOpacity, to: 1), forKey: Self.reveal)
     }
 
     private func fit(_ panel: NSPanel, to target: NSRect) {
