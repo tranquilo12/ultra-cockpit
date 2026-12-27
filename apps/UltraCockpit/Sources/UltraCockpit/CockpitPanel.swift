@@ -28,21 +28,28 @@ struct CockpitPanel: View {
     var initialTab: ControlCentreTab?
     let onExpand: () -> Void
     let onCollapse: () -> Void
-    let onMeasure: (CGSize) -> Void
 
     var body: some View {
-        if let initialTab {
-            ControlCentreView(store: store, initialTab: initialTab, onCollapse: onCollapse)
-                .padding(PanelLayout.gutter)
-        } else {
-            PopoverView(store: store, onOpenControlCentre: onExpand, onContentSizeChange: onMeasure)
+        ZStack {
+            if let initialTab {
+                ControlCentreView(store: store, initialTab: initialTab, onCollapse: onCollapse)
+            } else {
+                PopoverView(store: store, onOpenControlCentre: onExpand)
+            }
         }
+        .hudSurface()
+        .padding(PanelLayout.gutter)
     }
 }
 
 enum PanelLayout {
     static let gutter: CGFloat = 16
     static let compactWidth: CGFloat = 376 + 2 * gutter
+    // Keep the footer under the pointer when the selected tab or account changes.
+    static func compactSize(limit: CGFloat) -> CGSize {
+        CGSize(width: compactWidth, height: min(632, limit))
+    }
+
     static let expandedSize = CGSize(width: 944 + 2 * gutter, height: 650 + 2 * gutter)
 
     /// The clear gutter sits above the visible surface. Anchor the glass to the menu bar.

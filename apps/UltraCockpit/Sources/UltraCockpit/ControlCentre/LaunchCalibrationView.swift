@@ -126,6 +126,7 @@ struct LaunchCalibrationView: View {
                 taskBar
                 admissionOutcomeView(for: selectedTask)
                 activeTaskContent
+                    .panelReveal(on: selectedTask)
             }
         }
         .onAppear {
@@ -349,7 +350,7 @@ struct LaunchCalibrationView: View {
                     selectedTask = item
                 } label: {
                     Text(labelText)
-                        .font((selected ? CC.strong : CC.body).monospacedDigit())
+                        .font(CC.strong.monospacedDigit())
                         .foregroundStyle(selected ? HudInk.primary(scheme) : HudInk.secondary(scheme))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)

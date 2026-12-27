@@ -4,10 +4,10 @@ import UltraCockpitCore
 /// The Control Centre uses three type sizes, plum ink, hairline rules and one accent.
 /// Warning and critical ink show only risks and stop controls.
 enum CC {
-    static let heading = Font.system(size: 15, weight: .semibold)
-    static let body = Font.system(size: 12)
-    static let strong = Font.system(size: 12, weight: .semibold)
-    static let note = Font.system(size: 11)
+    static let heading = PanelType.heading(17)
+    static let body = PanelType.label(12)
+    static let strong = body.weight(.semibold)
+    static let note = PanelType.label(11)
     static let code = Font.system(size: 11, design: .monospaced)
 
     /// Three decimals, so that a column of CU values aligns on the point.

@@ -5,18 +5,26 @@ import XCTest
 @testable import UltraCockpit
 @testable import UltraCockpitCore
 
-/// The Release 2.0 visual matrix: 11 states in light and dark, drawn from the real `PopoverView`
+/// The Release 2.0 visual matrix: 15 states in light and dark, drawn from the real `PopoverView`
 /// and `ControlCentreView`.
 ///
 /// A plain `swift test` drives each state through the real store and draws nothing. To write the
-/// 22 PNG files, set `ULTRA_RENDER_MATRIX_DIR`:
+/// 30 PNG files, set `ULTRA_RENDER_MATRIX_DIR`:
 ///
 ///     ULTRA_RENDER_MATRIX_DIR=/tmp/ultra-r2-visual-matrix \
 ///         swift test --package-path apps/UltraCockpit --filter VisualMatrixTests
 @MainActor
 final class VisualMatrixTests: XCTestCase {
+    func testPanelFontsLoadForThisProcess() {
+        _ = PanelType.heading(17)
+        _ = PanelType.label(12)
+        XCTAssertEqual(NSFont(name: "Newsreader16pt-Regular", size: 17)?.familyName, "Newsreader 16pt")
+        XCTAssertEqual(NSFont(name: "InstrumentSans-Regular", size: 12)?.familyName, "Instrument Sans")
+    }
+
     private enum Surface {
         case hud
+        case colab(ColabDetail)
         case controlCentre(
             ControlCentreTab, sleep: SleepPolicy = .stopOnSleep, account: String? = nil)
     }
@@ -48,6 +56,10 @@ final class VisualMatrixTests: XCTestCase {
             hudIdle, hudActiveRisk, hudDisconnected, runtimesAndStop, launchRefusal,
             calibration, budgetsAndSettlements, accountsAndGates, narrowDisconnected, newLaunch,
             narrowLaunch,
+            { try await self.scene("12-summary", .colab(.summary), self.fixtures.snapshot()) },
+            { try await self.scene("13-runtimes", .colab(.runtimes), self.fixtures.snapshot()) },
+            { try await self.scene("14-budgets", .colab(.budgets), self.fixtures.snapshot()) },
+            { try await self.scene("15-history", .colab(.history), self.fixtures.snapshot()) },
         ]
         for build in builders {
             let scene = try await build()
@@ -253,6 +265,7 @@ final class VisualMatrixTests: XCTestCase {
         // Explicit paths: the defaults name the installed daemon.
         let store = CockpitStore(socketPath: daemon.socketPath, shmPath: daemon.shmPath)
         store.selectedAccountId = nil
+        if case .colab = surface { store.selectedAccountId = "per" }
         if case .controlCentre(.launch, _, let account) = surface {
             store.selectedAccountId = account ?? "per"
         }
@@ -278,9 +291,12 @@ final class VisualMatrixTests: XCTestCase {
         switch scene.surface {
         case .hud:
             try await drawHUD(scene, dark: dark, to: url)
+        case .colab(let detail):
+            try await drawHUD(scene, dark: dark, to: url, detail: detail)
         case .controlCentre(let tab, let sleep, _):
             let view = ControlCentreView(
                 store: scene.store, initialTab: tab, initialSleepPolicy: sleep)
+                .hudSurface()
                 .padding(PanelLayout.gutter)
                 .background(Color(white: dark ? 0.06 : 0.80))
             // Keep the actual viewport. Enlarging a test window to the document height hides clipping.
@@ -316,19 +332,30 @@ final class VisualMatrixTests: XCTestCase {
 
     /// The HUD body scrolls below its pinned header. `ImageRenderer` cannot draw a scroll view,
     /// so the HUD uses the same hosting view as the app and the Control Centre pictures.
-    private func drawHUD(_ scene: Scene, dark: Bool, to url: URL) async throws {
-        let measured = MeasuredSize()
-        // The HUD is transparent around its surface, so it needs a desktop behind it.
-        let view = PopoverView(store: scene.store, onContentSizeChange: { measured.size = $0 })
+    private func drawHUD(_ scene: Scene, dark: Bool, to url: URL, detail: ColabDetail = .summary) async throws {
+        let view = PopoverView(store: scene.store, selection: (scene.store.selectedAccountId, detail))
+            .hudSurface()
+            .padding(PanelLayout.gutter)
             .background(Color(white: dark ? 0.06 : 0.80))
-        try await host(view, size: CGSize(width: 408, height: 760), dark: dark) { window, host in
+        let size = PanelLayout.compactSize(limit: scene.store.hudMaxHeight)
+        try await host(view, size: size, dark: dark) { _, host in
             try await self.settle()
-            let height = ceil(measured.size.height)
-            XCTAssertGreaterThan(height, 0, "\(scene.name) reported no size")
-            // The HUD must fit a 13 inch screen.
-            XCTAssertLessThanOrEqual(height, HudMetrics.maxHeight, "\(scene.name) is too tall for the screen")
-            window.setContentSize(CGSize(width: 408, height: height))
-            try await self.settle()
+            XCTAssertLessThanOrEqual(host.bounds.height, HudMetrics.maxHeight)
+            let scroll = try XCTUnwrap(Self.scrollView(in: host))
+            let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertLessThanOrEqual(document.frame.width, scroll.contentView.bounds.width + 1, scene.name)
+            if case .colab = scene.surface {
+                let text = LaunchScopeTests.collectRenderedTexts(in: document).joined(separator: " ")
+                let labels: [ColabDetail: String] = [
+                    .summary: "Colab Pro+", .runtimes: "GPU H100",
+                    .budgets: "460.000", .history: "Local time"
+                ]
+                for (page, label) in labels {
+                    XCTAssertEqual(text.contains(label), page == detail, "\(scene.name) \(label): \(text)")
+                }
+                XCTAssertFalse(text.contains("318.600"), "Second profile in selected account")
+                XCTAssertTrue(text.contains("742.300"))
+            }
             try self.write(host, to: url, dark: dark)
         }
     }
@@ -386,12 +413,6 @@ final class VisualMatrixTests: XCTestCase {
         let png = try XCTUnwrap(representation.representation(using: .png, properties: [:]))
         try png.write(to: url)
     }
-}
-
-/// The last content size that the HUD reported.
-@MainActor
-private final class MeasuredSize {
-    var size: CGSize = .zero
 }
 
 /// Synthetic refusals based on journey F in `r2_journeys.rs`. The amounts use the fixture profiles.

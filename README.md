@@ -39,10 +39,19 @@ Build and install both `ultra-daemon` and the menu bar HUD via LaunchAgents (`lo
 
 The menu bar application uses IPC version 4 for control requests. Update the application and daemon together.
 
+- Select the menu bar icon to open the panel.
 - Select **Control Centre** or press **⌘O** to expand the menu bar panel.
 - Select **Collapse** or press **Escape** to return to the compact panel. An open sheet receives Escape first.
 - Select **Pin** to keep the panel on the desktop. Both sizes keep the same account selection.
 - Use **Usage** for quota and balances, **Services** for local services and costs, and **Checks** for diagnostics.
+
+For one account, **Usage** shows the Colab balance, hourly rate and assignment count above four tabs.
+**Summary** shows the plan and quota. **Runtimes** lists the hardware options. Eligibility does not guarantee capacity.
+**Budgets** shows reserved and available compute units for each project across accounts. **History** shows the selected account at each observation time.
+A change of account returns the panel to **Summary**.
+
+The panel uses Newsreader and Instrument Sans from the website. The app loads both fonts for this process only.
+The macOS **Reduce Motion** setting disables panel growth and movement between tabs.
 
 The account selector controls the displayed data and the launch target. It does not change the active command-line interface (CLI) account.
 With multiple profiles and **All** selected, choose one target before launch.

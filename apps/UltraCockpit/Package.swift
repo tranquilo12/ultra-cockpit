@@ -28,6 +28,7 @@ let package = Package(
             name: "UltraCockpit",
             dependencies: ["UltraCockpitCore"],
             path: "Sources/UltraCockpit",
+            resources: [.copy("Fonts")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],

@@ -24,15 +24,23 @@ struct MatrixFixtures {
         let reading = AccountReading(
             observedWallS: now - readAgo, balanceMcu: balance, rateMcuH: rate,
             activeAssignments: assignments)
+        let history = [reading] + (1...8).map { sample in
+            AccountReading(observedWallS: now - readAgo - Int64(sample * 180),
+                           balanceMcu: balance + Int64(sample * 120), rateMcuH: 2_400, activeAssignments: 1)
+        }
         return ColabMonitor(
             check: ColabCheck(
                 checkedWallS: now - readAgo, auth: "oauth", accountId: subject, stage: "usage",
                 issue: nil, reading: reading,
                 inventory: ColabInventory(
-                    tier: "PRO_PLUS", subscriptionError: nil, runtimes: [], runtimesError: nil,
-                    eligible: ["L4 STANDARD", "G4 STANDARD", "TPU v5e-1 STANDARD"],
+                    tier: "SUBSCRIPTION_TIER_PRO_PLUS", subscriptionError: nil, runtimes: [], runtimesError: nil,
+                    eligible: [
+                        "CPU NONE STANDARD", "GPU A100 STANDARD", "GPU G4 STANDARD", "GPU H100 STANDARD",
+                        "GPU L4 STANDARD", "GPU T4 STANDARD", "TPU V5E1 STANDARD", "TPU V6E1 STANDARD",
+                        "CPU NONE HIGHMEM", "GPU A100 HIGHMEM", "GPU T4 HIGHMEM"
+                    ],
                     eligibilityError: nil)),
-            historyAccountId: subject, history: [reading], manual: nil, stale: false,
+            historyAccountId: subject, history: history, manual: nil, stale: false,
             storageError: false, maxAgeS: 900, estimatedMinutes: rate > 0 ? 13_320 : nil,
             localReservedMcu: 0, pendingMcu: 0)
     }

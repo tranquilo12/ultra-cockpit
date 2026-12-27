@@ -576,8 +576,8 @@ final class CockpitStoreControlTests: XCTestCase {
         store.isPanelVisible = true
         store.statusBanner = String(repeating: "Sync failed: the daemon did not answer. ", count: 8)
 
-        var measured = CGSize.zero
-        let view = PopoverView(store: store, onContentSizeChange: { measured = $0 })
+        store.activeTab = .overview
+        let view = CockpitPanel(store: store, initialTab: nil, onExpand: {}, onCollapse: {})
         let host = NSHostingView(rootView: view)
         host.sizingOptions = []
         let window = NSWindow(
@@ -587,10 +587,24 @@ final class CockpitStoreControlTests: XCTestCase {
         window.contentView = host
         window.orderFrontRegardless()
         defer { window.close() }
-        try await wait("the HUD reports its size") { measured.height > 0 }
-        try await Task.sleep(for: .milliseconds(300))
-
-        XCTAssertLessThanOrEqual(measured.height, HudMetrics.maxHeight)
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        for limit: CGFloat in [HudMetrics.maxHeight, 480, 320] {
+            store.hudMaxHeight = limit
+            window.setContentSize(PanelLayout.compactSize(limit: limit))
+            try await Task.sleep(for: .milliseconds(150))
+            let views = descendants(host)
+            let footer = try XCTUnwrap(views.compactMap { $0 as? NSSegmentedControl }
+                .first { $0.label(forSegment: 0) == "Usage" })
+            let frame = footer.convert(footer.bounds, to: host)
+            XCTAssertTrue(host.bounds.contains(frame), "Footer \(frame) outside \(host.bounds)")
+            let scrollers = views.compactMap { $0 as? NSScrollView }
+            print("Panel at \(limit) pt · footer \(frame) · scrollers \(scrollers.map(\.bounds))")
+            let body = try XCTUnwrap(scrollers.last, "No body at \(limit) pt")
+            XCTAssertGreaterThan(body.bounds.height, 60, "The panel at \(limit) pt must still scroll.")
+            XCTAssertLessThanOrEqual(host.bounds.height, limit)
+        }
     }
 
     func testMenuBarSpeaksItsStatusAndSeverity() {
@@ -656,7 +670,11 @@ final class CockpitStoreControlTests: XCTestCase {
         store.activeTab = .overview
         store.isPanelVisible = true
         store.start()
-        try await wait("the first snapshot") { store.snapshot != nil }
+        // The first snapshot also starts a status request. Let the default reply finish
+        // before a test configures the next reply or joins an existing request.
+        try await wait("the first snapshot and initial status reply") {
+            store.snapshot != nil && store.gceStatusUnavailable
+        }
         return (daemon, store)
     }
 

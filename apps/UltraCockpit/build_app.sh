@@ -455,6 +455,7 @@ rm -rf "$WORK_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/ultra-daemon" "$CARGO_TARGET_DIR/release/ultra" "$WORK_DIR/"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/UltraCockpit"
+cp -R "$BIN_DIR/UltraCockpit_UltraCockpit.bundle" "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/MacOS/UltraCockpit"
 # A rollback compares this with the schema of the ledger that it restores. With --skip-rust the
 # binaries can be older than the sources, so read their own migration names then.

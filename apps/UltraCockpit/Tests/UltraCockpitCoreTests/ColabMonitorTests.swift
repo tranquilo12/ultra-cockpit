@@ -60,10 +60,27 @@ final class ColabMonitorTests: XCTestCase {
         XCTAssertNil(try fixture(stale: true).forecast(at: 100, connected: true))
     }
 
+    func testProviderTierNamesFitTheCompactPanel() throws {
+        for (tier, label) in [
+            ("SUBSCRIPTION_TIER_PRO_PLUS", "Colab Pro+"),
+            ("SUBSCRIPTION_TIER_PRO", "Colab Pro"),
+            ("SUBSCRIPTION_TIER_FREE", "Colab Free"),
+            ("SUBSCRIPTION_TIER_UNSPECIFIED", "Tier unknown"),
+            ("FUTURE_PLAN", "FUTURE PLAN")
+        ] {
+            let data = try JSONEncoder().encode(["tier": tier])
+            XCTAssertEqual(try JSONDecoder().decode(ColabInventory.self, from: data).tierLabel, label)
+        }
+    }
+
     func testHardwareConfigurationsAndRuntimeCountsStaySeparate() throws {
         let data = Data(#"{"runtimes":[],"eligible":["CPU HIGHMEM","CPU STANDARD","GPU A100 HIGHMEM","GPU A100 STANDARD","GPU T4 STANDARD","TPU V6E1 STANDARD","GPU NEW CUSTOM"]}"#.utf8)
         let inventory = try JSONDecoder().decode(ColabInventory.self, from: data)
         XCTAssertEqual(inventory.summary, "0 runtimes listed · 7 eligible configurations")
+        let options = ColabHardware(try XCTUnwrap(inventory.eligible))
+        XCTAssertEqual(options.models, ["CPU", "GPU A100", "GPU T4", "TPU V6E1"])
+        XCTAssertEqual(options.highMemory, ["CPU", "GPU A100"])
+        XCTAssertEqual(options.other, ["GPU NEW CUSTOM"])
         XCTAssertEqual(inventory.hardwareLines, [
             "Standard · CPU, GPU A100, GPU T4, TPU V6E1",
             "High memory · CPU, GPU A100", "GPU NEW CUSTOM"

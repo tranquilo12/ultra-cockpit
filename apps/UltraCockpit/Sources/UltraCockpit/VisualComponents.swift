@@ -3,9 +3,27 @@ import SwiftUI
 import UltraCockpitCore
 
 // MARK: - Ink and Surface Tokens
-// Type scale of the HUD: 13 pt titles, 12 pt rows and controls, 11 pt notes.
-// Plum or ivory ink carries the text. Pine marks an action or a live runtime, amber marks a
-// risk and red marks a stop. The values follow the tokens of the shriramsunder.com site.
+// The site supplies the typefaces, paper, ink and pine. The system draws native
+// controls and tabular digits. Register fonts only for this process.
+enum PanelType {
+    private static let registered: Void = {
+        for file in ["newsreader-roman", "InstrumentSans-Variable"] {
+            if let url = Bundle.module.url(forResource: file, withExtension: "ttf", subdirectory: "Fonts") {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+        }
+    }()
+
+    static func heading(_ size: CGFloat) -> Font {
+        _ = registered
+        return .custom("Newsreader16pt-Regular", fixedSize: size).weight(.medium)
+    }
+
+    static func label(_ size: CGFloat) -> Font {
+        _ = registered
+        return .custom("InstrumentSans-Regular", fixedSize: size)
+    }
+}
 
 enum HudInk {
     private static func pick(_ scheme: ColorScheme, light: UInt32, dark: UInt32) -> Color {
@@ -35,19 +53,42 @@ enum HudInk {
 // MARK: - Unified Motion Curves & Tactile Button Style
 
 enum HudMotion {
-    static let tabSwitch: Animation = .snappy(duration: 0.22, extraBounce: 0.0)
-    static let expand: Animation = .snappy(duration: 0.22, extraBounce: 0.0)
+    static let selection = Animation.timingCurve(0.22, 0.68, 0.18, 1, duration: 0.16)
     static let hover: Animation = .easeOut(duration: 0.12)
     static let press: Animation = .easeOut(duration: 0.08)
     static let bar: Animation = .snappy(duration: 0.24, extraBounce: 0.0)
 }
 
+/// Only the incoming content moves. No old account values remain in the view tree.
+private struct PanelReveal<Selection: Equatable>: ViewModifier {
+    let selection: Selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.phaseAnimator([false, true], trigger: selection) { view, start in
+            view
+                .transaction { $0.animation = nil }
+                .opacity(start && !reduceMotion ? 0.45 : 1)
+                .offset(y: start && !reduceMotion ? 4 : 0)
+        } animation: { start in
+            start || reduceMotion ? nil : HudMotion.selection
+        }
+    }
+}
+
+extension View {
+    func panelReveal<Selection: Equatable>(on selection: Selection) -> some View {
+        modifier(PanelReveal(selection: selection))
+    }
+}
+
 struct QuietPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var pressedScale: CGFloat = 0.975
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? pressedScale : 1.0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
             .opacity(configuration.isPressed ? 0.84 : 1.0)
             .animation(HudMotion.press, value: configuration.isPressed)
     }
@@ -56,13 +97,16 @@ struct QuietPressButtonStyle: ButtonStyle {
 /// The one translucent surface of the panel: system material under a paper tint, and a 1 pt rim.
 /// The tint keeps the ink readable on any desktop. Reduce Transparency makes it solid paper.
 struct HudSurface: ViewModifier {
+    static let radius: CGFloat = 19
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
         content
+            .transaction { if reduceMotion { $0.disablesAnimations = true } }
             .tint(HudInk.accent(colorScheme))
             .clipShape(shape)
             .background {
@@ -87,39 +131,6 @@ struct HudSurface: ViewModifier {
 extension View {
     func hudSurface() -> some View {
         modifier(HudSurface())
-    }
-}
-
-// MARK: - Pinned Header, Scrolling Body, Pinned Footer
-
-/// Three subviews inside one height limit. The header and the footer keep their natural height.
-/// The body takes its content height, or the room that is left, and then it scrolls.
-///
-/// A `Layout` settles in one pass, so the first drawing already obeys the limit.
-struct HudColumn: Layout {
-    var maxHeight: CGFloat
-
-    private func heights(width: CGFloat, _ subviews: Subviews) -> [CGFloat] {
-        let proposal = ProposedViewSize(width: width, height: nil)
-        let natural = subviews.map { $0.sizeThatFits(proposal).height }
-        guard natural.count == 3 else { return natural }
-        let room = max(0, maxHeight - natural[0] - natural[2])
-        return [natural[0], min(natural[1], room), natural[2]]
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 376
-        return CGSize(width: width, height: heights(width: width, subviews).reduce(0, +))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for (subview, height) in zip(subviews, heights(width: bounds.width, subviews)) {
-            subview.place(
-                at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: height))
-            y += height
-        }
     }
 }
 
@@ -336,93 +347,5 @@ struct HairlineDivider: View {
             .fill(HudInk.divider(colorScheme))
             .frame(height: 1)
             .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Zero-Overlap Clipped Accordion Reveal
-
-struct AccordionReveal<Content: View>: View {
-    let isExpanded: Bool
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        AccordionContainer(progress: isExpanded ? 1.0 : 0.0, content: content)
-    }
-}
-
-private struct AccordionContainer<Content: View>: View, Animatable {
-    var progress: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    var body: some View {
-        if progress > 0.001 {
-            AccordionLayout(progress: progress) {
-                content()
-                    .opacity(Double(min(1.0, progress * 1.35)))
-            }
-            .clipped()
-            .allowsHitTesting(progress > 0.5)
-        }
-    }
-}
-
-private struct AccordionLayout: Layout {
-    var progress: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let first = subviews.first else { return .zero }
-        let natural = first.sizeThatFits(proposal)
-        return CGSize(
-            width: proposal.width ?? natural.width,
-            height: max(0, natural.height * progress)
-        )
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let first = subviews.first else { return }
-        let natural = first.sizeThatFits(proposal)
-        first.place(
-            at: CGPoint(x: bounds.minX, y: bounds.minY),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: bounds.width, height: natural.height)
-        )
-    }
-}
-
-// MARK: - Smooth Tab / Scope Morph Layout (Zero Stacking, Zero Height Stall)
-
-private struct MorphBranchTagKey: LayoutValueKey {
-    static let defaultValue: String = ""
-}
-
-extension View {
-    func morphBranchTag(_ tag: String) -> some View {
-        layoutValue(key: MorphBranchTagKey.self, value: tag)
-    }
-}
-
-struct SmoothMorphLayout: Layout {
-    let activeTag: String
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let target = subviews.first(where: { $0[MorphBranchTagKey.self] == activeTag }) ?? subviews.last
-        guard let target else { return .zero }
-        return target.sizeThatFits(proposal)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for subview in subviews {
-            let natural = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            subview.place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: bounds.width, height: natural.height)
-            )
-        }
     }
 }

@@ -62,6 +62,31 @@ public struct ExternalRuntime: Codable, Equatable, Sendable {
     public let hardware: String
 }
 
+/// Keep the provider order and distinguish unknown shapes from missing hardware.
+public struct ColabHardware {
+    public private(set) var models: [String] = []
+    public private(set) var standard: [String] = []
+    public private(set) var highMemory: [String] = []
+    public private(set) var other: [String] = []
+
+    public init(_ values: [String]) {
+        for value in values {
+            let model: String
+            if value.hasSuffix(" STANDARD") {
+                model = String(value.dropLast(" STANDARD".count))
+                standard.append(model)
+            } else if value.hasSuffix(" HIGHMEM") {
+                model = String(value.dropLast(" HIGHMEM".count))
+                highMemory.append(model)
+            } else {
+                other.append(value)
+                continue
+            }
+            if !models.contains(model) { models.append(model) }
+        }
+    }
+}
+
 public struct ColabInventory: Codable, Equatable, Sendable {
     public let tier: String?
     public let subscriptionError: String?
@@ -72,10 +97,10 @@ public struct ColabInventory: Codable, Equatable, Sendable {
 
     public var tierLabel: String {
         switch tier {
-        case "PRO_PLUS": "Colab Pro+"
-        case "PRO": "Colab Pro"
-        case "FREE": "Colab Free"
-        case nil, "UNSPECIFIED": "Tier unknown"
+        case "PRO_PLUS", "SUBSCRIPTION_TIER_PRO_PLUS": "Colab Pro+"
+        case "PRO", "SUBSCRIPTION_TIER_PRO": "Colab Pro"
+        case "FREE", "SUBSCRIPTION_TIER_FREE": "Colab Free"
+        case nil, "UNSPECIFIED", "SUBSCRIPTION_TIER_UNSPECIFIED": "Tier unknown"
         default: tier?.replacingOccurrences(of: "_", with: " ") ?? "Tier unknown"
         }
     }
@@ -89,17 +114,11 @@ public struct ColabInventory: Codable, Equatable, Sendable {
     }
 
     public var hardwareLines: [String] {
-        var remaining = eligible ?? []
+        let options = ColabHardware(eligible ?? [])
         var lines = [String]()
-        for (suffix, label) in [(" STANDARD", "Standard"), (" HIGHMEM", "High memory")] {
-            let models = remaining.filter { $0.hasSuffix(suffix) }.map { String($0.dropLast(suffix.count)) }
-            if !models.isEmpty {
-                lines.append("\(label) · \(models.joined(separator: ", "))")
-                remaining.removeAll { $0.hasSuffix(suffix) }
-            }
-        }
-        // Preserve new models and unknown shapes as Google supplied them.
-        return lines + remaining
+        if !options.standard.isEmpty { lines.append("Standard · \(options.standard.joined(separator: ", "))") }
+        if !options.highMemory.isEmpty { lines.append("High memory · \(options.highMemory.joined(separator: ", "))") }
+        return lines + options.other
     }
 
     enum CodingKeys: String, CodingKey {

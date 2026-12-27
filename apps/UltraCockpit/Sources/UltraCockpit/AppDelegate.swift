@@ -31,11 +31,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let statusBarRenderer = StatusBarRenderer()
     private(set) var hudPanel: GlassHUDPanel?
-    private var hudHostingView: NSHostingView<CockpitPanel>?
+    private var viewport: PanelViewport?
+    private var hudHostingView: NSHostingView<CockpitPanel>? { viewport?.host }
     private let store: CockpitStore
+    var isExpanded: Bool { hudHostingView?.rootView.initialTab != nil }
     private var compactAnchor: NSRect?
-    private var compactHeight = HudMetrics.maxHeight
-    private var resizeTask: Task<Void, Never>?
+    private var statusButtonFrame: NSRect? {
+        guard let button = statusItem?.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
 
@@ -85,14 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let content = CockpitPanel(
             store: store, initialTab: nil,
             onExpand: { [weak self] in self?.openControlCentre() },
-            onCollapse: { [weak self] in self?.collapseControlCentre() },
-            onMeasure: { [weak self] in self?.measureSummary($0) })
-        let host = NSHostingView(rootView: content)
-        host.sizingOptions = []
-        host.wantsLayer = true
-        panel.contentView = host
+            onCollapse: { [weak self] in self?.collapseControlCentre() })
+        let viewport = PanelViewport(root: content)
+        panel.contentView = viewport
         hudPanel = panel
-        hudHostingView = host
+        self.viewport = viewport
         return panel
     }
 
@@ -105,10 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func toggleHUD() {
-        if store.isPanelVisible {
-            closeHUD()
+        guard !isPresentingDialog else { return }
+        guard store.isPanelVisible, let viewport, let panel = hudPanel else { return openHUD() }
+        if viewport.isClosing {
+            viewport.open(from: statusButtonFrame, in: panel)
+            panel.makeKeyAndOrderFront(nil)
         } else {
-            openHUD()
+            viewport.dismiss(to: statusButtonFrame, in: panel) { [weak self] in self?.closeHUD() }
         }
     }
 
@@ -122,9 +126,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !isPresentingDialog else { return }
         setHeightLimit(for: statusItem?.button?.window?.screen)
         store.isPanelVisible = true
-        hudHostingView?.rootView.initialTab = expanded ? ControlCentreTab.entry(for: store) : nil
-        resizePanel(animated: false)
+        showLayout(expanded: expanded, animated: false)
         hudHostingView?.layoutSubtreeIfNeeded()
+        viewport?.open(from: statusButtonFrame, in: panel)
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         installEventMonitors()
@@ -132,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func closeHUD() {
         guard store.isPanelVisible, !isPresentingDialog else { return }
-        resizeTask?.cancel()
+        viewport?.cancelMotion()
         removeEventMonitors()
         store.isPanelVisible = false
         hudPanel?.orderOut(nil)
@@ -140,28 +144,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         compactAnchor = nil
     }
 
-    var isExpanded: Bool { hudHostingView?.rootView.initialTab != nil }
+    private func showLayout(expanded: Bool, animated: Bool) {
+        // AppKit can lay out the host synchronously in setFrame. The expanded form
+        // must never receive the narrow proposal, in either direction.
+        if !expanded && isExpanded { hudHostingView?.rootView.initialTab = nil }
+        resizePanel(animated: animated, expanded: expanded)
+        if expanded { hudHostingView?.rootView.initialTab = ControlCentreTab.entry(for: store) }
+    }
 
     func openControlCentre() {
         guard store.isPanelVisible else { return openHUD(expanded: true) }
-        guard !isPresentingDialog, !isExpanded else { return }
-        if store.isPinned { compactAnchor = hudPanel?.frame }
-        hudHostingView?.rootView.initialTab = ControlCentreTab.entry(for: store)
-        resizePanel(animated: true)
+        guard !isPresentingDialog, !isExpanded, viewport?.isClosing != true else { return }
+        if store.isPinned { compactAnchor = viewport?.destination ?? hudPanel?.frame }
+        showLayout(expanded: true, animated: true)
     }
 
     func collapseControlCentre() {
         guard isExpanded, !isPresentingDialog else { return }
-        hudHostingView?.rootView.initialTab = nil
-        resizePanel(animated: true)
-    }
-
-    private func measureSummary(_ size: CGSize) {
-        guard !isExpanded, size.height > 0 else { return }
-        let height = ceil(size.height)
-        guard compactHeight != height else { return }
-        compactHeight = height
-        if store.isPanelVisible { resizePanel(animated: false) }
+        showLayout(expanded: false, animated: true)
     }
 
     private func setHeightLimit(for screen: NSScreen?) {
@@ -170,45 +170,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if store.hudMaxHeight != limit { store.hudMaxHeight = limit }
     }
 
-    private func resizePanel(animated: Bool) {
-        // Coalesce a rapid expand/collapse before AppKit starts the first animation.
-        resizeTask?.cancel()
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            resizeTask = Task { @MainActor [weak self] in
-                guard !Task.isCancelled else { return }
-                self?.applyFrame(animated: true)
-            }
-        } else {
-            applyFrame(animated: false)
-        }
-    }
-
-    private func applyFrame(animated: Bool) {
+    private func resizePanel(animated: Bool, expanded: Bool? = nil) {
         guard let panel = hudPanel else { return }
+        let wide = expanded ?? isExpanded
         let pinned = store.isPinned && panel.isVisible
         let screen = (pinned ? panel.screen : statusItem?.button?.window?.screen) ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { return }
-        let size = isExpanded ? PanelLayout.expandedSize :
-            CGSize(width: PanelLayout.compactWidth, height: min(compactHeight, store.hudMaxHeight))
+        let size = wide ? PanelLayout.expandedSize :
+            PanelLayout.compactSize(limit: store.hudMaxHeight)
         let target: NSRect
         if pinned {
-            let anchor = !isExpanded ? compactAnchor ?? panel.frame : panel.frame
+            let current = viewport?.destination ?? panel.frame
+            let anchor = !wide ? compactAnchor ?? current : current
             let frame = NSRect(x: anchor.minX, y: anchor.maxY - size.height,
                                width: size.width, height: size.height)
             target = Self.pinnedPanelFrame(frame, contentHeight: size.height, visible: visible)
         } else {
-            target = PanelLayout.anchored(size, button: statusItem?.button?.window?.frame, visible: visible)
+            target = PanelLayout.anchored(size, button: statusButtonFrame, visible: visible)
         }
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.20
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(target, display: true)
-            }
-        } else if panel.frame != target {
-            panel.setFrame(target, display: false)
-        }
-        if !isExpanded { compactAnchor = nil }
+        viewport?.place(in: panel, at: target, animated: animated)
+        if !wide { compactAnchor = nil }
     }
 
     static func pinnedPanelFrame(_ frame: NSRect, contentHeight: CGFloat, visible: NSRect) -> NSRect {
@@ -221,7 +202,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillMove(_ notification: Notification) {
         // A manual drag of the expanded panel supersedes the old position.
-        if notification.object as? NSWindow === hudPanel { compactAnchor = nil }
+        guard let panel = hudPanel, notification.object as? NSWindow === panel else { return }
+        if let target = viewport?.destination {
+            viewport?.place(in: panel, at: target, animated: false)
+        }
+        compactAnchor = nil
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
@@ -245,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.collectionBehavior = pinned
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             : [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        if store.isPanelVisible { resizePanel(animated: !pinned) }
+        if store.isPanelVisible { resizePanel(animated: false) }
     }
 
     // MARK: - Focus and keyboard
@@ -257,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, !self.store.isPinned, !self.isPresentingDialog else { return }
             let point = NSEvent.mouseLocation
             guard self.hudPanel?.frame.contains(point) != true,
-                  self.statusItem?.button?.window?.frame.contains(point) != true else { return }
+                  self.statusButtonFrame?.contains(point) != true else { return }
             self.closeHUD()
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -292,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.store.isPanelVisible, !self.store.isPinned,
                   self.hudPanel?.isKeyWindow == false, !self.isPresentingDialog,
-                  self.statusItem?.button?.window?.frame.contains(NSEvent.mouseLocation) != true else { return }
+                  self.statusButtonFrame?.contains(NSEvent.mouseLocation) != true else { return }
             self.closeHUD()
         }
     }

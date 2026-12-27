@@ -3,12 +3,10 @@ import SwiftUI
 import UltraCockpitCore
 
 /// One flat translucent surface, `376 pt` wide inside a `16 pt` gutter.
-/// The header with its Stop controls and the footer stay in place. The body between them scrolls.
-/// Type scale `13 / 12 / 11 pt`, tabular numbers, 1 pt rules.
+/// The tabs stay in place. Only a short screen or long alerts make the header scroll.
 struct PopoverView: View {
     @Bindable var store: CockpitStore
     var onOpenControlCentre: (() -> Void)? = nil
-    var onContentSizeChange: ((CGSize) -> Void)? = nil
 
     @State private var selectedCheckId: String? = nil
     @State private var showColabDrills: Bool = false
@@ -16,44 +14,42 @@ struct PopoverView: View {
     @State private var hoveredCheckId: String? = nil
     /// The lease set of an open Stop All confirmation.
     @State private var frozenStopAll: FrozenStopAll? = nil
+    @State var selection: (account: String?, detail: ColabDetail) = (nil, .summary)
+    // Do not draw even one frame of the previous tab under a different account.
+    private var detail: ColabDetail {
+        selection.account == store.selectedAccountId ? selection.detail : .summary
+    }
     @State private var bodyScroll = ScrollPosition(edge: .top)
     /// The body has no scroll bar, so the footer says when it holds more.
     @State private var hasMoreBelow = false
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let gutter: CGFloat = 16
-    private static let width: CGFloat = 376
-
     var body: some View {
-        HudColumn(maxHeight: store.hudMaxHeight - 2 * Self.gutter) {
-            pinnedHeader
-            telemetryBody
-            footerBar
+        VStack(spacing: 0) {
+            ViewThatFits(in: .vertical) {
+                pinnedHeader.fixedSize(horizontal: false, vertical: true)
+                ScrollView { pinnedHeader }
+            }
+            .layoutPriority(1)
+            telemetryBody.frame(minHeight: 104)
+            footerBar.fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: Self.width)
-        .hudSurface()
-        // Clear outer gutter so that the rim never clips
-        .padding(Self.gutter)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGSize.self) { proxy in
-            proxy.size
-        } action: { newSize in
-            onContentSizeChange?(newSize)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color.clear)
-        .animation(HudMotion.tabSwitch, value: store.statusBanner != nil)
         .onChange(of: store.isPanelVisible) { _, open in
             if !open {
                 selectedCheckId = nil
                 showColabDrills = false
                 frozenStopAll = nil
-                bodyScroll.scrollTo(edge: .top)
+                resetBody()
             }
         }
-        .onChange(of: store.activeTab) { _, _ in
-            bodyScroll.scrollTo(edge: .top)
-        }
+        .onChange(of: store.activeTab) { resetBody() }
+        .onChange(of: store.selectedAccountId) { resetBody() }
+        .onChange(of: detail) { bodyScroll.scrollTo(edge: .top) }
+    }
+
+    private func resetBody() {
+        selection = (nil, .summary)
+        bodyScroll.scrollTo(edge: .top)
     }
 
     private var riskMessage: String? {
@@ -76,7 +72,7 @@ struct PopoverView: View {
 
     // MARK: - Pinned Header
 
-    /// The alert, the notices, the open runtimes and their Stop controls. This part never scrolls.
+    /// Keep the Stop controls above the telemetry, even when the operator scrolls through history.
     private var pinnedHeader: some View {
         VStack(spacing: 0) {
             if let alert = store.persistentStopAlert {
@@ -92,7 +88,6 @@ struct PopoverView: View {
             }
             if let banner = store.statusBanner {
                 noticeRow(banner, rule: nil)
-                    .transition(.opacity)
                 HairlineDivider()
             }
 
@@ -562,22 +557,14 @@ struct PopoverView: View {
         let snap = store.snapshot
 
         return ScrollView(.vertical) {
-            SmoothMorphLayout(activeTag: store.activeTab.rawValue) {
+            VStack(alignment: .leading, spacing: 0) {
                 switch store.activeTab {
-                case .overview:
-                    usageTab(snap)
-                        .morphBranchTag(HudTab.overview.rawValue)
-                        .transition(.opacity)
-                case .services:
-                    servicesTab(snap)
-                        .morphBranchTag(HudTab.services.rawValue)
-                        .transition(.opacity)
-                case .gates:
-                    checksTab(snap)
-                        .morphBranchTag(HudTab.gates.rawValue)
-                        .transition(.opacity)
+                case .overview: usageTab(snap)
+                case .services: servicesTab(snap)
+                case .gates: checksTab(snap)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
         }
@@ -585,35 +572,27 @@ struct PopoverView: View {
         .scrollBounceBehavior(.basedOnSize)
         // A scroll bar would take 15 pt from the right edge. The footer shows that more follows.
         .scrollIndicators(.never)
-        .mask {
-            if hasMoreBelow {
-                VStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 14)
-                }
-            } else {
-                Color.black
-            }
-        }
+        .panelReveal(on: store.activeTab)
+        .panelReveal(on: store.selectedAccountId)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.containerSize.height < geometry.contentSize.height - 8
         } action: { _, more in
             hasMoreBelow = more
         }
-        .animation(HudMotion.tabSwitch, value: store.activeTab)
-        .animation(HudMotion.tabSwitch, value: store.selectedAccountId)
     }
 
-    // MARK: - Tab 1: Usage (Overall Weekly First + Reset Countdowns + GCP + Colab)
+    // MARK: - Usage
 
     private func usageTab(_ snap: CockpitSnapshot?) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            agyUsageSection(snap)
-            HairlineDivider()
-            gcpUsageSection(snap)
-            HairlineDivider()
-            colabUsageSection(snap)
+        let monitor = snap?.accounts.isEmpty == true ? snap?.colabApi?.monitor : store.displayedAccount?.scopedMonitor
+        return VStack(alignment: .leading, spacing: 14) {
+            colabUsageSection(snap, monitor: monitor)
+            if detail == .summary || monitor == nil {
+                HairlineDivider()
+                agyUsageSection(snap)
+                HairlineDivider()
+                gcpUsageSection(snap)
+            }
         }
     }
 
@@ -626,7 +605,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 6.5) {
             HStack(spacing: 6) {
                 Label("Google AI Ultra quota", systemImage: "gauge.with.dots.needle.67percent")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(CC.heading)
                     .foregroundStyle(HudInk.primary(colorScheme))
                 Spacer(minLength: 4)
                 if isInactiveSingle, let acct = selectedAcct {
@@ -743,7 +722,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 5.5) {
             HStack {
                 Label(store.displayedAccount.map { "GCP spend · \($0.profile.shortCode)" } ?? "GCP monthly spend", systemImage: "chart.bar")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(CC.heading)
                     .foregroundStyle(HudInk.primary(colorScheme))
                 Spacer()
                 Text("\(CockpitFormatters.usd(spent)) / \(CockpitFormatters.usd(cap))")
@@ -807,16 +786,15 @@ struct PopoverView: View {
     }
 
     @ViewBuilder
-    private func colabUsageSection(_ snap: CockpitSnapshot?) -> some View {
+    private func colabUsageSection(_ snap: CockpitSnapshot?, monitor: ColabMonitor?) -> some View {
         let connected = store.daemonConnected && (snap?.daemonConnected ?? false)
         let selectedAcct = store.displayedAccount
-        let singleMonitor = snap?.accounts.isEmpty == true ? snap?.colabApi?.monitor : selectedAcct?.scopedMonitor
         let isFleetMulti = (selectedAcct == nil && store.enabledAccounts.count > 1)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Label(selectedAcct.map { "Colab · \($0.profile.alias)" } ?? "Colab", systemImage: "cpu")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(CC.heading)
                 Spacer()
                 if store.daemonConnected {
                     HairlineButton(
@@ -829,42 +807,18 @@ struct PopoverView: View {
                 }
             }
 
-            let colabModeTag = isFleetMulti ? "__all__" : "__single__"
-            SmoothMorphLayout(activeTag: colabModeTag) {
-                if isFleetMulti {
-                    fleetColabOverview(connected: connected)
-                        .morphBranchTag("__all__")
-                        .transition(.opacity)
-                } else if let snap, let monitor = singleMonitor {
-                    let acctAge: UInt64 = {
-                        if let obs = monitor.current(at: store.liveWallS, connected: connected)?.observedWallS
-                            ?? monitor.history.first?.observedWallS,
-                           store.liveWallS >= obs
-                        {
-                            return UInt64(store.liveWallS - obs)
-                        }
-                        return store.effectiveLedgerAgeS
-                    }()
-                    ColabPanel(
-                        snapshot: snap,
-                        monitor: monitor,
-                        connected: connected,
-                        age: acctAge,
-                        now: store.liveWallS,
-                        profile: selectedAcct?.profile,
-                        floorMcu: selectedAcct?.colabFloorMcu,
-                        duplicateOf: selectedAcct?.duplicateOfProfileId
-                    )
-                    .morphBranchTag("__single__")
-                    .transition(.opacity)
-                } else {
-                    Text("No account data")
-                        .font(.system(size: 12))
-                        .morphBranchTag("__single__")
-                        .transition(.opacity)
-                }
+            if isFleetMulti {
+                fleetColabOverview(connected: connected)
+            } else if let snap, let monitor {
+                ColabPanel(
+                    snapshot: snap, monitor: monitor, connected: connected, now: store.liveWallS,
+                    profile: selectedAcct?.profile, floorMcu: selectedAcct?.colabFloorMcu,
+                    duplicateOf: selectedAcct?.duplicateOfProfileId,
+                    detail: Binding(get: { detail }, set: { selection = (store.selectedAccountId, $0) })
+                )
+            } else {
+                Text("No account data").font(CC.body)
             }
-            .clipped()
         }
     }
 
@@ -956,9 +910,7 @@ struct PopoverView: View {
 
         let isHovered = (hoveredAccountId == acct.profile.profileId)
         return Button {
-            withAnimation(HudMotion.tabSwitch) {
-                store.selectedAccountId = acct.profile.profileId
-            }
+            store.selectedAccountId = acct.profile.profileId
         } label: {
             HStack(spacing: 6) {
                 QuietStatusDot(color: toneColor(dotTone), size: 6, outlined: outlined)
@@ -1007,7 +959,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("Local Services")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(CC.heading)
                         .foregroundStyle(HudInk.primary(colorScheme))
                     Text("\(svcsUp)/\(svcs.count) running")
                         .font(.system(size: 11).monospacedDigit())
@@ -1079,7 +1031,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 5.5) {
                 HStack {
                     Text("GCP Billed Services")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(CC.heading)
                         .foregroundStyle(HudInk.primary(colorScheme))
                     Spacer()
                     if let bq {
@@ -1152,7 +1104,7 @@ struct PopoverView: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
                 Text("This Mac")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(CC.heading)
                     .foregroundStyle(HudInk.primary(colorScheme))
                 Spacer(minLength: 4)
                 HairlineButton(
@@ -1174,9 +1126,7 @@ struct PopoverView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Button {
-                    withAnimation(HudMotion.expand) {
-                        showColabDrills.toggle()
-                    }
+                    showColabDrills.toggle()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "chevron.right")
@@ -1184,6 +1134,7 @@ struct PopoverView: View {
                             .foregroundStyle(HudInk.secondary(colorScheme))
                             .frame(width: 11)
                             .rotationEffect(.degrees(showColabDrills ? 90 : 0))
+                            .animation(HudMotion.selection, value: showColabDrills)
                         Text("Colab GPU Safety Drills")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(HudInk.primary(colorScheme))
@@ -1215,7 +1166,7 @@ struct PopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                AccordionReveal(isExpanded: showColabDrills) {
+                if showColabDrills {
                     if colabItems.isEmpty {
                         Text("No Colab safety drill records yet.")
                             .font(.system(size: 11))
@@ -1231,28 +1182,32 @@ struct PopoverView: View {
                     }
                 }
             }
+            .panelReveal(on: showColabDrills)
 
             HairlineDivider()
 
-            if let sel = selectedItem {
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack {
-                        Text("\(sel.title) · \(sel.statusLabel)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(sel.statusColor)
-                        Spacer()
+            Group {
+                if let sel = selectedItem {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack {
+                            Text("\(sel.title) · \(sel.statusLabel)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(sel.statusColor)
+                            Spacer()
+                        }
+                        Text(sel.detailText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(HudInk.secondary(colorScheme))
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(sel.detailText)
+                } else {
+                    Text("Click any check to see what it verifies.")
                         .font(.system(size: 11))
-                        .foregroundStyle(HudInk.secondary(colorScheme))
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(HudInk.muted(colorScheme))
                 }
-            } else {
-                Text("Click any check to see what it verifies.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(HudInk.muted(colorScheme))
             }
+            .panelReveal(on: selectedCheckId)
         }
     }
 
@@ -1392,9 +1347,7 @@ struct PopoverView: View {
         let isSelected = (selectedCheckId == item.id)
         let isHovered = (hoveredCheckId == item.id && !isSelected)
         return Button {
-            withAnimation(HudMotion.expand) {
-                selectedCheckId = isSelected ? nil : item.id
-            }
+            selectedCheckId = isSelected ? nil : item.id
         } label: {
             HStack(spacing: 7) {
                 QuietStatusDot(

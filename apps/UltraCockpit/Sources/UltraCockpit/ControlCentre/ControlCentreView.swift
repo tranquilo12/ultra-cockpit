@@ -30,6 +30,9 @@ enum ControlCentreTab: Int, CaseIterable, Identifiable {
 struct ControlCentreView: View {
     @Bindable var store: CockpitStore
     @State private var tab: ControlCentreTab
+    @State private var scroll = ScrollPosition(edge: .top)
+    @Namespace private var selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let initialSleepPolicy: SleepPolicy
     private let onCollapse: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -81,7 +84,10 @@ struct ControlCentreView: View {
                     .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .id(tab)
+            .scrollPosition($scroll)
+            .onChange(of: tab) { scroll.scrollTo(edge: .top) }
+            .panelReveal(on: tab)
+            .panelReveal(on: store.selectedAccountId)
             .scrollIndicators(.automatic)
             CCRule()
             footer
@@ -89,7 +95,6 @@ struct ControlCentreView: View {
                 .padding(.vertical, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .hudSurface()
     }
 
     // MARK: - Header
@@ -97,8 +102,8 @@ struct ControlCentreView: View {
     private var titleRow: some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Control Centre", systemImage: "slider.horizontal.3")
-                    .font(CC.heading)
+                Text("Control Centre")
+                    .font(PanelType.heading(23))
                     .foregroundStyle(HudInk.primary(scheme))
                     .accessibilityAddTraits(.isHeader)
                 daemonStatus
@@ -244,12 +249,15 @@ struct ControlCentreView: View {
                             QuietStatusDot(color: HudInk.warning(scheme), size: 6)
                         }
                     }
-                    .font(selected ? CC.strong : CC.body)
+                    .font(CC.strong)
                     .foregroundStyle(selected ? HudInk.primary(scheme) : HudInk.secondary(scheme))
                     .padding(.horizontal, symbols ? 11 : 7)
                     .padding(.vertical, 6)
                     .overlay(alignment: .bottom) {
-                        if selected { Capsule().fill(HudInk.accent(scheme)).frame(height: 2) }
+                        if selected {
+                            Rectangle().fill(HudInk.accent(scheme)).frame(height: 2)
+                                .matchedGeometryEffect(id: symbols, in: selection)
+                        }
                     }
                     .fixedSize()
                     .contentShape(Rectangle())
@@ -262,6 +270,7 @@ struct ControlCentreView: View {
                 .accessibilityHint("Command \(item.rawValue + 1)")
             }
         }
+        .animation(reduceMotion ? nil : HudMotion.selection, value: tab)
     }
 
     private func needsAttention(_ item: ControlCentreTab) -> Bool {
