@@ -23,6 +23,8 @@ TEAM_ID="G79P94VFF2"
 # Apple Development certificate of team G79P94VFF2.
 DEFAULT_SIGN_IDENTITY="2892CAA0B06A388DFCBE876A5121388B4AE0909F"
 UID_NUM="$(id -u)"
+APPLICATION=/Applications/UltraCockpit.app
+REGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 usage() {
   cat <<'USAGE'
@@ -107,6 +109,15 @@ if [[ "$ADHOC_SIGN" -eq 1 ]]; then
   SIGN_IDENTITY="-"
 fi
 
+if [[ "$NO_INSTALL" == 0 ]]; then
+  [[ -w /Applications ]] || die "This account needs write access to /Applications."
+  [[ ! -L "$APPLICATION" ]] || die "Refusing to replace a link at $APPLICATION"
+  if [[ -e "$APPLICATION" ]]; then
+    verify_id="$(plutil -extract CFBundleIdentifier raw "$APPLICATION/Contents/Info.plist")"
+    [[ "$verify_id" == "$MENUBAR_LABEL" ]] || die "Another app uses $APPLICATION"
+  fi
+fi
+
 # --- Verification ------------------------------------------------------------
 
 sql() {
@@ -172,6 +183,28 @@ flip_link() {
   mv -fh "$link.next" "$link"
 }
 
+# Stage a real bundle on the destination volume. Leave the release intact for rollback.
+publish_app() {
+  local release="$1" stage
+  stage="$(mktemp -d /Applications/.UltraCockpit.XXXXXXXX)"
+  ditto "$release/UltraCockpit.app" "$stage/UltraCockpit.app"
+  verify_signature "$stage/UltraCockpit.app"
+  if [[ -d "$APPLICATION" ]]; then mv "$APPLICATION" "$stage/previous"; fi
+  if ! mv "$stage/UltraCockpit.app" "$APPLICATION"; then
+    if [[ -d "$stage/previous" ]]; then mv "$stage/previous" "$APPLICATION"; fi
+    die "Cannot install $APPLICATION"
+  fi
+  rm -rf "$stage"
+  "$REGISTER" -f "$APPLICATION"
+  mkdir -p "$HOME/.local/bin"
+  local cli="$HOME/.local/bin/ultra"
+  if [[ ! -e "$cli" && ! -L "$cli" ]]; then
+    ln -s "$STATE_DIR/current/ultra" "$cli"
+  elif [[ "$(readlink "$cli" || true)" != "$STATE_DIR/current/ultra" ]]; then
+    echo "Kept the existing $cli. Use $STATE_DIR/current/ultra."
+  fi
+}
+
 activate_release() {
   local root="$1" id="$2"
   local app="$1/UltraCockpit.app"
@@ -184,6 +217,7 @@ activate_release() {
       rm -rf "$app"
     fi
   fi
+  if [[ "$root" == "$STATE_DIR" ]]; then publish_app "$root/releases/$id"; fi
   flip_link "$root/releases/$id" "$root/current"
   flip_link "current/UltraCockpit.app" "$app"
 }
@@ -247,7 +281,7 @@ install_agent() {
     plutil -replace ExitTimeOut -integer "$EXIT_TIMEOUT_S" "$plist"
   fi
   launchctl bootstrap "gui/$UID_NUM" "$plist"
-  launchctl kickstart -k "gui/$UID_NUM/$label"
+  # RunAtLoad starts the job once.
 }
 
 start_agents() {
@@ -264,9 +298,10 @@ start_agents() {
   [[ -S "$socket" ]] || die "daemon.sock did not appear; see $STATE_DIR/daemon.stderr.log"
   echo "[launchd] Starting $MENUBAR_LABEL..."
   install_agent "$MENUBAR_LABEL"
-  # `kickstart -k` can replace the daemon after the first socket, so try more than one time.
+  # The socket can appear before the daemon accepts requests.
   for _ in $(seq 1 25); do
-    "$STATE_DIR/current/ultra" --socket "$socket" status 2>/dev/null && return 0
+    if [[ -n "$(agent_pid "$MENUBAR_LABEL")" ]] &&
+       "$STATE_DIR/current/ultra" --socket "$socket" status >/dev/null 2>&1; then return 0; fi
     sleep 0.2
   done
   die "ultra status failed; see $STATE_DIR/daemon.stderr.log"
@@ -455,6 +490,7 @@ rm -rf "$WORK_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/ultra-daemon" "$CARGO_TARGET_DIR/release/ultra" "$WORK_DIR/"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/UltraCockpit"
+cp "$SCRIPT_DIR/UltraCockpit.icns" "$APP_DIR/Contents/Resources/"
 cp -R "$BIN_DIR/UltraCockpit_UltraCockpit.bundle" "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/MacOS/UltraCockpit"
 # A rollback compares this with the schema of the ledger that it restores. With --skip-rust the
@@ -475,6 +511,16 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<string>en</string>
 	<key>CFBundleExecutable</key>
 	<string>UltraCockpit</string>
+	<key>CFBundleIconFile</key>
+	<string>UltraCockpit.icns</string>
+	<key>CFBundleDisplayName</key>
+	<string>Ultra Cockpit</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Ultra Cockpit contributors</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
 	<key>CFBundleIdentifier</key>
 	<string>local.ultra-cockpit.menubar</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -484,9 +530,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1</string>
+	<string>2.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>

@@ -70,9 +70,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         store.start()
+        if !CommandLine.arguments.contains("--login") { openHUD() }
         if let button = item.button {
             statusBarRenderer.apply(store.currentMenuBar, to: button)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if hudPanel?.isVisible != true { openHUD() }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
