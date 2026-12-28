@@ -81,10 +81,14 @@ struct MatrixFixtures {
         case duplicate
     }
 
+    private static var genericDemoLabels: Bool {
+        ProcessInfo.processInfo.environment["ULTRA_DEMO_GENERIC_ACCOUNTS"] == "1"
+    }
+
     func accounts(_ state: AccountState = .healthy, leases: Int = 0) -> [AccountSnapshotView] {
         let rate: Int64 = leases > 0 ? 2_977 : 0
         let readAgo: Int64 = state == .blind ? 1_000 : 8
-        let generic = ProcessInfo.processInfo.environment["ULTRA_DEMO_GENERIC_ACCOUNTS"] == "1"
+        let generic = Self.genericDemoLabels
         let firstAlias = generic ? "Account 1" : "Personal"
         let firstCode = generic ? "Account 1" : "PER"
         let secondAlias = generic ? "Account 2" : "LSC"
@@ -128,8 +132,17 @@ struct MatrixFixtures {
         ("ultra-cockpit", 50_000),
     ]
 
+    static let genericOwnerLimits: [(String, Int64)] = [
+        ("Project 1", 460_000), ("Project 2", 320_000), ("Project 6", 0),
+        ("Project 7", 0), ("Project 8", 0), ("Project 3", 90_000),
+        ("Project 4", 40_000), ("Project 9", 0), ("Project 10", 0),
+        ("Project 11", 0), ("Project 12", 0), ("Project 13", 0),
+        ("Project 5", 50_000),
+    ]
+
     var owners: [OwnerBudgetView] {
-        Self.ownerLimits.map { name, limit in
+        let rows = Self.genericDemoLabels ? Self.genericOwnerLimits : Self.ownerLimits
+        return rows.map { name, limit in
             OwnerBudgetView(
                 ownerId: name, colabUsedMcu: 0, colabReservedMcu: 0, colabRemainingMcu: limit,
                 colabLimitMcu: limit, gcpUsedUusd: 0, gcpLimitUusd: 0, flowVideoUsed: 0,
@@ -139,13 +152,19 @@ struct MatrixFixtures {
 
     /// Settled, reserved and unresolved CU of the owners that used Colab this month.
     var monthlyUsage: [OwnerMonthlyUsageView] {
-        let used: [String: (Int64, Int64, Int64)] = [
+        let rows = Self.genericDemoLabels ? Self.genericOwnerLimits : Self.ownerLimits
+        let used: [String: (Int64, Int64, Int64)] = Self.genericDemoLabels ? [
+            "Project 1": (112_480, 0, 1_240),
+            "Project 2": (38_915, 0, 0),
+            "Project 3": (6_002, 1_975, 0),
+            "Project 5": (1_300, 3_771, 0),
+        ] : [
             "TPSExperiments": (112_480, 0, 1_240),
             "abliteration-studio": (38_915, 0, 0),
             "interior-architect": (6_002, 1_975, 0),
             "ultra-cockpit": (1_300, 3_771, 0),
         ]
-        return Self.ownerLimits.map { name, limit in
+        return rows.map { name, limit in
             let (settled, reserved, unresolved) = used[name] ?? (0, 0, 0)
             return OwnerMonthlyUsageView(
                 owner_id: name, month: "2026-12", colab_settled_mcu: settled,
