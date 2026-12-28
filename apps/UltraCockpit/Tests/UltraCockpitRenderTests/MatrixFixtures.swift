@@ -84,9 +84,14 @@ struct MatrixFixtures {
     func accounts(_ state: AccountState = .healthy, leases: Int = 0) -> [AccountSnapshotView] {
         let rate: Int64 = leases > 0 ? 2_977 : 0
         let readAgo: Int64 = state == .blind ? 1_000 : 8
+        let generic = ProcessInfo.processInfo.environment["ULTRA_DEMO_GENERIC_ACCOUNTS"] == "1"
+        let firstAlias = generic ? "Account 1" : "Personal"
+        let firstCode = generic ? "Account 1" : "PER"
+        let secondAlias = generic ? "Account 2" : "LSC"
+        let secondCode = generic ? "Account 2" : "LSC"
         let per = AccountSnapshotView(
             profile: AccountProfileView(
-                profileId: "per", alias: "Personal", shortCode: "PER", displayOrder: 0,
+                profileId: "per", alias: firstAlias, shortCode: firstCode, displayOrder: 0,
                 keychainService: "google-colab-cli", keychainAccount: "oauth_token",
                 gcpProjectId: "sim-quota-project", verifiedSubjectId: Self.perSubject),
             colabBalanceRecorded: true, colabAvailableMcu: 742_300, combinedRateMcuH: rate,
@@ -101,7 +106,7 @@ struct MatrixFixtures {
         let lscSubject = state == .duplicate ? Self.perSubject : Self.lscSubject
         let lsc = AccountSnapshotView(
             profile: AccountProfileView(
-                profileId: "lsc", alias: "LSC", shortCode: "LSC", displayOrder: 1,
+                profileId: "lsc", alias: secondAlias, shortCode: secondCode, displayOrder: 1,
                 keychainService: "ultra-cockpit.colab", keychainAccount: "lsc",
                 verifiedSubjectId: lscSubject),
             duplicateOfProfileId: state == .duplicate ? "per" : nil,
