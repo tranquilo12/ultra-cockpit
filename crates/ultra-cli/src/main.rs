@@ -36,6 +36,7 @@ use uuid::Uuid;
 // depend on `ultra-control`, which would add its HTTP stack to this binary.
 #[path = "../../ultra-control/src/lock.rs"]
 mod lock;
+mod tui;
 
 /// `codesign` takes the signing identifier of a program from this section. The daemon permits
 /// only `local.ultra-cockpit.cli`, and without the section the identifier is the file name.
@@ -99,6 +100,15 @@ enum Commands {
         json: bool,
         #[arg(long)]
         fast: bool,
+    },
+    /// Show the read-only terminal dashboard. Enter q and press Return to exit.
+    Tui {
+        /// Print one snapshot without terminal control codes.
+        #[arg(long)]
+        once: bool,
+        /// Use an in-memory example. Do not contact the daemon.
+        #[arg(long)]
+        demo: bool,
     },
     /// Show the reconciled twelve-owner monthly budget and verify exact conservation math.
     Budget,
@@ -642,6 +652,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 w.schema_version()
             );
         }
+        Commands::Tui { once, demo } => tui::run(&sock, &db, once, demo)?,
         Commands::Status {
             offline_ro,
             json,
